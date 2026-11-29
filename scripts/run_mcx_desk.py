@@ -22,13 +22,39 @@ from strategy.mcx_desk.desk import McxDirectionalDesk
 from strategy.mcx_desk.session import session_for
 from strategy.mcx_desk.watchdog import run_watchdog_once
 
+from logging.handlers import RotatingFileHandler
+
 IST = ZoneInfo("Asia/Kolkata")
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+
+
+def setup_logging(log_file: str = "logs/mcx_desk.log") -> None:
+    log_path = Path(log_file)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s:%(lineno)d: %(message)s")
+
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+
+    # Avoid duplicate handlers if re-called
+    if not any(isinstance(h, RotatingFileHandler) for h in root.handlers):
+        rfh = RotatingFileHandler(log_path, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8")
+        rfh.setFormatter(fmt)
+        rfh.setLevel(logging.INFO)
+        root.addHandler(rfh)
+
+    if not any(isinstance(h, logging.StreamHandler) and not isinstance(h, RotatingFileHandler) for h in root.handlers):
+        sh = logging.StreamHandler(sys.stdout)
+        sh.setFormatter(fmt)
+        sh.setLevel(logging.INFO)
+        root.addHandler(sh)
+
+
 logger = logging.getLogger("scripts.run_mcx_desk")
 
 
 def main() -> int:
     load_dotenv()
+    setup_logging()
     parser = argparse.ArgumentParser(description="MCX Commodities Directional Option-Selling Desk")
     parser.add_argument("--live", action="store_true", help="Run in LIVE broker mode (default: paper)")
     parser.add_argument("--loop", action="store_true", help="Run in a continuous monitoring loop")
@@ -74,19 +100,28 @@ def main() -> int:
         return 0
 
     logger.info("Starting desk loop (mode=%s, interval=%ds)...", "LIVE" if args.live else "PAPER", args.poll_interval)
+    last_fatal_alert_ts: float = 0.0
+    fatal_error_count: int = 0
     while True:
         try:
             res = desk.run_once()
             logger.info("Desk tick: %s", res)
+            fatal_error_count = 0  # reset consecutive error count on clean tick
         except Exception as e:
-            logger.exception("Error in desk run loop: %s", e)
-            try:
-                desk.notifier.send_message(
-                    f"🔥 <b>[MCX Desk FATAL ERROR]</b>:\n<code>{type(e).__name__}: {str(e)[:300]}</code>\n"
-                    "Please inspect container logs: <code>docker logs mcx_directional_desk</code>"
-                )
-            except Exception:
-                pass
+            fatal_error_count += 1
+            logger.exception("Error in desk run loop (consecutive=%d): %s", fatal_error_count, e)
+            now_ts = time.time()
+            if (now_ts - last_fatal_alert_ts) >= 300.0:
+                last_fatal_alert_ts = now_ts
+                try:
+                    count_suffix = f" (occurrence #{fatal_error_count})" if fatal_error_count > 1 else ""
+                    desk.notifier.send_message(
+                        f"🔥 <b>[MCX Desk FATAL ERROR]</b>{count_suffix}:\n"
+                        f"<code>{type(e).__name__}: {str(e)[:300]}</code>\n"
+                        "Please inspect container logs: <code>docker logs mcx_directional_desk</code>"
+                    )
+                except Exception as ne:
+                    logger.warning("Failed to dispatch Telegram error alert: %s", ne)
         time.sleep(args.poll_interval)
 
 

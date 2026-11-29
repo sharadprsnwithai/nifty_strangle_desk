@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import csv
+import logging
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
+
+logger = logging.getLogger("strategy.mcx_desk.consensus")
 
 from strategy.mcx_desk.models import CONVICTION_ORDER, ConsensusSignal, GatewayVerdict
 
@@ -111,32 +114,35 @@ def log_verdict_csv(
     blackout: bool,
 ) -> Path:
     p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    write_header = not p.exists() or p.stat().st_size == 0
-    row = {
-        "timestamp": tech.generated_at.isoformat(),
-        "evaluation_id": evaluation_id,
-        "symbol": symbol.upper(),
-        "status": status,
-        "reason": reason,
-        "tech_direction": tech.direction,
-        "tech_horizon": tech.horizon,
-        "tech_confidence": tech.confidence,
-        "llm_direction": llm.direction,
-        "llm_conviction": llm.conviction or "",
-        "llm_veto": llm.veto,
-        "llm_error_code": llm.error_code or "",
-        "futures_price": futures_price,
-        "atr": atr,
-        "iv_percentile": "" if iv_percentile is None else round(iv_percentile, 2),
-        "iv_mode": iv_mode,
-        "blackout": blackout,
-        "tech_hash": tech.inputs_hash,
-        "llm_hash": llm.inputs_hash,
-    }
-    with open(p, "a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=VERDICT_COLUMNS)
-        if write_header:
-            writer.writeheader()
-        writer.writerow(row)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        write_header = not p.exists() or p.stat().st_size == 0
+        row = {
+            "timestamp": tech.generated_at.isoformat(),
+            "evaluation_id": evaluation_id,
+            "symbol": symbol.upper(),
+            "status": status,
+            "reason": reason,
+            "tech_direction": tech.direction,
+            "tech_horizon": tech.horizon,
+            "tech_confidence": tech.confidence,
+            "llm_direction": llm.direction,
+            "llm_conviction": llm.conviction or "",
+            "llm_veto": llm.veto,
+            "llm_error_code": llm.error_code or "",
+            "futures_price": futures_price,
+            "atr": atr,
+            "iv_percentile": "" if iv_percentile is None else round(iv_percentile, 2),
+            "iv_mode": iv_mode,
+            "blackout": blackout,
+            "tech_hash": tech.inputs_hash,
+            "llm_hash": llm.inputs_hash,
+        }
+        with open(p, "a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=VERDICT_COLUMNS)
+            if write_header:
+                writer.writeheader()
+            writer.writerow(row)
+    except Exception as e:
+        logger.warning("Failed to write verdict log to %s: %s", p, e)
     return p

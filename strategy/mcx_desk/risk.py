@@ -46,6 +46,14 @@ class RiskState:
         if direction:
             self.stop_outs_today.setdefault(sym, []).append(direction)
 
+    def record_trade_exit(self, pnl: float) -> None:
+        self.daily_pnl_inr += pnl
+        self.weekly_pnl_inr += pnl
+        if pnl < 0:
+            self.consecutive_losses += 1
+        else:
+            self.consecutive_losses = 0
+
     def to_dict(self) -> dict:
         return asdict(self)
 

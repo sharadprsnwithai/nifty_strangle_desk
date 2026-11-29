@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
@@ -94,6 +94,8 @@ class McxDirectionalDesk:
             week_start=(self.clock().date() - timedelta(days=self.clock().date().weekday())).isoformat(),
         )
         self.specs: Dict[str, CommoditySpec] = {}
+        self._loaded_date: Optional[Any] = None
+        self._last_reconcile_ts: float = 0.0
         self._load_state()
 
     def _load_state(self) -> None:
@@ -117,6 +119,310 @@ class McxDirectionalDesk:
         }
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         os.replace(tmp, self.state_path)
+
+    def _refresh_instruments_and_specs(self, today: Any) -> None:
+        if self._loaded_date == today:
+            return
+        try:
+            instruments = self.instruments.refresh(today)
+            if instruments:
+                self.specs = load_specs(instruments, self.cfg.watchlist)
+                logger.info("Refreshed specs for %d commodities on watchlist.", len(self.specs))
+            self._loaded_date = today
+        except Exception as e:
+            logger.error("Error refreshing instruments/specs for date %s: %s", today, e, exc_info=True)
+
+    def _monitor_open_positions(self, now: datetime, sess: SessionInfo) -> int:
+        open_positions = [p for p in self.positions if p.status == "OPEN"]
+        if not open_positions:
+            return 0
+
+        for pos in open_positions:
+            try:
+                blackout_flatten, b_reason = self.blackout.should_flatten_before_event(pos.symbol, now)
+                # 1. Fetch current quotes
+                quotes: Dict[str, dict] = {}
+                s_sym = pos.short_leg.tradingsymbol
+                symbols_to_quote = [f"MCX:{s_sym}"]
+                if pos.hedge_leg is not None:
+                    symbols_to_quote.append(f"MCX:{pos.hedge_leg.tradingsymbol}")
+
+                if self.kite is not None:
+                    try:
+                        raw_q = self.kite.quote(symbols_to_quote)
+                        for k, v in raw_q.items():
+                            clean_sym = k.split(":")[-1]
+                            depth = v.get("depth", {})
+                            buys = depth.get("buy", [])
+                            sells = depth.get("sell", [])
+                            quotes[clean_sym] = {
+                                "bid": float(buys[0]["price"]) if buys and buys[0].get("price", 0) > 0 else float(v.get("last_price", 0)),
+                                "ask": float(sells[0]["price"]) if sells and sells[0].get("price", 0) > 0 else float(v.get("last_price", 0)),
+                                "last_price": float(v.get("last_price", 0)),
+                            }
+                    except Exception as qe:
+                        logger.warning("Failed to fetch live quotes for position %s: %s", pos.position_id, qe)
+
+                # Fallback quotes for paper testing if no live quotes available
+                if s_sym not in quotes:
+                    quotes[s_sym] = {"bid": pos.short_leg.entry_price_pts, "ask": pos.short_leg.entry_price_pts, "last_price": pos.short_leg.entry_price_pts}
+                if pos.hedge_leg is not None and pos.hedge_leg.tradingsymbol not in quotes:
+                    quotes[pos.hedge_leg.tradingsymbol] = {
+                        "bid": pos.hedge_leg.entry_price_pts,
+                        "ask": pos.hedge_leg.entry_price_pts,
+                        "last_price": pos.hedge_leg.entry_price_pts,
+                    }
+
+                # 2. Compute completed 5m bar close if available
+                completed_5m_close = None
+                if pos.short_leg.instrument_token:
+                    bars_5m = self.candle_builder.bars(pos.short_leg.instrument_token, "5m", now)
+                    if not bars_5m.empty:
+                        completed_5m_close = float(bars_5m["close"].iloc[-1])
+
+                try:
+                    exp_date = datetime.strptime(pos.expiry_date, "%Y-%m-%d").date()
+                    dte = max(0, (exp_date - now.date()).days)
+                except Exception:
+                    dte = 1
+
+                # 3. Evaluate exit rules
+                exit_dec = self.risk.evaluate_exit(
+                    pos=pos,
+                    quotes=quotes,
+                    completed_5m_close=completed_5m_close,
+                    dte=dte,
+                    session=sess,
+                    now_ist=now,
+                    blackout_flatten=blackout_flatten,
+                )
+
+                if exit_dec is not None:
+                    logger.info("Exit triggered for %s (%s): %s", pos.position_id, pos.symbol, exit_dec.reason)
+                    self.executor.exit_position(pos, quotes, exit_dec.reason, now)
+                    self.risk_state.record_trade_exit(pos.realized_pnl_inr)
+                    if "STOP" in exit_dec.reason:
+                        self.risk_state.record_stop_out(pos.symbol, now, pos.direction)
+                    self._save_state()
+
+                    # Telegram alert
+                    try:
+                        pnl_emoji = "🟢" if pos.realized_pnl_inr >= 0 else "🔴"
+                        self.notifier.send_message(
+                            f"{pnl_emoji} <b>[MCX Position Exited]</b>\n"
+                            f"<b>{pos.symbol}</b> {pos.direction} ({pos.horizon})\n"
+                            f"Exit Reason: <code>{exit_dec.reason}</code>\n"
+                            f"Realized PnL: <b>₹{pos.realized_pnl_inr:,.2f}</b> (Gross: ₹{pos.gross_pnl_inr:,.2f})\n"
+                            f"Net Credit: ₹{pos.net_credit_pts:.2f}"
+                        )
+                    except Exception as te:
+                        logger.warning("Failed to send exit alert: %s", te)
+
+            except Exception as pe:
+                logger.exception("Error monitoring open position %s: %s", pos.position_id, pe)
+
+        return len([p for p in self.positions if p.status == "OPEN"])
+
+    def _reconcile_broker_positions(self, now: datetime) -> None:
+        if self.paper_mode or self.kite is None:
+            return
+        now_ts = now.timestamp()
+        if (now_ts - self._last_reconcile_ts) < 60.0:
+            return
+        self._last_reconcile_ts = now_ts
+        try:
+            net_positions = self.kite.positions().get("net", [])
+            res = reconcile_positions(self.positions, net_positions)
+            if not res.ok:
+                logger.critical("Broker reconciliation discrepancy detected: %s", res.issues)
+                self.notifier.send_message(
+                    f"🚨 <b>[MCX Reconciliation Mismatch]</b>:\n"
+                    f"<code>{', '.join(res.issues)}</code>\n"
+                    "Please verify broker terminal immediately!"
+                )
+                if res.halt_entries:
+                    self.risk_state.halted_reason = f"RECONCILE_DISCREPANCY:{','.join(res.issues)}"
+                    self._save_state()
+            else:
+                logger.debug("Broker reconciliation passed.")
+        except Exception as e:
+            logger.exception("Error executing broker position reconciliation: %s", e)
+
+    def _evaluate_entries(self, now: datetime, sess: SessionInfo) -> None:
+        if self.risk_state.halted_reason:
+            logger.debug("Entries halted: %s", self.risk_state.halted_reason)
+            return
+
+        open_symbols = {p.symbol for p in self.positions if p.status == "OPEN"}
+
+        for sym in self.cfg.watchlist:
+            if sym in open_symbols:
+                continue
+            if sym not in self.specs:
+                continue
+            spec = self.specs[sym]
+
+            try:
+                blackout_active, _ = self.blackout.is_entry_blocked(sym, now)
+                # Check liquid entry time window (e.g. 17:00 to 22:00 IST)
+                sh, sm = (int(x) for x in spec.entry_start_ist.split(":"))
+                eh, em = (int(x) for x in spec.entry_end_ist.split(":"))
+                now_t = now.time()
+                if not (now_t >= time(sh, sm) and now_t <= time(eh, em)):
+                    continue
+
+                # Check portfolio risk limits
+                allowed, risk_reason = self.risk.can_enter(
+                    symbol=sym,
+                    horizon="INTRADAY",
+                    dte=5,
+                    now_ist=now,
+                    open_positions=self.positions,
+                    state=self.risk_state,
+                    proposed_max_loss_inr=self.cfg.per_trade_max_loss,
+                    spec=spec,
+                    blackout_active=blackout_active,
+                )
+                if not allowed:
+                    logger.debug("Entry for %s blocked by risk rule: %s", sym, risk_reason)
+                    continue
+
+                # Completed bars check
+                fut_info = self.instruments.resolve_underlying(sym, now.date())
+                if not fut_info:
+                    continue
+                token = fut_info.get("instrument_token")
+                if not token:
+                    continue
+
+                bars_15m = self.candle_builder.bars(token, "15m", now)
+                bars_1h = self.candle_builder.bars(token, "1h", now)
+                if bars_15m.empty or len(bars_15m) < 20:
+                    continue
+
+                # Technical evaluation
+                tech_verdict, tech_feat = self.technical.evaluate(sym, spec.bucket, bars_15m, bars_1h, now)
+                if tech_verdict.direction == "NEUTRAL":
+                    continue
+
+                # IV filter check
+                expiries = self.instruments.tradable_expiries(sym, now.date())
+                if not expiries:
+                    continue
+                target_expiry = expiries[0]
+                dte = max(1, (target_expiry - now.date()).days)
+
+                iv_ok, iv_reason, iv_pct = self.iv_store.check_iv_filter(
+                    sym,
+                    dte,
+                    min_iv_percentile=self.cfg.min_iv_percentile,
+                    min_iv_rv_ratio=self.cfg.min_iv_rv_ratio,
+                )
+
+                # Fetch sanitized news headlines
+                headlines = self.news_fetcher.fetch_headlines(sym, now, limit=6)
+                ltp = float(bars_15m["close"].iloc[-1])
+                atr = float(tech_feat.adx_value) if tech_feat else 20.0
+                ctx = {"ltp": ltp, "atr_15m": atr, "dte": dte}
+
+                # Evaluate LLM Gateway
+                llm_verdict = self.llm.evaluate(
+                    symbol=sym,
+                    tech_direction=tech_verdict.direction,
+                    context=ctx,
+                    headlines=headlines,
+                    now_ist=now,
+                )
+
+                # Evaluate Consensus
+                signal, reject_reason = self.consensus.evaluate(
+                    symbol=sym,
+                    bucket=spec.bucket,
+                    tech=tech_verdict,
+                    llm=llm_verdict,
+                    now=now,
+                    blackout_active=blackout_active,
+                    iv_ok=iv_ok,
+                )
+
+                # Log verdict to CSV
+                log_verdict_csv(
+                    path=self.cfg.verdict_log_file,
+                    evaluation_id=tech_verdict.evaluation_id,
+                    symbol=sym,
+                    tech=tech_verdict,
+                    llm=llm_verdict,
+                    status="CONSENSUS_PASSED" if signal else "REJECTED",
+                    reason="OK" if signal else reject_reason,
+                    futures_price=ltp,
+                    atr=atr,
+                    iv_percentile=iv_pct,
+                    iv_mode="IV_PERCENTILE" if self.iv_store.history_sessions_count(sym) >= self.cfg.min_iv_history_sessions else "DAY_ONE_IV_RV",
+                    blackout=blackout_active,
+                )
+
+                if signal is None:
+                    continue
+
+                # Snapshot chain and find spread legs
+                opt_rows = self.instruments.options_for_expiry(sym, target_expiry)
+                chain = self.chain_snapshotter.snapshot(opt_rows)
+                choice = select_spread_legs(
+                    chain=chain,
+                    signal=signal,
+                    futures_price=ltp,
+                    dte=dte,
+                    iv=0.30,
+                    atr_daily=atr * 2.0,
+                    spec=spec,
+                    cfg=self.cfg,
+                )
+                if not isinstance(choice, SpreadChoice):
+                    logger.debug("Spread selection skipped for %s: %s", sym, choice.detail)
+                    continue
+
+                lots = self.risk.calculate_lots(
+                    spec=spec,
+                    stop_loss_pts=choice.credit_pts * (2.0 if signal.horizon == "INTRADAY" else 2.5),
+                    max_loss_pts=max(0.0, choice.width_pts - choice.credit_pts),
+                    paper_mode=self.paper_mode,
+                )
+                if lots <= 0:
+                    logger.debug("Sizing rejected %s: 0 lots fit risk limit", sym)
+                    continue
+
+                inval_level = ltp - (atr * 1.5) if signal.direction == "BULLISH" else ltp + (atr * 1.5)
+                pos = self.executor.enter_position(
+                    signal=signal,
+                    choice=choice,
+                    lots=lots,
+                    spec=spec,
+                    underlying_future=fut_info.get("tradingsymbol", sym),
+                    expiry_date=target_expiry.isoformat(),
+                    invalidation_level_pts=inval_level,
+                    now_ist=now,
+                )
+                if pos is not None:
+                    self.positions.append(pos)
+                    self.risk_state.trades_today += 1
+                    self._save_state()
+                    logger.info("Entered new position %s for %s (%s)", pos.position_id, sym, signal.direction)
+
+                    # Send Telegram entry alert
+                    try:
+                        self.notifier.send_message(
+                            f"🚀 <b>[MCX Spread Entered]</b>\n"
+                            f"<b>{pos.symbol}</b> {pos.direction} ({pos.horizon})\n"
+                            f"Lots: <b>{lots}</b> ({pos.short_leg.quantity} qty)\n"
+                            f"Short: <code>{pos.short_leg.tradingsymbol}</code> @ ₹{pos.short_leg.entry_price_pts:.2f}\n"
+                            f"Hedge: <code>{pos.hedge_leg.tradingsymbol if pos.hedge_leg else 'None'}</code> @ ₹{pos.hedge_leg.entry_price_pts if pos.hedge_leg else 0.0:.2f}\n"
+                            f"Net Credit: <b>₹{pos.net_credit_pts:.2f}</b> | Stop: ₹{pos.stop_cost_pts:.2f}"
+                        )
+                    except Exception as te:
+                        logger.warning("Failed to send entry alert: %s", te)
+
+            except Exception as se:
+                logger.exception("Error evaluating entry for %s: %s", sym, se)
 
     def _is_market_open(self, now_ist: datetime) -> bool:
         holiday, _ = is_mcx_trading_holiday(now_ist.date())
@@ -157,6 +463,10 @@ class McxDirectionalDesk:
             return {"status": "KILLSWITCH_ACTIVE", "time": now.isoformat()}
 
         sess: SessionInfo = self.session_fn(now.date())
+        self._refresh_instruments_and_specs(now.date())
+        self._monitor_open_positions(now, sess)
+        self._reconcile_broker_positions(now)
+        self._evaluate_entries(now, sess)
         write_heartbeat(self.cfg.heartbeat_file, now, "monitor", len([p for p in self.positions if p.status == "OPEN"]))
 
         return {"status": "OK", "time": now.isoformat(), "open_positions": len([p for p in self.positions if p.status == "OPEN"])}

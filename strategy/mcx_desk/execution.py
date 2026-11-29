@@ -1,11 +1,14 @@
 """MCX option spread selector, Decimal tick rounding, hedge-first entry & short-first exit."""
 from __future__ import annotations
 
+import logging
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from typing import Any, Dict, List, Literal, Optional, Tuple
+
+logger = logging.getLogger("strategy.mcx_desk.execution")
 
 from strategy.mcx_desk.config import McxDeskConfig
 from strategy.mcx_desk.models import ConsensusSignal, McxPosition, TradeLeg
@@ -204,38 +207,60 @@ class McxExecutor:
             hedge_px = float(choice.hedge_row["ask"]) if choice.hedge_row else 0.0
             hedge_oid = f"PAPER-H-{uuid.uuid4().hex[:6]}" if choice.hedge_row else None
             short_oid = f"PAPER-S-{uuid.uuid4().hex[:6]}"
+            logger.info(
+                "[PAPER ENTRY] %s %s %s: Short %s @ %.2f, Hedge %s @ %.2f, Lots=%d",
+                spec.symbol,
+                signal.direction,
+                signal.horizon,
+                choice.short_row["tradingsymbol"],
+                short_px,
+                choice.hedge_row["tradingsymbol"] if choice.hedge_row else "NONE",
+                hedge_px,
+                lots,
+            )
         else:
             hedge_px = 0.0
             hedge_oid = None
             if choice.hedge_row is not None:
+                h_sym = choice.hedge_row["tradingsymbol"]
+                h_ladder = self._entry_ladder(choice.hedge_row, "BUY", spec.max_slippage_pct)
+                logger.info("[LIVE ENTRY] Placing hedge BUY order: %s qty=%d ladder=%s", h_sym, qty, h_ladder)
                 h_res = self.om.place_limit_with_retries(
-                    tradingsymbol=choice.hedge_row["tradingsymbol"],
+                    tradingsymbol=h_sym,
                     exchange="MCX",
                     side="BUY",
                     quantity=qty,
                     product=product,
-                    price_ladder=self._entry_ladder(choice.hedge_row, "BUY", spec.max_slippage_pct),
+                    price_ladder=h_ladder,
                     tick_size=float(choice.hedge_row.get("tick_size") or tick),
                 )
                 if h_res.get("status") != "COMPLETE":
+                    logger.warning("[LIVE ENTRY] Hedge BUY order failed/rejected for %s: %s", h_sym, h_res)
                     return None
                 hedge_px = float(h_res["fill_price"])
                 hedge_oid = h_res["order_id"]
+                logger.info("[LIVE ENTRY] Hedge leg FILLED: %s @ %.2f (oid=%s)", h_sym, hedge_px, hedge_oid)
 
+            s_sym = choice.short_row["tradingsymbol"]
+            s_ladder = self._entry_ladder(choice.short_row, "SELL", spec.max_slippage_pct)
+            logger.info("[LIVE ENTRY] Placing short SELL order: %s qty=%d ladder=%s", s_sym, qty, s_ladder)
             s_res = self.om.place_limit_with_retries(
-                tradingsymbol=choice.short_row["tradingsymbol"],
+                tradingsymbol=s_sym,
                 exchange="MCX",
                 side="SELL",
                 quantity=qty,
                 product=product,
-                price_ladder=self._entry_ladder(choice.short_row, "SELL", spec.max_slippage_pct),
+                price_ladder=s_ladder,
                 tick_size=tick,
             )
             if s_res.get("status") != "COMPLETE":
+                logger.error("[LIVE ENTRY] Short SELL order failed/rejected for %s: %s", s_sym, s_res)
                 # Hedge-first rollback
                 if choice.hedge_row is not None and hedge_oid is not None:
+                    h_sym = choice.hedge_row["tradingsymbol"]
+                    logger.warning("[LIVE ROLLBACK] Rolling back hedge leg %s with urgent SELL ladder", h_sym)
                     self.om.place_limit_with_retries(
-                        tradingsymbol=choice.hedge_row["tradingsymbol"],
+                        tradingsymbol=h_sym,
                         exchange="MCX",
                         side="SELL",
                         quantity=qty,
@@ -246,6 +271,7 @@ class McxExecutor:
                 return None
             short_px = float(s_res["fill_price"])
             short_oid = s_res["order_id"]
+            logger.info("[LIVE ENTRY] Short leg FILLED: %s @ %.2f (oid=%s)", s_sym, short_px, short_oid)
 
         net_credit = short_px - hedge_px
         stop_mult = 2.0 if signal.horizon == "INTRADAY" else 2.5  # cost = 1.0x or 1.5x loss above credit
@@ -339,10 +365,18 @@ class McxExecutor:
             if s_res.get("status") != "COMPLETE":
                 pos.status = "EXIT_FAILED"
                 pos.exit_reason = f"{reason}:SHORT_EXIT_FAILED"
+                logger.critical(
+                    "🚨 [CRITICAL EXIT FAILURE] Short leg BUY failed to complete for position %s (%s)! Status: %s. Order: %s",
+                    pos.position_id,
+                    s_sym,
+                    s_res.get("status"),
+                    s_res,
+                )
                 return pos
             s_exit_px = float(s_res["fill_price"])
             pos.short_leg.exit_price_pts = s_exit_px
             pos.short_leg.exit_order_id = s_res["order_id"]
+            logger.info("[LIVE EXIT] Short leg closed: %s @ %.2f (oid=%s)", s_sym, s_exit_px, s_res["order_id"])
 
             h_exit_px = 0.0
             if pos.hedge_leg is not None:
@@ -360,10 +394,18 @@ class McxExecutor:
                 if h_res.get("status") != "COMPLETE":
                     pos.status = "EXIT_FAILED"
                     pos.exit_reason = f"{reason}:HEDGE_EXIT_FAILED"
+                    logger.critical(
+                        "🚨 [CRITICAL EXIT FAILURE] Hedge leg SELL failed to complete for position %s (%s)! Status: %s. Order: %s",
+                        pos.position_id,
+                        h_sym,
+                        h_res.get("status"),
+                        h_res,
+                    )
                     return pos
                 h_exit_px = float(h_res["fill_price"])
                 pos.hedge_leg.exit_price_pts = h_exit_px
                 pos.hedge_leg.exit_order_id = h_res["order_id"]
+                logger.info("[LIVE EXIT] Hedge leg closed: %s @ %.2f (oid=%s)", h_sym, h_exit_px, h_res["order_id"])
 
         close_cost_pts = s_exit_px - h_exit_px
         gross_pnl = (pos.net_credit_pts - close_cost_pts) * pos.rupees_per_point * pos.short_leg.lots
@@ -372,4 +414,15 @@ class McxExecutor:
         pos.status = "CLOSED"
         pos.exit_time = now_ist.isoformat()
         pos.exit_reason = reason
+        logger.info(
+            "[%s EXIT] Position %s (%s %s) CLOSED: Reason=%s, Net Credit=%.2f, Close Cost=%.2f, Realized PnL=₹%.2f",
+            "PAPER" if self.paper_mode else "LIVE",
+            pos.position_id,
+            pos.symbol,
+            pos.direction,
+            reason,
+            pos.net_credit_pts,
+            close_cost_pts,
+            pos.realized_pnl_inr,
+        )
         return pos

@@ -1,6 +1,7 @@
 """MCX instrument cache, chain snapshotter, tick candle builder, and bar recorder."""
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -10,6 +11,7 @@ import pandas as pd
 
 from strategy.mcx_desk.ratelimit import LIMITERS, TokenBucket
 
+logger = logging.getLogger("strategy.mcx_desk.market_data")
 IST = ZoneInfo("Asia/Kolkata")
 _INTERVAL_MINUTES = {"5m": 5, "15m": 15, "1h": 60}
 
@@ -38,8 +40,14 @@ class InstrumentCache:
             self._instruments = instruments
             self._loaded_date = today
         elif self._loaded_date != today and self._kite is not None:
-            self._instruments = self._kite.instruments("MCX")
-            self._loaded_date = today
+            try:
+                logger.info("Fetching MCX instrument dump from Kite Connect...")
+                self._instruments = self._kite.instruments("MCX")
+                self._loaded_date = today
+                logger.info("Successfully fetched %d MCX instruments.", len(self._instruments))
+            except Exception as e:
+                logger.error("Failed to fetch MCX instruments: %s", e, exc_info=True)
+                raise
         return self._instruments
 
     def tradable_expiries(self, symbol: str, today: date) -> List[date]:
@@ -88,7 +96,11 @@ class ChainSnapshotter:
         quotes: Dict[str, dict] = {}
         for i in range(0, len(keys), batch_size):
             self._limiter.acquire()
-            quotes.update(self._kite.quote(keys[i : i + batch_size]))
+            batch = keys[i : i + batch_size]
+            try:
+                quotes.update(self._kite.quote(batch))
+            except Exception as e:
+                logger.error("Failed to quote batch of %d symbols: %s", len(batch), e, exc_info=True)
 
         out: List[dict] = []
         for r in option_rows:
