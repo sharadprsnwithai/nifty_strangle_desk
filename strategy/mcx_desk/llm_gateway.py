@@ -49,8 +49,17 @@ class LlmGateway:
     def health_check(self) -> bool:
         try:
             client = self._get_client()
-            resp = client.models.generate_content(model=self.model, contents="Reply OK")
-            return bool(getattr(resp, "text", ""))
+            models_to_try = [self.model]
+            if self.model != "gemini-3.5-flash-lite":
+                models_to_try.append("gemini-3.5-flash-lite")
+            for m in models_to_try:
+                try:
+                    resp = client.models.generate_content(model=m, contents="Reply OK")
+                    if bool(getattr(resp, "text", "")):
+                        return True
+                except Exception:
+                    continue
+            return False
         except Exception:
             return False
 
@@ -126,7 +135,33 @@ class LlmGateway:
         self._calls_today += 1
         try:
             client = self._get_client()
-            resp = client.models.generate_content(model=self.model, contents=prompt)
+            models_to_try = [self.model]
+            if self.model != "gemini-3.5-flash-lite":
+                models_to_try.append("gemini-3.5-flash-lite")
+
+            resp = None
+            last_err = None
+            for m in models_to_try:
+                try:
+                    try:
+                        from google.genai import types
+                        cfg = types.GenerateContentConfig(response_mime_type="application/json")
+                        resp = client.models.generate_content(model=m, contents=prompt, config=cfg)
+                    except Exception:
+                        resp = client.models.generate_content(model=m, contents=prompt)
+                    if getattr(resp, "text", ""):
+                        break
+                except TimeoutError as te:
+                    raise te
+                except Exception as e:
+                    last_err = e
+                    continue
+
+            if resp is None:
+                if last_err is not None:
+                    raise last_err
+                raise RuntimeError("All LLM models failed to generate content")
+
             raw_text = (getattr(resp, "text", "") or "").strip()
             if raw_text.startswith("```"):
                 raw_text = raw_text.strip("`").lstrip("json").strip()

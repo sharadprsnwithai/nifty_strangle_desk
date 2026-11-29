@@ -65,7 +65,7 @@ def load_config() -> McxDeskConfig:
     return McxDeskConfig(
         watchlist=watchlist,
         gemini_api_key=os.getenv("GEMINI_API_KEY", ""),
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
         llm_cache_ttl_seconds=int(os.getenv("LLM_CACHE_TTL_SECONDS", "1800")),
         max_llm_calls_per_day=int(os.getenv("MAX_LLM_CALLS_PER_DAY", "60")),
         min_llm_conviction=os.getenv("MIN_LLM_CONVICTION", "MEDIUM").upper(),
