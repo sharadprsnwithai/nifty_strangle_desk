@@ -134,6 +134,8 @@ services:
       - ./data:/app/data
       - ./logs:/app/logs
       - ./.env:/app/.env
+      - ./strategy:/app/strategy
+      - ./scripts:/app/scripts
     entrypoint: ["python", "scripts/run_mcx_desk.py"]
     command: ["--loop", "--poll-interval", "10"]
 
