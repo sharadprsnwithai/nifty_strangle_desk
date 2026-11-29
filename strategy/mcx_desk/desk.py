@@ -46,6 +46,7 @@ class McxDirectionalDesk:
         state_path: Optional[str | Path] = None,
         killswitch_path: Optional[str | Path] = None,
         clock: Optional[Callable[[], datetime]] = None,
+        order_manager: Optional[Any] = None,
     ) -> None:
         self.cfg = cfg
         self.paper_mode = paper_mode
@@ -82,8 +83,13 @@ class McxDirectionalDesk:
         self.instruments = InstrumentCache(kite)
         self.chain_snapshotter = ChainSnapshotter(kite)
         self.candle_builder = CandleBuilder()
+        om = order_manager
+        if om is None and not paper_mode and kite is not None:
+            from strategy.mcx_desk.order_manager import McxOrderManager
+
+            om = McxOrderManager(kite)
         self.executor = McxExecutor(
-            order_manager=getattr(kite, "order_manager", None),
+            order_manager=om,
             paper_mode=paper_mode,
             allow_protected_market_exit=cfg.allow_protected_market_exit,
         )
@@ -108,7 +114,13 @@ class McxDirectionalDesk:
             if "risk_state" in raw:
                 self.risk_state = RiskState.from_dict(raw["risk_state"])
         except Exception as e:
-            logger.warning("Could not load state from %s: %s", self.state_path, e)
+            logger.critical("🚨 Corrupt state file at %s: %s. Halting startup to prevent trading empty with open positions!", self.state_path, e)
+            if hasattr(self, "notifier") and self.notifier:
+                try:
+                    self.notifier.send_message(f"🚨 <b>[MCX CRITICAL] Corrupt state file {self.state_path}:</b> {e}")
+                except Exception:
+                    pass
+            raise RuntimeError(f"Corrupt MCX state file {self.state_path}: {e}") from e
 
     def _save_state(self) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)

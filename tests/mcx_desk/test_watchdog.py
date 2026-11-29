@@ -46,3 +46,27 @@ def test_watchdog_latch_killswitch_and_idle_guards(tmp_path):
     res3 = run_watchdog_once(hb, state_file, latch, ks, 60, lambda p: flattened.append(p), lambda m: alerts.append(m), now + timedelta(seconds=120), sess)
     assert res3 == "LATCHED"
     assert len(flattened) == 1
+
+
+def test_make_watchdog_flatten_fn_paper_mode(tmp_path):
+    from scripts.run_mcx_desk import _make_watchdog_flatten_fn
+
+    state_file = tmp_path / "paper_state.json"
+    state_file.write_text(
+        json.dumps({
+            "positions": [
+                {"position_id": "MCX-1", "status": "OPEN", "symbol": "CRUDEOILM"},
+                {"position_id": "MCX-2", "status": "CLOSED", "symbol": "SILVERM"},
+            ]
+        }),
+        encoding="utf-8",
+    )
+
+    flatten_fn = _make_watchdog_flatten_fn(live=False, state_file=state_file)
+    flatten_fn([{"position_id": "MCX-1", "status": "OPEN"}])
+
+    updated = json.loads(state_file.read_text(encoding="utf-8"))
+    assert updated["positions"][0]["status"] == "CLOSED"
+    assert updated["positions"][0]["exit_reason"] == "WATCHDOG_HEARTBEAT_TIMEOUT"
+    assert updated["positions"][1]["status"] == "CLOSED"
+

@@ -75,3 +75,19 @@ def test_desk_run_once_exception_isolation_on_faulty_position(tmp_path):
     res = desk.run_once()
     assert res["status"] == "OK"
     assert res["open_positions"] == 1
+
+
+def test_corrupt_state_file_raises_and_prevents_silent_empty_trading(tmp_path):
+    import pytest
+
+    bad_state = tmp_path / "corrupt_state.json"
+    bad_state.write_text("{ this is not valid json : [", encoding="utf-8")
+
+    cfg = load_config()
+    with pytest.raises(RuntimeError, match="Corrupt MCX state file"):
+        McxDirectionalDesk(
+            cfg=cfg,
+            paper_mode=True,
+            kite=None,
+            state_path=bad_state,
+        )

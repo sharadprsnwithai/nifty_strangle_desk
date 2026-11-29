@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import sys
@@ -52,6 +53,87 @@ def setup_logging(log_file: str = "logs/mcx_desk.log") -> None:
 logger = logging.getLogger("scripts.run_mcx_desk")
 
 
+def _make_watchdog_flatten_fn(live: bool, state_file: Path):
+    def flatten_positions(open_positions: List[dict]):
+        if not open_positions:
+            return
+        logger.critical("🚨 WATCHDOG FLATTENING %d open positions due to stale heartbeat!", len(open_positions))
+        now_dt = datetime.now(IST)
+
+        if not live:
+            try:
+                raw = json.loads(state_file.read_text(encoding="utf-8"))
+                for pos in raw.get("positions", []):
+                    if pos.get("status") == "OPEN":
+                        pos["status"] = "CLOSED"
+                        pos["exit_reason"] = "WATCHDOG_HEARTBEAT_TIMEOUT"
+                        pos["exit_time"] = now_dt.isoformat()
+                tmp = state_file.with_suffix(".tmp")
+                tmp.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+                os.replace(tmp, state_file)
+                logger.info("Watchdog marked %d paper positions CLOSED.", len(open_positions))
+            except Exception as e:
+                logger.error("Failed to update paper state file on watchdog flatten: %s", e)
+            return
+
+        # LIVE mode: square off through Kite API
+        try:
+            from kite.client import get_kite_client
+            from strategy.mcx_desk.models import McxPosition
+            from strategy.mcx_desk.execution import McxExecutor
+            from strategy.mcx_desk.order_manager import McxOrderManager
+
+            kite = get_kite_client()
+            om = McxOrderManager(kite)
+            executor = McxExecutor(order_manager=om, paper_mode=False)
+
+            syms = set()
+            pos_objs: List[McxPosition] = []
+            for d in open_positions:
+                pos = McxPosition.from_dict(d)
+                pos_objs.append(pos)
+                syms.add(pos.short_leg.tradingsymbol)
+                if pos.hedge_leg:
+                    syms.add(pos.hedge_leg.tradingsymbol)
+
+            kite_syms = [f"MCX:{s}" for s in syms]
+            quote_map = kite.quote(kite_syms) if hasattr(kite, "quote") else {}
+            quotes = {s: quote_map.get(f"MCX:{s}", {}) for s in syms}
+
+            closed_positions = []
+            for pos in pos_objs:
+                closed = executor.exit_position(pos, quotes, reason="WATCHDOG_HEARTBEAT_TIMEOUT", now_ist=now_dt)
+                closed_positions.append(closed)
+
+            raw = json.loads(state_file.read_text(encoding="utf-8"))
+            closed_map = {p.position_id: p.to_dict() for p in closed_positions}
+            updated = []
+            for p in raw.get("positions", []):
+                pid = p.get("position_id")
+                updated.append(closed_map[pid] if pid in closed_map else p)
+            raw["positions"] = updated
+            tmp = state_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+            os.replace(tmp, state_file)
+            logger.info("Watchdog flattened %d live positions and updated state file.", len(closed_positions))
+        except Exception as e:
+            logger.critical("🚨 Live watchdog flatten failed: %s", e, exc_info=True)
+
+    return flatten_positions
+
+
+def _make_watchdog_alert_fn():
+    def alert(msg: str):
+        logger.critical("🚨 [WATCHDOG ALERT] %s", msg)
+        try:
+            from notifications.telegram import TelegramNotifier
+            TelegramNotifier().send_message(f"🚨 <b>[MCX WATCHDOG ALERT]</b>\n{msg}")
+        except Exception as e:
+            logger.error("Failed to send Telegram watchdog alert: %s", e)
+
+    return alert
+
+
 def main() -> int:
     load_dotenv()
     setup_logging()
@@ -66,7 +148,9 @@ def main() -> int:
 
     if args.watchdog:
         logger.info("Starting MCX Watchdog process...")
-        state_file = cfg.live_state_file if args.live else cfg.paper_state_file
+        state_file = Path(cfg.live_state_file if args.live else cfg.paper_state_file)
+        flatten_fn = _make_watchdog_flatten_fn(live=args.live, state_file=state_file)
+        alert_fn = _make_watchdog_alert_fn()
         while True:
             now = datetime.now(IST)
             sess = session_for(now.date())
@@ -76,8 +160,8 @@ def main() -> int:
                 latch_path=cfg.watchdog_latch_file,
                 killswitch_path=cfg.killswitch_file,
                 stale_seconds=cfg.watchdog_stale_seconds,
-                flatten_fn=lambda positions: logger.warning("Watchdog flattening positions: %s", positions),
-                alert_fn=lambda msg: logger.critical("Watchdog alert: %s", msg),
+                flatten_fn=flatten_fn,
+                alert_fn=alert_fn,
                 now_ist=now,
                 session=sess,
             )

@@ -282,7 +282,12 @@ class OrderManager:
             return res
         except Exception as e:
             if order_ids:
-                logger.error("[LIVE] Partial freeze-slice failure on BUY-TO-COVER %s (%d/%d slices placed). Partial order IDs: %s", symbol, len(order_ids), len(slices), order_ids)
+                logger.error("[LIVE] Partial freeze-slice failure on BUY-TO-COVER %s (%d/%d slices placed). Cancelling working slices %s...", symbol, len(order_ids), len(slices), order_ids)
+                for placed_oid in order_ids:
+                    try:
+                        self.cancel_order(placed_oid)
+                    except Exception as c_err:
+                        logger.warning("[LIVE] Failed to cancel slice order %s during exit rollback: %s", placed_oid, c_err)
                 e.placed_order_ids = list(order_ids)
             logger.exception("[LIVE] Failed to place BUY-TO-COVER order for %s (qty: %d, reason: %s): %s", symbol, quantity, reason, e)
             raise
@@ -412,50 +417,3 @@ class OrderManager:
                 logger.exception("[LIVE] Failed to cancel order %s: %s", oid, e)
                 all_ok = False
         return all_ok
-
-    def place_limit_with_retries(
-        self,
-        tradingsymbol: str,
-        exchange: str,
-        side: str,
-        quantity: int,
-        product: str,
-        price_ladder: list[float],
-        tick_size: float = 0.05,
-        max_wait_s: float = 5.0,
-        tag: str = "MCX_DESK",
-    ) -> dict:
-        """Place bounded LIMIT orders along price_ladder without ever escalating to MARKET."""
-        for attempt_px in price_ladder:
-            oid = self.place_order(
-                symbol=tradingsymbol,
-                transaction_type=side,
-                quantity=quantity,
-                order_type="LIMIT",
-                price=float(attempt_px),
-                product=product,
-                tag=tag,
-                exchange=exchange,
-            )
-            if not oid:
-                continue
-            deadline = time.monotonic() + max_wait_s
-            while time.monotonic() < deadline:
-                st = self.check_order_status(oid)
-                status = st.get("status", "")
-                if status == "COMPLETE":
-                    return {
-                        "order_id": oid,
-                        "status": "COMPLETE",
-                        "fill_price": float(st.get("average_price") or attempt_px),
-                    }
-                if status in ("REJECTED", "CANCELLED"):
-                    return {
-                        "order_id": oid,
-                        "status": status,
-                        "status_message": st.get("status_message", ""),
-                        "fill_price": 0.0,
-                    }
-                time.sleep(0.5)
-            self.cancel_order(oid)
-        return {"order_id": None, "status": "UNFILLED", "fill_price": 0.0}

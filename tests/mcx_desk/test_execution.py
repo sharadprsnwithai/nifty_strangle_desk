@@ -84,7 +84,9 @@ def test_default_config_produces_a_trade_on_realistic_chain():
 
 
 def test_hedge_first_entry_and_short_first_exit():
-    om = MagicMock(spec=OrderManager)
+    from strategy.mcx_desk.order_manager import McxOrderManager
+
+    om = MagicMock(spec=McxOrderManager)
     om.place_limit_with_retries.side_effect = [
         {"order_id": "ENTRY_HEDGE", "status": "COMPLETE", "fill_price": 30.0},
         {"order_id": "ENTRY_SHORT", "status": "COMPLETE", "fill_price": 90.0},
@@ -115,3 +117,46 @@ def test_hedge_first_entry_and_short_first_exit():
     # Short closed FIRST
     assert om.place_limit_with_retries.call_args_list[2].kwargs["tradingsymbol"] == "CRUDEOILM26DEC5800PE"
     assert om.place_limit_with_retries.call_args_list[3].kwargs["tradingsymbol"] == "CRUDEOILM26DEC5650PE"
+
+
+def test_mcx_order_manager_real_kite_client_integration():
+    from strategy.mcx_desk.order_manager import McxOrderManager
+
+    fake_kite = MagicMock()
+    fake_kite.place_order.side_effect = ["OID_101", "OID_102"]
+
+    def mock_history(order_id):
+        if order_id == "OID_101":
+            return [{"status": "CANCELLED", "filled_quantity": 0}]
+        return [{"status": "COMPLETE", "filled_quantity": 10, "average_price": 30.5}]
+
+    fake_kite.order_history.side_effect = mock_history
+
+    om = McxOrderManager(fake_kite)
+    res = om.place_limit_with_retries(
+        tradingsymbol="CRUDEOILM26DEC5650PE",
+        exchange="MCX",
+        side="BUY",
+        quantity=10,
+        product="NRML",
+        price_ladder=[30.0, 30.5],
+        tick_size=0.1,
+        max_wait_s=0.01,
+        poll_interval_s=0.01,
+    )
+
+    assert res["status"] == "COMPLETE"
+    assert res["order_id"] == "OID_102"
+    assert res["fill_price"] == 30.5
+    assert fake_kite.place_order.call_count == 2
+
+
+def test_mcx_desk_initializes_mcx_order_manager_in_live_mode():
+    from strategy.mcx_desk.desk import McxDirectionalDesk
+    from strategy.mcx_desk.order_manager import McxOrderManager
+
+    fake_kite = MagicMock()
+    cfg = load_config()
+    desk = McxDirectionalDesk(cfg=cfg, paper_mode=False, kite=fake_kite)
+    assert isinstance(desk.executor.om, McxOrderManager)
+

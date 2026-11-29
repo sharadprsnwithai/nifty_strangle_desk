@@ -25,7 +25,9 @@ def save_access_token_to_env(access_token: str, env_path: Optional[Union[str, Pa
 
     if not target_path.exists():
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_text(f"KITE_ACCESS_TOKEN={access_token}\n", encoding="utf-8")
+        tmp_path = target_path.with_suffix(".tmp")
+        tmp_path.write_text(f"KITE_ACCESS_TOKEN={access_token}\n", encoding="utf-8")
+        os.replace(tmp_path, target_path)
         return True
 
     lines = target_path.read_text(encoding="utf-8").splitlines()
@@ -42,7 +44,9 @@ def save_access_token_to_env(access_token: str, env_path: Optional[Union[str, Pa
     if not updated:
         new_lines.append(f"KITE_ACCESS_TOKEN={access_token}")
 
-    target_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    tmp_path = target_path.with_suffix(".tmp")
+    tmp_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    os.replace(tmp_path, target_path)
     return True
 
 def login_with_totp(

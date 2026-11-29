@@ -1531,8 +1531,9 @@ def test_morning_login_with_existing_kite_preserves_peer_session():
 
 
 def test_10k_exit_underwater_surviving_leg_no_same_tick_cascade(tmp_path):
+    fixed_now = datetime.now().replace(hour=10, minute=15, second=0, microsecond=0)
+    today_str = fixed_now.strftime("%Y-%m-%d")
     state_file = tmp_path / "trades_today.json"
-    today_str = datetime.now().strftime("%Y-%m-%d")
     state = {
         "date": today_str,
         "status": "OPEN",
@@ -1553,7 +1554,9 @@ def test_10k_exit_underwater_surviving_leg_no_same_tick_cascade(tmp_path):
         "NFO:NIFTY26N24300CE": {"last_price": 40.0},
         "NFO:NIFTY26N23800PE": {"last_price": 36.5},
     }
-    with patch.object(desk, "_ensure_kite_session", return_value=mock_kite):
+    with patch.object(desk, "_ensure_kite_session", return_value=mock_kite), \
+         patch("strategy.strangle_desk.datetime") as mock_dt:
+        mock_dt.now.return_value = fixed_now
         res = desk.run_session(lots=10, kite=mock_kite, strategy_max_loss=10000.0, use_leg_sl=True, trail_to_cost=True, execute_once=True, ignore_holidays=True)
 
     assert res["ce"]["status"] == "CLOSED"
@@ -1670,12 +1673,13 @@ def test_nse_fixed_holidays_work_in_2027():
 
 
 def test_failed_10k_exit_does_not_double_submit_sl_or_send_exit_alert(tmp_path):
+    fixed_now = datetime.now().replace(hour=10, minute=15, second=0, microsecond=0)
+    today_str = fixed_now.strftime("%Y-%m-%d")
     om = MagicMock()
     om.mode = "LIVE"
     om.product = "MIS"
     notifier = MagicMock()
     desk = StrangleDesk(order_manager=om, state_file=tmp_path / "trades.json", notifier=notifier)
-    today_str = datetime.now().strftime("%Y-%m-%d")
     desk.save_state({
         "date": today_str,
         "status": "OPEN",
@@ -1696,7 +1700,9 @@ def test_failed_10k_exit_does_not_double_submit_sl_or_send_exit_alert(tmp_path):
         "NFO:NIFTY26N2623800PE": {"last_price": 28.0},
     }
     with patch.object(desk, "_ensure_kite_session", return_value=mock_kite), \
+         patch("strategy.strangle_desk.datetime") as mock_dt, \
          patch.object(desk, "_safe_exit_leg", return_value=False) as mock_exit:
+        mock_dt.now.return_value = fixed_now
         desk.run_session(lots=10, kite=mock_kite, strategy_max_loss=10000.0, use_leg_sl=True, execute_once=True, ignore_holidays=True)
     # _safe_exit_leg must only be tried ONCE this tick (never re-tried as STOP_LOSS in Block #3)
     assert mock_exit.call_count == 1

@@ -274,3 +274,14 @@ def test_order_manager_freeze_slice_failure_rolls_back_first_slice():
     assert rollback_kwargs["transaction_type"] == mock_kite.TRANSACTION_TYPE_BUY
     assert rollback_kwargs["quantity"] == 1755
 
+
+def test_order_manager_freeze_slice_failure_on_exit_cancels_placed_slice():
+    mock_kite = MagicMock()
+    mock_kite.place_order.side_effect = ["ORD_EXIT_1", RuntimeError("Network disconnect on slice 2")]
+
+    om = OrderManager(mode="LIVE", kite=mock_kite)
+    with pytest.raises(RuntimeError, match="Network disconnect on slice 2"):
+        om.buy_to_cover("NIFTY26NOV24200CE", 1950, 30.5, order_type="MARKET")
+
+    mock_kite.cancel_order.assert_called_once_with(variety="regular", order_id="ORD_EXIT_1")
+
