@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -78,9 +78,10 @@ def compute_indicators(g: pd.DataFrame, nifty_ret60: pd.Series) -> pd.DataFrame:
 class StockSwingScanner:
     """Scans the NSE universe for FP-ALL entries and exit signals on open holdings."""
 
-    def __init__(self, config: StockSwingConfig, symbols: Optional[List[str]] = None):
+    def __init__(self, config: StockSwingConfig, symbols: Optional[List[str]] = None, kite_client: Any = None):
         self.config = config
         self.symbols = symbols if symbols is not None else config.default_universe_symbols(config.universe_file)
+        self.kite = kite_client
 
     @staticmethod
     def fetch_nifty_data(period: str = "1y") -> pd.DataFrame:
@@ -126,6 +127,42 @@ class StockSwingScanner:
                 logger.debug("Skipping %s during batch parse: %s", sym, e)
         return out
 
+    def _overlay_kite_quotes(self, raw_map: Dict[str, pd.DataFrame], bar_date: pd.Timestamp) -> None:
+        """Overlay live Kite OHLCV onto today's bar so 15:20 IST scans don't rely on delayed Yahoo candles."""
+        if not self.kite or not raw_map or not hasattr(self.kite, "quote"):
+            return
+        syms = list(raw_map.keys())
+        bar_ts = pd.Timestamp(bar_date).normalize()
+        for i in range(0, len(syms), 400):
+            batch = syms[i : i + 400]
+            instruments = [f"NSE:{s}" for s in batch]
+            try:
+                quotes = self.kite.quote(instruments)
+            except Exception as e:
+                logger.warning("Kite quote overlay failed (falling back to Yahoo): %s", e)
+                return
+            if not isinstance(quotes, dict):
+                continue
+            for sym in batch:
+                q = quotes.get(f"NSE:{sym}")
+                if not isinstance(q, dict):
+                    continue
+                ohlc = q.get("ohlc") or {}
+                ltp = q.get("last_price")
+                vol = q.get("volume")
+                if ltp is None or float(ltp) <= 0:
+                    continue
+                g = raw_map[sym]
+                row_vals = {
+                    "open": float(ohlc.get("open") or ltp),
+                    "high": float(ohlc.get("high") or ltp),
+                    "low": float(ohlc.get("low") or ltp),
+                    "close": float(ltp),
+                    "volume": float(vol if vol is not None else g["volume"].iloc[-1]),
+                }
+                g.loc[bar_ts] = row_vals
+                raw_map[sym] = g.sort_index()
+
     def scan(
         self,
         open_positions: Dict[str, dict],
@@ -139,9 +176,13 @@ class StockSwingScanner:
         nifty_regime_series = (ndf["Close"] > nifty_ema50) & (nifty_ema50 > nifty_ema50.shift(5))
         nifty_ret60 = ndf["Close"].pct_change(60)
         regime_ok = bool(nifty_regime_series.iloc[-2]) if len(nifty_regime_series) >= 2 else False
+        latest_nifty_ts = pd.Timestamp(ndf.index[-1])
+        latest_nifty_date = latest_nifty_ts.date()
 
         target_syms = sorted(set(self.symbols) | set(open_positions.keys()))
         raw_map = stock_data if stock_data is not None else self.fetch_universe_data(target_syms)
+        if stock_data is None and self.kite is not None:
+            self._overlay_kite_quotes(raw_map, latest_nifty_ts)
 
         exits: List[dict] = []
         holds: List[dict] = []
@@ -149,6 +190,22 @@ class StockSwingScanner:
 
         for sym, raw_g in raw_map.items():
             if len(raw_g) < 160:
+                continue
+            last_bar_date = pd.Timestamp(raw_g.index[-1]).date()
+            if last_bar_date != latest_nifty_date:
+                logger.warning("Stale bar for %s (%s != Nifty %s); skipping evaluation.", sym, last_bar_date, latest_nifty_date)
+                if sym in open_positions:
+                    pos = open_positions[sym]
+                    holds.append(
+                        {
+                            "symbol": sym,
+                            "ltp": float(raw_g["close"].iloc[-1]),
+                            "sl_price": float(pos["sl_price"]),
+                            "ema20": float(raw_g["close"].ewm(span=20, adjust=False).mean().iloc[-1]),
+                            "days_held": int(pos.get("days_held", 0)),
+                            "stale": True,
+                        }
+                    )
                 continue
             g = compute_indicators(raw_g, nifty_ret60)
             if len(g) < 2:

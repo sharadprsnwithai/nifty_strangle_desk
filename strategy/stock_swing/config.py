@@ -8,16 +8,17 @@ import os
 
 @dataclass
 class StockSwingConfig:
-    """Configuration for FP-ALL Stock Swing Desk (1.5% risk, 25% cap, max 5 slots)."""
+    """Configuration for FP-ALL Stock Swing Desk (2.0% risk, 33% cap, max 3 slots)."""
 
     total_capital: float = 1_000_000.0
-    risk_pct: float = 0.015          # 1.5% equity risk per trade
-    max_positions: int = 5
-    max_alloc_pct: float = 0.25      # 25% max capital per stock
+    risk_pct: float = 0.02           # 2.0% equity risk per trade
+    max_positions: int = 3
+    max_alloc_pct: float = 0.33      # 33% max capital per stock
     mode: str = "PAPER"              # PAPER or LIVE
     product: str = "CNC"             # Delivery
     order_type: str = "LIMIT"        # LIMIT with buffer or MARKET
     limit_buffer_pct: float = 0.005  # 0.5% marketable limit buffer
+    use_gtt_sl: bool = True          # Place resting GTT stop-loss in LIVE mode
     exec_time: str = "15:20"         # Daily EOD scan & execution time (IST)
     state_file: str = os.path.join("data", "stock_swing_state.json")
     universe_file: str = os.path.join("data", "stock_swing_universe.json")

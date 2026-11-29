@@ -31,7 +31,7 @@ class StockSwingDesk:
         self.config = config
         self.kite = kite_client
         self.notifier = notifier
-        self.scanner = scanner or StockSwingScanner(config)
+        self.scanner = scanner or StockSwingScanner(config, kite_client=kite_client)
         self.order_manager = order_manager or StockOrderManager(config, kite_client=kite_client)
         self.state_file = Path(config.state_file)
         self.state = self._load_state()
@@ -55,6 +55,24 @@ class StockSwingDesk:
         tmp_file.write_text(json.dumps(self.state, indent=2), encoding="utf-8")
         os.replace(tmp_file, self.state_file)
 
+    def _sync_live_cash(self) -> None:
+        """Reconcile local cash with Kite equity available balance in LIVE mode."""
+        if self.config.mode != "LIVE" or not self.kite or not hasattr(self.kite, "margins"):
+            return
+        try:
+            margins = self.kite.margins()
+            if not isinstance(margins, dict):
+                return
+            eq = margins.get("equity") or {}
+            avail = eq.get("available") or {}
+            bal = avail.get("live_balance")
+            if bal is None:
+                bal = eq.get("net")
+            if isinstance(bal, (int, float)) and bal >= 0:
+                self.state["cash"] = float(bal)
+        except Exception as e:
+            logger.warning("Could not sync live Kite cash balance: %s", e)
+
     def _total_equity(self, ltp_map: Dict[str, float]) -> float:
         mtm = sum(
             ltp_map.get(sym, float(pos["entry_price"])) * int(pos["quantity"])
@@ -76,14 +94,86 @@ class StockSwingDesk:
         """Run scan without placing orders."""
         return self.scanner.scan(self.state["positions"], nifty_df=nifty_df, stock_data=stock_data)
 
+    def _reconcile_live_holdings(self, today_str: str, now_time: str) -> List[dict]:
+        """Close out any prior-day positions that were exited intraday (e.g. via GTT SL)."""
+        if self.config.mode != "LIVE" or not self.kite or not self.state["positions"] or not hasattr(self.kite, "holdings"):
+            return []
+        try:
+            holdings = self.kite.holdings()
+        except Exception as e:
+            logger.warning("Could not fetch Kite holdings for reconciliation: %s", e)
+            return []
+        if not isinstance(holdings, list):
+            return []
+
+        held_qty: Dict[str, int] = {}
+        for h in holdings:
+            if not isinstance(h, dict):
+                continue
+            sym = h.get("tradingsymbol")
+            if sym:
+                held_qty[sym] = int(h.get("quantity", 0) or 0) + int(h.get("t1_quantity", 0) or 0)
+
+        reconciled: List[dict] = []
+        for sym in list(self.state["positions"].keys()):
+            pos = self.state["positions"][sym]
+            if pos.get("entry_date") == today_str:
+                continue
+            if held_qty.get(sym, 0) > 0:
+                continue
+
+            qty = int(pos["quantity"])
+            exit_px = float(pos["sl_price"])
+            entry_px = float(pos["entry_price"])
+            pnl = round((exit_px - entry_px) * qty, 2)
+            total_risk = float(pos["risk_per_share"]) * qty
+            r_mult = round(pnl / total_risk, 2) if total_risk > 0 else 0.0
+
+            self.state["cash"] = float(self.state["cash"]) + exit_px * qty
+            del self.state["positions"][sym]
+            trade_rec = {
+                "symbol": sym,
+                "entry_date": pos["entry_date"],
+                "exit_date": today_str,
+                "days_held": int(pos.get("days_held", 0)) + 1,
+                "quantity": qty,
+                "entry_price": entry_px,
+                "exit_price": exit_px,
+                "exit_reason": "GTT_SL_INTRADAY",
+                "net_pnl": pnl,
+                "r_multiple": r_mult,
+            }
+            self.state["closed_trades"].append(trade_rec)
+            reconciled.append(trade_rec)
+            append_trade_ledger(
+                {
+                    "date": today_str,
+                    "desk": "DESK5_STOCK_SWING",
+                    "mode": self.config.mode,
+                    "direction": "LONG",
+                    "instrument": sym,
+                    "lots": 1,
+                    "quantity": qty,
+                    "entry_time": pos.get("entry_time", ""),
+                    "exit_time": now_time,
+                    "entry_price": entry_px,
+                    "exit_price": exit_px,
+                    "why_taken": "FP_ALL_15D_BASE",
+                    "exit_reason": "GTT_SL_INTRADAY",
+                    "realized_pnl": pnl,
+                },
+                ledger_path=self.state_file.parent / "trade_ledger.csv",
+            )
+            logger.info("Reconciled intraday GTT/external exit for %s (%d shares @ Rs %.2f)", sym, qty, exit_px)
+        return reconciled
+
     def execute_daily_rebalance(self, nifty_df=None, stock_data=None) -> Dict[str, Any]:
         """Scan universe, execute exits & 1.5%-risk CNC entries, log ledger, and send Telegram alert."""
-        scan_res = self.scanner.scan(self.state["positions"], nifty_df=nifty_df, stock_data=stock_data)
         now_dt = datetime.datetime.now()
         today_str = now_dt.strftime("%Y-%m-%d")
         now_time = now_dt.strftime("%H:%M:%S")
-
-        executed_exits: List[dict] = []
+        executed_exits: List[dict] = self._reconcile_live_holdings(today_str, now_time)
+        scan_res = self.scanner.scan(self.state["positions"], nifty_df=nifty_df, stock_data=stock_data)
         executed_entries: List[dict] = []
         order_errors: List[str] = []
 
@@ -94,64 +184,74 @@ class StockSwingDesk:
             if not pos:
                 continue
             qty = int(pos["quantity"])
+            self.order_manager.delete_gtt_sl(pos.get("gtt_id"))
             res = self.order_manager.execute_sell(sym, qty, float(ex["ltp"]))
-            if res.get("status") != "COMPLETE":
+            if res.get("status") not in ("COMPLETE", "PARTIAL"):
                 err = f"SELL {sym} x {qty} failed: {res.get('reason', 'unknown')}"
                 logger.error(err)
                 order_errors.append(err)
                 continue
-            if res.get("status") == "COMPLETE":
-                exit_px = float(res["price"])
-                entry_px = float(pos["entry_price"])
-                filled_qty = int(res["quantity"])
-                pnl = round((exit_px - entry_px) * filled_qty, 2)
-                total_risk = float(pos["risk_per_share"]) * filled_qty
-                r_mult = round(pnl / total_risk, 2) if total_risk > 0 else 0.0
 
-                self.state["cash"] = float(self.state["cash"]) + exit_px * filled_qty
+            exit_px = float(res["price"])
+            entry_px = float(pos["entry_price"])
+            filled_qty = int(res["quantity"])
+            pnl = round((exit_px - entry_px) * filled_qty, 2)
+            total_risk = float(pos["risk_per_share"]) * filled_qty
+            r_mult = round(pnl / total_risk, 2) if total_risk > 0 else 0.0
+
+            self.state["cash"] = float(self.state["cash"]) + exit_px * filled_qty
+            remaining_qty = qty - filled_qty
+            if remaining_qty > 0:
+                self.state["positions"][sym]["quantity"] = remaining_qty
+                warn = f"Partial SELL {sym}: {filled_qty}/{qty} filled ({remaining_qty} remaining)"
+                logger.warning(warn)
+                order_errors.append(warn)
+            else:
                 del self.state["positions"][sym]
-                trade_rec = {
-                    "symbol": sym,
-                    "entry_date": pos["entry_date"],
-                    "exit_date": today_str,
-                    "days_held": ex["days_held"],
+
+            trade_rec = {
+                "symbol": sym,
+                "entry_date": pos["entry_date"],
+                "exit_date": today_str,
+                "days_held": ex["days_held"],
+                "quantity": filled_qty,
+                "entry_price": entry_px,
+                "exit_price": exit_px,
+                "exit_reason": ex["exit_reason"],
+                "net_pnl": pnl,
+                "r_multiple": r_mult,
+            }
+            self.state["closed_trades"].append(trade_rec)
+            executed_exits.append(trade_rec)
+
+            append_trade_ledger(
+                {
+                    "date": today_str,
+                    "desk": "DESK5_STOCK_SWING",
+                    "mode": self.config.mode,
+                    "direction": "LONG",
+                    "instrument": sym,
+                    "lots": 1,
                     "quantity": filled_qty,
+                    "entry_time": pos.get("entry_time", ""),
+                    "exit_time": now_time,
                     "entry_price": entry_px,
                     "exit_price": exit_px,
+                    "why_taken": "FP_ALL_15D_BASE",
                     "exit_reason": ex["exit_reason"],
-                    "net_pnl": pnl,
-                    "r_multiple": r_mult,
-                }
-                self.state["closed_trades"].append(trade_rec)
-                executed_exits.append(trade_rec)
-
-                append_trade_ledger(
-                    {
-                        "date": today_str,
-                        "desk": "DESK5_STOCK_SWING",
-                        "mode": self.config.mode,
-                        "direction": "LONG",
-                        "instrument": sym,
-                        "lots": 1,
-                        "quantity": filled_qty,
-                        "entry_time": pos.get("entry_time", ""),
-                        "exit_time": now_time,
-                        "entry_price": entry_px,
-                        "exit_price": exit_px,
-                        "why_taken": "FP_ALL_15D_BASE",
-                        "exit_reason": ex["exit_reason"],
-                        "realized_pnl": pnl,
-                    },
-                    ledger_path=self.state_file.parent / "trade_ledger.csv",
-                )
+                    "realized_pnl": pnl,
+                },
+                ledger_path=self.state_file.parent / "trade_ledger.csv",
+            )
 
         # Update days_held for continuing positions
         for h in scan_res["holds"]:
             sym = h["symbol"]
-            if sym in self.state["positions"]:
+            if sym in self.state["positions"] and not h.get("stale", False):
                 self.state["positions"][sym]["days_held"] = h["days_held"]
 
         # 2. Process new entries
+        self._sync_live_cash()
         ltp_map = {h["symbol"]: float(h["ltp"]) for h in scan_res["holds"]}
         for c in scan_res["candidates"]:
             ltp_map[c["symbol"]] = float(c["ltp"])
@@ -170,28 +270,34 @@ class StockSwingDesk:
                 continue
 
             res = self.order_manager.execute_buy(sym, qty, float(cand["ltp"]))
-            if res.get("status") != "COMPLETE":
+            if res.get("status") not in ("COMPLETE", "PARTIAL"):
                 err = f"BUY {sym} x {qty} failed: {res.get('reason', 'unknown')}"
                 logger.error(err)
                 order_errors.append(err)
                 continue
-            if res.get("status") == "COMPLETE":
-                fill_px = float(res["price"])
-                filled_qty = int(res["quantity"])
-                self.state["cash"] = float(self.state["cash"]) - fill_px * filled_qty
-                pos_rec = {
-                    "symbol": sym,
-                    "entry_date": today_str,
-                    "entry_time": now_time,
-                    "entry_price": fill_px,
-                    "quantity": filled_qty,
-                    "sl_price": float(cand["sl_price"]),
-                    "risk_per_share": float(cand["risk_per_share"]),
-                    "days_held": 0,
-                    "order_id": res.get("order_id", ""),
-                }
-                self.state["positions"][sym] = pos_rec
-                executed_entries.append({**pos_rec, "vol_ratio": cand["vol_ratio"]})
+
+            fill_px = float(res["price"])
+            filled_qty = int(res["quantity"])
+            if res.get("status") == "PARTIAL":
+                warn = f"Partial BUY {sym}: {filled_qty}/{qty} filled @ Rs {fill_px:.2f}"
+                logger.warning(warn)
+                order_errors.append(warn)
+            self.state["cash"] = max(0.0, float(self.state["cash"]) - fill_px * filled_qty)
+            gtt_id = self.order_manager.place_gtt_sl(sym, filled_qty, float(cand["sl_price"]), fill_px)
+            pos_rec = {
+                "symbol": sym,
+                "entry_date": today_str,
+                "entry_time": now_time,
+                "entry_price": fill_px,
+                "quantity": filled_qty,
+                "sl_price": float(cand["sl_price"]),
+                "risk_per_share": float(cand["risk_per_share"]),
+                "days_held": 0,
+                "order_id": res.get("order_id", ""),
+                "gtt_id": gtt_id,
+            }
+            self.state["positions"][sym] = pos_rec
+            executed_entries.append({**pos_rec, "vol_ratio": cand["vol_ratio"]})
 
         self.state["last_run_date"] = today_str
         self._save_state()
@@ -214,7 +320,7 @@ class StockSwingDesk:
             return
         regime_tag = "ON" if scan_res["regime_ok"] else "OFF (Cash)"
         lines = [
-            f"<b>[STOCK SWING - {self.config.mode}] FP-ALL Daily Scan (Risk 1.5%)</b>",
+            f"<b>[STOCK SWING - {self.config.mode}] FP-ALL Daily Scan (Risk {self.config.risk_pct * 100:.1f}%)</b>",
             f"Nifty50: {scan_res['nifty_close']} (EMA50: {scan_res['nifty_ema50']}) | Regime: <b>{regime_tag}</b>",
         ]
         if exits:

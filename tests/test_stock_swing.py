@@ -156,3 +156,188 @@ def test_order_failure_notifies_telegram(tmp_path):
     assert "Insufficient funds" in res["errors"][0]
     assert notifier.send_message.called
     assert "Order Errors" in notifier.send_message.call_args[0][0]
+
+
+def test_partial_fill_on_timeout_is_recorded(tmp_path):
+    cfg = StockSwingConfig(
+        total_capital=1_000_000.0,
+        risk_pct=0.015,
+        mode="LIVE",
+        use_gtt_sl=True,
+        state_file=str(tmp_path / "stock_swing_state.json"),
+    )
+    kite = MagicMock()
+    kite.VARIETY_REGULAR = "regular"
+    kite.EXCHANGE_NSE = "NSE"
+    kite.TRANSACTION_TYPE_BUY = "BUY"
+    kite.PRODUCT_CNC = "CNC"
+    kite.ORDER_TYPE_LIMIT = "LIMIT"
+    kite.place_order.return_value = "ORD_PART"
+    kite.orders.return_value = [
+        {"order_id": "ORD_PART", "status": "CANCELLED", "filled_quantity": 40, "average_price": 515.0}
+    ]
+    kite.margins.return_value = {"equity": {"available": {"live_balance": 1_000_000.0}}}
+    kite.place_gtt.return_value = {"trigger_id": 9901}
+    notifier = MagicMock()
+
+    desk = StockSwingDesk(config=cfg, kite_client=kite, notifier=notifier)
+    res = desk.execute_daily_rebalance(
+        nifty_df=_make_nifty_df(bullish=True),
+        stock_data={"TESTSTOCK": _make_fp_all_breakout_stock()},
+    )
+    assert len(res["entries"]) == 1
+    assert desk.state["positions"]["TESTSTOCK"]["quantity"] == 40
+    assert desk.state["positions"]["TESTSTOCK"]["gtt_id"] == "9901"
+    assert any("Partial BUY" in e for e in res["errors"])
+
+
+def test_partial_sell_preserves_remaining_position(tmp_path):
+    cfg = StockSwingConfig(
+        total_capital=1_000_000.0,
+        risk_pct=0.015,
+        mode="LIVE",
+        use_gtt_sl=True,
+        state_file=str(tmp_path / "stock_swing_state.json"),
+    )
+    kite = MagicMock()
+    kite.VARIETY_REGULAR = "regular"
+    kite.EXCHANGE_NSE = "NSE"
+    kite.TRANSACTION_TYPE_SELL = "SELL"
+    kite.PRODUCT_CNC = "CNC"
+    kite.ORDER_TYPE_LIMIT = "LIMIT"
+    kite.holdings.return_value = [{"tradingsymbol": "TESTSTOCK", "quantity": 60, "t1_quantity": 0}]
+    kite.place_order.return_value = "ORD_SELL_60"
+    kite.orders.return_value = [
+        {"order_id": "ORD_SELL_60", "status": "COMPLETE", "filled_quantity": 60, "average_price": 480.0}
+    ]
+
+    desk = StockSwingDesk(config=cfg, kite_client=kite)
+    desk.state["positions"]["TESTSTOCK"] = {
+        "symbol": "TESTSTOCK",
+        "entry_date": "2025-10-01",
+        "entry_time": "15:20:00",
+        "entry_price": 515.0,
+        "quantity": 100,
+        "sl_price": 490.0,
+        "risk_per_share": 25.0,
+        "days_held": 3,
+        "gtt_id": "9901",
+    }
+
+    stock_df = _make_fp_all_breakout_stock()
+    # Force SL hit on final bar
+    stock_df.iloc[-1, stock_df.columns.get_loc("low")] = 480.0
+    stock_df.iloc[-1, stock_df.columns.get_loc("close")] = 480.0
+
+    res = desk.execute_daily_rebalance(nifty_df=_make_nifty_df(bullish=True), stock_data={"TESTSTOCK": stock_df})
+    assert len(res["exits"]) == 1
+    assert res["exits"][0]["quantity"] == 60
+    assert desk.state["positions"]["TESTSTOCK"]["quantity"] == 40
+    assert any("Partial SELL" in e for e in res["errors"])
+    kite.delete_gtt.assert_called_once_with(9901)
+
+
+def test_stale_bar_skipped_in_scanner(tmp_path):
+    cfg = StockSwingConfig(state_file=str(tmp_path / "state.json"))
+    desk = StockSwingDesk(config=cfg)
+
+    nifty_df = _make_nifty_df(bullish=True)
+    # Stock data ends 1 business day earlier than Nifty
+    stale_stock = _make_fp_all_breakout_stock().iloc[:-1]
+
+    scan = desk.scan_only(nifty_df=nifty_df, stock_data={"STALESTOCK": stale_stock})
+    assert len(scan["candidates"]) == 0
+
+
+def test_kite_quote_overlay_updates_today_bar(tmp_path):
+    cfg = StockSwingConfig(mode="LIVE", state_file=str(tmp_path / "state.json"))
+    kite = MagicMock()
+    nifty_df = _make_nifty_df(bullish=True)
+    latest_ts = nifty_df.index[-1]
+
+    stock_df = _make_fp_all_breakout_stock()
+    # Simulate Yahoo missing today's bar while Kite quote has it
+    stale_yf_map = {"TESTSTOCK": stock_df.iloc[:-1].copy()}
+    last_bar = stock_df.iloc[-1]
+    kite.quote.return_value = {
+        "NSE:TESTSTOCK": {
+            "last_price": float(last_bar["close"]),
+            "volume": float(last_bar["volume"]),
+            "ohlc": {
+                "open": float(last_bar["open"]),
+                "high": float(last_bar["high"]),
+                "low": float(last_bar["low"]),
+            },
+        }
+    }
+
+    desk = StockSwingDesk(config=cfg, kite_client=kite)
+    desk.scanner._overlay_kite_quotes(stale_yf_map, latest_ts)
+    assert pd.Timestamp(stale_yf_map["TESTSTOCK"].index[-1]).date() == pd.Timestamp(latest_ts).date()
+    assert float(stale_yf_map["TESTSTOCK"]["close"].iloc[-1]) == float(last_bar["close"])
+
+
+def test_intraday_gtt_exit_reconciled_on_rebalance(tmp_path):
+    cfg = StockSwingConfig(
+        total_capital=1_000_000.0,
+        mode="LIVE",
+        state_file=str(tmp_path / "stock_swing_state.json"),
+    )
+    kite = MagicMock()
+    kite.holdings.return_value = []  # GTT already sold the shares intraday
+    kite.margins.return_value = {"equity": {"available": {"live_balance": 1_000_000.0}}}
+
+    desk = StockSwingDesk(config=cfg, kite_client=kite)
+    desk.state["positions"]["GTTSTOCK"] = {
+        "symbol": "GTTSTOCK",
+        "entry_date": "2025-10-01",
+        "entry_time": "15:20:00",
+        "entry_price": 500.0,
+        "quantity": 100,
+        "sl_price": 480.0,
+        "risk_per_share": 20.0,
+        "days_held": 2,
+        "gtt_id": "8801",
+    }
+
+    res = desk.execute_daily_rebalance(
+        nifty_df=_make_nifty_df(bullish=False),
+        stock_data={"GTTSTOCK": _make_fp_all_breakout_stock()},
+    )
+    assert "GTTSTOCK" not in desk.state["positions"]
+    assert len(res["exits"]) == 1
+    assert res["exits"][0]["exit_reason"] == "GTT_SL_INTRADAY"
+    assert res["exits"][0]["exit_price"] == 480.0
+
+
+def test_time_stop_after_10_days_below_half_r(tmp_path):
+    cfg = StockSwingConfig(state_file=str(tmp_path / "state.json"))
+    desk = StockSwingDesk(config=cfg)
+    nifty_df = _make_nifty_df(bullish=True)
+    stock_df = _make_fp_all_breakout_stock()
+
+    # Held 12 days, flat (+0.09R) at 515 vs entry 513, still above EMA20 and SL 490
+    desk.state["positions"]["TESTSTOCK"] = {
+        "symbol": "TESTSTOCK",
+        "entry_date": "2025-10-01",
+        "entry_price": 513.0,
+        "quantity": 100,
+        "sl_price": 490.0,
+        "risk_per_share": 23.0,
+        "days_held": 12,
+    }
+    scan = desk.scanner.scan(desk.state["positions"], nifty_df=nifty_df, stock_data={"TESTSTOCK": stock_df})
+    assert len(scan["exits"]) == 1
+    assert scan["exits"][0]["exit_reason"] == "TIME_STOP"
+
+
+def test_default_3_slots_2pct_risk_33pct_cap(tmp_path):
+    cfg = StockSwingConfig(state_file=str(tmp_path / "state.json"))
+    assert cfg.max_positions == 3
+    assert cfg.risk_pct == 0.02
+    assert cfg.max_alloc_pct == 0.33
+    desk = StockSwingDesk(config=cfg)
+    # 2.0% risk (20,000) / 50 = 400 shares (200,000 < 330,000 cap)
+    assert desk.compute_position_qty(1_000_000.0, 1_000_000.0, 500.0, 450.0) == 400
+    # Tight SL (3%): 2.0% risk (20,000) / 15 = 1333 shares, capped at 33% (330,000 / 500 = 660)
+    assert desk.compute_position_qty(1_000_000.0, 1_000_000.0, 500.0, 485.0) == 660

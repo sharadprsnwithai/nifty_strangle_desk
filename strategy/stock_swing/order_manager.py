@@ -25,20 +25,32 @@ class StockOrderManager:
 
     def _poll_order_fill(self, order_id: str, max_wait_sec: int = 5) -> Dict[str, Any]:
         start = time.time()
+        last_filled_qty = 0
+        last_avg_price = 0.0
         while time.time() - start < max_wait_sec:
             try:
                 orders = self.kite.orders()
                 for o in orders:
                     if str(o.get("order_id")) == str(order_id):
                         status = o.get("status")
+                        last_filled_qty = int(o.get("filled_quantity", 0) or 0)
+                        last_avg_price = float(o.get("average_price", 0.0) or 0.0)
                         if status == "COMPLETE":
                             return {
                                 "status": "COMPLETE",
                                 "order_id": order_id,
-                                "filled_qty": int(o.get("filled_quantity", 0)),
-                                "avg_price": float(o.get("average_price", 0.0)),
+                                "filled_qty": last_filled_qty,
+                                "avg_price": last_avg_price,
                             }
                         if status in ("REJECTED", "CANCELLED"):
+                            if last_filled_qty > 0:
+                                return {
+                                    "status": "PARTIAL",
+                                    "order_id": order_id,
+                                    "filled_qty": last_filled_qty,
+                                    "avg_price": last_avg_price,
+                                    "reason": o.get("status_message", f"Order {status} with partial fill"),
+                                }
                             return {
                                 "status": "FAILED",
                                 "reason": o.get("status_message", f"Order {status}"),
@@ -49,8 +61,29 @@ class StockOrderManager:
 
         try:
             self.kite.cancel_order(variety=self.kite.VARIETY_REGULAR, order_id=order_id)
-        except Exception:
-            pass
+            time.sleep(0.2)
+            for o in self.kite.orders():
+                if str(o.get("order_id")) == str(order_id):
+                    last_filled_qty = int(o.get("filled_quantity", 0) or 0)
+                    last_avg_price = float(o.get("average_price", 0.0) or 0.0)
+                    if o.get("status") == "COMPLETE":
+                        return {
+                            "status": "COMPLETE",
+                            "order_id": order_id,
+                            "filled_qty": last_filled_qty,
+                            "avg_price": last_avg_price,
+                        }
+        except Exception as e:
+            logger.warning("Cancel/recheck error for %s: %s", order_id, e)
+
+        if last_filled_qty > 0:
+            return {
+                "status": "PARTIAL",
+                "order_id": order_id,
+                "filled_qty": last_filled_qty,
+                "avg_price": last_avg_price,
+                "reason": f"Order {order_id} timed out with partial fill ({last_filled_qty} shares).",
+            }
         return {"status": "FAILED", "reason": f"Order {order_id} timed out and was cancelled."}
 
     def execute_buy(self, symbol: str, quantity: int, current_price: float) -> Dict[str, Any]:
@@ -93,14 +126,15 @@ class StockOrderManager:
                     order_type=self.kite.ORDER_TYPE_MARKET,
                 )
             fill = self._poll_order_fill(order_id)
-            if fill["status"] == "COMPLETE":
+            if fill["status"] in ("COMPLETE", "PARTIAL"):
                 return {
-                    "status": "COMPLETE",
+                    "status": fill["status"],
                     "mode": "LIVE",
                     "order_id": order_id,
                     "symbol": symbol,
                     "quantity": fill["filled_qty"] or quantity,
                     "price": fill["avg_price"] or current_price,
+                    "reason": fill.get("reason", ""),
                 }
             return fill
         except Exception as e:
@@ -162,16 +196,59 @@ class StockOrderManager:
                     order_type=self.kite.ORDER_TYPE_MARKET,
                 )
             fill = self._poll_order_fill(order_id)
-            if fill["status"] == "COMPLETE":
+            if fill["status"] in ("COMPLETE", "PARTIAL"):
                 return {
-                    "status": "COMPLETE",
+                    "status": fill["status"],
                     "mode": "LIVE",
                     "order_id": order_id,
                     "symbol": symbol,
                     "quantity": fill["filled_qty"] or sell_qty,
                     "price": fill["avg_price"] or current_price,
+                    "reason": fill.get("reason", ""),
                 }
             return fill
         except Exception as e:
             logger.error("[LIVE SELL FAILED] %s: %s", symbol, e)
             return {"status": "FAILED", "reason": str(e), "symbol": symbol}
+
+    def place_gtt_sl(self, symbol: str, quantity: int, sl_price: float, last_price: float) -> Optional[str]:
+        """Place a single-leg CNC GTT stop-loss order in LIVE mode for intraday protection."""
+        if self.config.mode == "PAPER" or not self.kite or not self.config.use_gtt_sl:
+            return None
+        if quantity < 1 or sl_price <= 0 or not hasattr(self.kite, "place_gtt"):
+            return None
+        try:
+            limit_px = self._round_tick(sl_price * (1.0 - self.config.limit_buffer_pct))
+            trigger_px = self._round_tick(sl_price)
+            res = self.kite.place_gtt(
+                trigger_type=getattr(self.kite, "GTT_TYPE_SINGLE", "single"),
+                tradingsymbol=symbol,
+                exchange=getattr(self.kite, "EXCHANGE_NSE", "NSE"),
+                trigger_values=[trigger_px],
+                last_price=float(last_price),
+                orders=[
+                    {
+                        "transaction_type": getattr(self.kite, "TRANSACTION_TYPE_SELL", "SELL"),
+                        "quantity": int(quantity),
+                        "order_type": getattr(self.kite, "ORDER_TYPE_LIMIT", "LIMIT"),
+                        "product": getattr(self.kite, "PRODUCT_CNC", "CNC"),
+                        "price": limit_px,
+                    }
+                ],
+            )
+            if isinstance(res, dict) and "trigger_id" in res:
+                return str(res["trigger_id"])
+            if isinstance(res, (int, str)) and str(res).strip():
+                return str(res)
+        except Exception as e:
+            logger.warning("Failed to place GTT SL for %s: %s", symbol, e)
+        return None
+
+    def delete_gtt_sl(self, gtt_id: Optional[str]) -> None:
+        """Cancel an existing GTT stop-loss order in LIVE mode."""
+        if self.config.mode == "PAPER" or not self.kite or not gtt_id or not hasattr(self.kite, "delete_gtt"):
+            return
+        try:
+            self.kite.delete_gtt(int(gtt_id) if str(gtt_id).isdigit() else gtt_id)
+        except Exception as e:
+            logger.warning("Failed to delete GTT %s: %s", gtt_id, e)
