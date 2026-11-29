@@ -1796,6 +1796,22 @@ def test_run_scheduler_sends_sod_desk_plan_telegram(tmp_path):
     assert "Desk 4 (Directional ORB):</b> ACTIVE" in msg
 
 
+def test_run_strategy_wires_regime_classifier_by_default(tmp_path):
+    with patch("run_strategy.load_config"), \
+         patch("run_strategy.get_kite_client"), \
+         patch("run_strategy.StrangleDesk") as mock_desk_cls:
+        mock_desk = MagicMock()
+        mock_desk.state_file = tmp_path / "trades_today.json"
+        mock_desk_cls.return_value = mock_desk
+        exit_code = run_strategy_cli(["--paper", "--once"])
+        assert exit_code == 0
+        kwargs = mock_desk_cls.call_args.kwargs
+        assert "regime_classifier" in kwargs
+        from strategy.nifty_regime import NiftyRegimeClassifier
+        assert isinstance(kwargs["regime_classifier"], NiftyRegimeClassifier)
+
+
+
 
 
 

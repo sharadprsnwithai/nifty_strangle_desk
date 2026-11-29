@@ -103,6 +103,15 @@ def run_strategy_cli(args=None) -> int:
     desk_kwargs = {}
     if parsed.regime_file:
         desk_kwargs["regime_file"] = parsed.regime_file
+    if parsed.regime_filter:
+        try:
+            from strategy.nifty_regime import NiftyRegimeClassifier
+            regime_file_path = Path(parsed.regime_file) if parsed.regime_file else (
+                state_file_path.parent / "nifty_regime.json" if state_file_path else Path("data/nifty_regime.json")
+            )
+            desk_kwargs["regime_classifier"] = NiftyRegimeClassifier(state_file=regime_file_path, notifier=notifier)
+        except Exception as e:
+            logger.warning("Failed to initialize NiftyRegimeClassifier for StrangleDesk: %s", e)
     desk = StrangleDesk(order_manager=om, state_file=state_file_path, notifier=notifier, **desk_kwargs)
     logger.info(
         "Strangle config | mode=%s lots=%d max_loss=Rs %.0f use_leg_sl=%s trail_to_cost=%s "

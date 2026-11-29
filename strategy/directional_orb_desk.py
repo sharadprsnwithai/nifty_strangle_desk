@@ -182,10 +182,10 @@ class DirectionalOrbDesk:
             except Exception as e:
                 logger.warning("Telegram notification failed: %s", e)
 
-    def get_regime(self, kite: Any, now_dt: Optional[datetime] = None) -> Optional[str]:
+    def get_regime_decision(self, kite: Any, now_dt: Optional[datetime] = None) -> Tuple[Optional[str], Optional[str]]:
         """
         Check or evaluate the NIFTY regime for today.
-        Returns 'DIRECTIONAL', 'NON_DIRECTIONAL', 'CASH_SKIP', or None if disabled/unresolved.
+        Returns (regime, direction) e.g. ('DIRECTIONAL', 'BULL') or (None, None).
         """
         ref_dt = now_dt or datetime.now()
         today = ref_dt.date()
@@ -196,7 +196,9 @@ class DirectionalOrbDesk:
                 data = json.loads(self.regime_file.read_text(encoding="utf-8"))
                 ts = data.get("timestamp", "")
                 if ts and datetime.fromisoformat(ts).date() == today:
-                    return str(data.get("regime", "")).upper() or None
+                    regime = str(data.get("regime", "")).upper() or None
+                    direction = str(data.get("direction", "")).upper() or None
+                    return regime, direction
             except Exception as e:
                 logger.warning("Error reading regime file %s: %s", self.regime_file, e)
 
@@ -204,11 +206,19 @@ class DirectionalOrbDesk:
         if self.regime_classifier is not None and kite is not None:
             try:
                 dec = self.regime_classifier.evaluate_0945(kite=kite, now_dt=ref_dt)
-                return dec.regime
+                return dec.regime, dec.direction
             except Exception as e:
                 logger.warning("Error evaluating regime via classifier: %s", e)
 
-        return None
+        return None, None
+
+    def get_regime(self, kite: Any, now_dt: Optional[datetime] = None) -> Optional[str]:
+        """
+        Check or evaluate the NIFTY regime for today.
+        Returns 'DIRECTIONAL', 'NON_DIRECTIONAL', 'CASH_SKIP', or None if disabled/unresolved.
+        """
+        regime, _ = self.get_regime_decision(kite, now_dt)
+        return regime
 
     @staticmethod
     def evaluate_signal(
@@ -220,10 +230,12 @@ class DirectionalOrbDesk:
         max_orb_width_pct: float = 0.65,
         use_rsi_filter: bool = True,
         now_dt: Optional[datetime] = None,
+        expected_direction: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Evaluate completed 5m NIFTY bars for an ORB + TWAP + EMA(9/21) + ADX(14) + MTF RSI breakout signal.
         Drops any currently forming 5m/15m bar when now_dt is provided.
+        Filters for expected_direction ('BULL' or 'BEAR') if specified by regime classifier.
         """
         if bars_df is None or bars_df.empty:
             return None
@@ -275,6 +287,12 @@ class DirectionalOrbDesk:
             return None
 
         if close > orb_high and close > twap and ema9 > ema21:
+            if expected_direction and expected_direction.upper() == "BEAR":
+                logger.info(
+                    "[ORB] BULL breakout @ %s blocked by regime direction filter (expected %s)",
+                    latest["dt"].strftime("%H:%M"), expected_direction,
+                )
+                return None
             if use_rsi_filter and not (rsi5 > rsi15 and rsi5 > 50.0):
                 logger.info(
                     "[ORB] BULL breakout @ %s blocked by RSI | Spot=%.2f RSI5=%.2f RSI15=%.2f (need RSI5>RSI15 & >50)",
@@ -298,6 +316,12 @@ class DirectionalOrbDesk:
                 "bar_time": latest["dt"].strftime("%H:%M"),
             }
         if close < orb_low and close < twap and ema9 < ema21:
+            if expected_direction and expected_direction.upper() == "BULL":
+                logger.info(
+                    "[ORB] BEAR breakout @ %s blocked by regime direction filter (expected %s)",
+                    latest["dt"].strftime("%H:%M"), expected_direction,
+                )
+                return None
             if use_rsi_filter and not (rsi5 < rsi15 and rsi5 < 50.0):
                 logger.info(
                     "[ORB] BEAR breakout @ %s blocked by RSI | Spot=%.2f RSI5=%.2f RSI15=%.2f (need RSI5<RSI15 & <50)",
@@ -657,6 +681,8 @@ class DirectionalOrbDesk:
         limit_buffer_pct: float = 0.05,
         now_dt: Optional[datetime] = None,
         enforce_regime: bool = True,
+        orb_buffer_sec: int = 0,
+        candle_buffer_sec: int = 0,
     ) -> str:
         """Run one monitoring/execution cycle. Returns current state status."""
         now_dt = now_dt or datetime.now()
@@ -667,21 +693,36 @@ class DirectionalOrbDesk:
             return "CLOSED"
 
         if status == "IDLE":
-            if now_t < orb_end_time or now_t > entry_cutoff_time or now_t >= exit_cutoff_time:
+            if orb_buffer_sec > 0:
+                orb_effective_dt = datetime.combine(now_dt.date(), orb_end_time) + timedelta(seconds=orb_buffer_sec)
+                if now_dt < orb_effective_dt:
+                    return "IDLE"
+            elif now_t < orb_end_time:
                 return "IDLE"
+
+            if now_t > entry_cutoff_time or now_t >= exit_cutoff_time:
+                return "IDLE"
+
+            if candle_buffer_sec > 0:
+                if (now_dt.minute % 5 == 0) and (now_dt.second < candle_buffer_sec):
+                    return "IDLE"
+
             cur_bar_start = now_dt.replace(minute=(now_dt.minute // 5) * 5, second=0, microsecond=0, tzinfo=None)
             if self._last_checked_bar_start == cur_bar_start:
                 return "IDLE"
             self._last_checked_bar_start = cur_bar_start
 
+            expected_direction = None
             if enforce_regime:
-                regime = self.get_regime(kite, now_dt)
+                regime, pred_direction = self.get_regime_decision(kite, now_dt)
                 if regime is not None and regime != "DIRECTIONAL":
                     logger.info(
                         "[ORB] Breakout scan skipped: Market regime is '%s' (only DIRECTIONAL permitted)",
                         regime,
                     )
                     return "IDLE"
+                if regime == "DIRECTIONAL" and pred_direction in ("BULL", "BEAR"):
+                    expected_direction = pred_direction
 
             bars_df = self._fetch_recent_5m_bars(kite, now_dt)
             signal = self.evaluate_signal(
@@ -693,6 +734,7 @@ class DirectionalOrbDesk:
                 max_orb_width_pct=max_orb_width_pct,
                 use_rsi_filter=use_rsi_filter,
                 now_dt=now_dt,
+                expected_direction=expected_direction,
             )
             if signal:
                 self.enter_position(

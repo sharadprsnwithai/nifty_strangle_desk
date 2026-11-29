@@ -55,6 +55,8 @@ def main(args=None) -> int:
     parser.add_argument("--regime-filter", dest="regime_filter", action="store_true", default=True, help="Enforce 09:45 LLM market regime filter (default: True)")
     parser.add_argument("--no-regime-filter", dest="regime_filter", action="store_false")
     parser.add_argument("--regime-file", type=str, default="data/nifty_regime.json", help="Path to nifty regime JSON file")
+    parser.add_argument("--candle-buffer", type=int, default=5, help="Seconds buffer after 5m candle close (default: 5)")
+    parser.add_argument("--orb-buffer", type=int, default=5, help="Seconds buffer after ORB window ends (default: 5)")
     parser.add_argument("--order-type", choices=["LIMIT", "MARKET"], default="LIMIT")
     parser.add_argument("--limit-buffer-pct", type=float, default=0.05)
     parser.add_argument("--product", choices=["MIS", "NRML"], default="MIS")
@@ -77,11 +79,23 @@ def main(args=None) -> int:
     )
     notifier = TelegramNotifier(bot_token=config.telegram_bot_token, chat_id=config.telegram_chat_id)
     om = OrderManager(mode=mode, kite=kite if mode == "LIVE" else None, product=parsed.product)
+
+    regime_file_path = Path(parsed.regime_file) if parsed.regime_file else None
+    classifier = None
+    if parsed.regime_filter:
+        try:
+            from strategy.nifty_regime import NiftyRegimeClassifier
+            effective_regime_file = regime_file_path or Path("data/nifty_regime.json")
+            classifier = NiftyRegimeClassifier(state_file=effective_regime_file, notifier=notifier)
+        except Exception as e:
+            logger.warning("Failed to initialize NiftyRegimeClassifier: %s", e)
+
     desk = DirectionalOrbDesk(
         order_manager=om,
         state_file=Path(parsed.state_file) if parsed.state_file else None,
         notifier=notifier,
-        regime_file=Path(parsed.regime_file) if parsed.regime_file else None,
+        regime_file=regime_file_path,
+        regime_classifier=classifier,
     )
 
     step_kwargs = dict(
@@ -101,6 +115,8 @@ def main(args=None) -> int:
         order_type=parsed.order_type,
         limit_buffer_pct=parsed.limit_buffer_pct,
         enforce_regime=parsed.regime_filter,
+        candle_buffer_sec=parsed.candle_buffer,
+        orb_buffer_sec=parsed.orb_buffer,
     )
 
     logger.info(
