@@ -96,6 +96,7 @@ class McxDirectionalDesk:
         self.specs: Dict[str, CommoditySpec] = {}
         self._loaded_date: Optional[Any] = None
         self._last_reconcile_ts: float = 0.0
+        self._last_evaluated_bar: Dict[str, datetime] = {}
         self._load_state()
 
     def _load_state(self) -> None:
@@ -137,31 +138,35 @@ class McxDirectionalDesk:
         if not open_positions:
             return 0
 
+        # Batch-fetch live quotes for all open positions in ONE single Kite API call
+        batch_quotes: Dict[str, dict] = {}
+        if self.kite is not None:
+            all_symbols = set()
+            for p in open_positions:
+                all_symbols.add(f"MCX:{p.short_leg.tradingsymbol}")
+                if p.hedge_leg is not None:
+                    all_symbols.add(f"MCX:{p.hedge_leg.tradingsymbol}")
+            if all_symbols:
+                try:
+                    raw_q = self.kite.quote(list(all_symbols))
+                    for k, v in raw_q.items():
+                        clean_sym = k.split(":")[-1]
+                        depth = v.get("depth", {})
+                        buys = depth.get("buy", [])
+                        sells = depth.get("sell", [])
+                        batch_quotes[clean_sym] = {
+                            "bid": float(buys[0]["price"]) if buys and buys[0].get("price", 0) > 0 else float(v.get("last_price", 0)),
+                            "ask": float(sells[0]["price"]) if sells and sells[0].get("price", 0) > 0 else float(v.get("last_price", 0)),
+                            "last_price": float(v.get("last_price", 0)),
+                        }
+                except Exception as qe:
+                    logger.warning("Failed to batch-fetch live quotes for open positions: %s", qe)
+
         for pos in open_positions:
             try:
                 blackout_flatten, b_reason = self.blackout.should_flatten_before_event(pos.symbol, now)
-                # 1. Fetch current quotes
-                quotes: Dict[str, dict] = {}
                 s_sym = pos.short_leg.tradingsymbol
-                symbols_to_quote = [f"MCX:{s_sym}"]
-                if pos.hedge_leg is not None:
-                    symbols_to_quote.append(f"MCX:{pos.hedge_leg.tradingsymbol}")
-
-                if self.kite is not None:
-                    try:
-                        raw_q = self.kite.quote(symbols_to_quote)
-                        for k, v in raw_q.items():
-                            clean_sym = k.split(":")[-1]
-                            depth = v.get("depth", {})
-                            buys = depth.get("buy", [])
-                            sells = depth.get("sell", [])
-                            quotes[clean_sym] = {
-                                "bid": float(buys[0]["price"]) if buys and buys[0].get("price", 0) > 0 else float(v.get("last_price", 0)),
-                                "ask": float(sells[0]["price"]) if sells and sells[0].get("price", 0) > 0 else float(v.get("last_price", 0)),
-                                "last_price": float(v.get("last_price", 0)),
-                            }
-                    except Exception as qe:
-                        logger.warning("Failed to fetch live quotes for position %s: %s", pos.position_id, qe)
+                quotes = dict(batch_quotes)
 
                 # Fallback quotes for paper testing if no live quotes available
                 if s_sym not in quotes:
@@ -300,32 +305,54 @@ class McxDirectionalDesk:
                 if bars_15m.empty or len(bars_15m) < 20:
                     continue
 
+                last_bar_end = bars_15m["bar_end"].iloc[-1]
+                if self._last_evaluated_bar.get(sym) == last_bar_end:
+                    continue  # Already evaluated on this completed 15m candle; do not re-scan until next bar closes
+
                 # Technical evaluation
                 tech_verdict, tech_feat = self.technical.evaluate(sym, spec.bucket, bars_15m, bars_1h, now)
                 if tech_verdict.direction == "NEUTRAL":
+                    self._last_evaluated_bar[sym] = last_bar_end
                     continue
 
-                # IV filter check
+                # Pre-Gate 1: Minimum technical confidence threshold
+                if tech_verdict.confidence < self.cfg.min_tech_confidence:
+                    logger.debug("Technical confidence %.2f below threshold %.2f for %s; skipping LLM call", tech_verdict.confidence, self.cfg.min_tech_confidence, sym)
+                    self._last_evaluated_bar[sym] = last_bar_end
+                    continue
+
+                # Pre-Gate 2: Expiry resolution
                 expiries = self.instruments.tradable_expiries(sym, now.date())
                 if not expiries:
+                    self._last_evaluated_bar[sym] = last_bar_end
                     continue
                 target_expiry = expiries[0]
                 dte = max(1, (target_expiry - now.date()).days)
 
+                # Pre-Gate 3: IV/RV filter check (blocks LLM if market IV percentile is low)
                 iv_ok, iv_reason, iv_pct = self.iv_store.check_iv_filter(
                     sym,
                     dte,
                     min_iv_percentile=self.cfg.min_iv_percentile,
                     min_iv_rv_ratio=self.cfg.min_iv_rv_ratio,
                 )
+                if not iv_ok:
+                    logger.debug("IV filter rejected %s (%s); skipping LLM call", sym, iv_reason)
+                    self._last_evaluated_bar[sym] = last_bar_end
+                    continue
 
-                # Fetch sanitized news headlines
+                # Pre-Gate 4: Event blackout check (blocks LLM if macro event is impending)
+                if blackout_active:
+                    logger.debug("Event blackout active for %s; skipping LLM call", sym)
+                    self._last_evaluated_bar[sym] = last_bar_end
+                    continue
+
+                # ALL PRE-GATES PASSED: Fetch sanitized headlines (cached) and query LLM Gateway
                 headlines = self.news_fetcher.fetch_headlines(sym, now, limit=6)
                 ltp = float(bars_15m["close"].iloc[-1])
                 atr = float(tech_feat.adx_value) if tech_feat else 20.0
                 ctx = {"ltp": ltp, "atr_15m": atr, "dte": dte}
 
-                # Evaluate LLM Gateway
                 llm_verdict = self.llm.evaluate(
                     symbol=sym,
                     tech_direction=tech_verdict.direction,
@@ -333,6 +360,7 @@ class McxDirectionalDesk:
                     headlines=headlines,
                     now_ist=now,
                 )
+                self._last_evaluated_bar[sym] = last_bar_end
 
                 # Evaluate Consensus
                 signal, reject_reason = self.consensus.evaluate(
