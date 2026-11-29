@@ -109,5 +109,34 @@ services:
     # 2. Live Production:
     # command: ["--live", "--lots", "5", "--order-type", "LIMIT", "--limit-buffer-pct", "0.05", "--orb-end", "09:45", "--otm-offset", "100", "--leg-sl-pct", "0.50", "--min-adx", "20", "--max-orb-width-pct", "0.65", "--exit-time", "15:15"]
 
+  mcx-directional-desk:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: stock-swing
+    container_name: mcx_directional_desk
+    image: ${DOCKER_USER:-sharadprsn}/mcx_directional_desk:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Kolkata
+      - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-5}
+      - MCX_MAX_LOTS=2
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./.env:/app/.env
+    entrypoint: ["python", "scripts/run_mcx_desk.py"]
+    command: ["--loop", "--poll-interval", "10"]
+
+
 
 

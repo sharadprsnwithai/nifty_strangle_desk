@@ -44,7 +44,7 @@ COPY config.py main.py run_strategy.py ./
 COPY kite/ ./kite/
 COPY notifications/ ./notifications/
 COPY strategy/ ./strategy/
-COPY scripts/run_stock_swing_desk.py scripts/run_directional_orb_desk.py ./scripts/
+COPY scripts/run_stock_swing_desk.py scripts/run_directional_orb_desk.py scripts/run_mcx_desk.py ./scripts/
 
 RUN mkdir -p /app/data /app/logs
 
