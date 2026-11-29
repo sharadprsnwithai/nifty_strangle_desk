@@ -102,10 +102,34 @@ def main() -> int:
     logger.info("Starting desk loop (mode=%s, interval=%ds)...", "LIVE" if args.live else "PAPER", args.poll_interval)
     last_fatal_alert_ts: float = 0.0
     fatal_error_count: int = 0
+    was_market_open: Optional[bool] = None
+    off_market_sleep_sec: int = 60  # sleep 60s when market is closed to save CPU & silence logs
+
     while True:
+        sleep_duration = args.poll_interval
         try:
             res = desk.run_once()
-            logger.info("Desk tick: %s", res)
+            status = res.get("status")
+
+            if status == "OFF_MARKET":
+                next_open_str = res.get("next_open", "next trading session")
+                if was_market_open is not False:
+                    logger.info(
+                        "MCX Market is CLOSED. All checks paused. Next session opens at %s. Sleeping efficiently (%ds loop)...",
+                        next_open_str,
+                        off_market_sleep_sec,
+                    )
+                    was_market_open = False
+                else:
+                    logger.debug("Desk tick (off-market): %s", res)
+                sleep_duration = off_market_sleep_sec
+            else:
+                if was_market_open is False:
+                    logger.info("MCX Market is now OPEN! Active trading & position monitoring engaged.")
+                was_market_open = True
+                logger.info("Desk tick: %s", res)
+                sleep_duration = args.poll_interval
+
             fatal_error_count = 0  # reset consecutive error count on clean tick
         except Exception as e:
             fatal_error_count += 1
@@ -122,7 +146,7 @@ def main() -> int:
                     )
                 except Exception as ne:
                     logger.warning("Failed to dispatch Telegram error alert: %s", ne)
-        time.sleep(args.poll_interval)
+        time.sleep(sleep_duration)
 
 
 if __name__ == "__main__":

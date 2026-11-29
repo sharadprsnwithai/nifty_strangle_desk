@@ -28,7 +28,7 @@ from strategy.mcx_desk.models import McxPosition
 from strategy.mcx_desk.news_fetcher import NewsFetcher
 from strategy.mcx_desk.reconcile import reconcile_positions
 from strategy.mcx_desk.risk import RiskManager, RiskState
-from strategy.mcx_desk.session import SessionInfo, session_for
+from strategy.mcx_desk.session import SessionInfo, next_mcx_open, session_for
 from strategy.mcx_desk.specs import CommoditySpec, load_specs
 from strategy.mcx_desk.technical_gateway import TechnicalGateway, TechnicalSnapshot
 from strategy.mcx_desk.watchdog import is_killswitch_active, write_heartbeat
@@ -433,9 +433,19 @@ class McxDirectionalDesk:
 
     def run_once(self, now_ist: Optional[datetime] = None) -> Dict[str, Any]:
         now = now_ist or self.clock()
+
+        # Check market open FIRST. If off-market, skip all trading/API checks immediately.
+        if not self._is_market_open(now):
+            next_open = next_mcx_open(now)
+            return {
+                "status": "OFF_MARKET",
+                "time": now.isoformat(),
+                "next_open": next_open.isoformat(),
+            }
+
         self.risk_state.roll_if_needed(now)
 
-        # 1. Check Gemini API key health once at startup / first run
+        # 1. Check Gemini API key health once when market is open
         if not self._llm_key_alert_sent:
             if not self.cfg.gemini_api_key:
                 self.notifier.send_message(
@@ -451,9 +461,6 @@ class McxDirectionalDesk:
                 self._llm_key_alert_sent = True
             else:
                 self._llm_key_alert_sent = True
-
-        if not self._is_market_open(now):
-            return {"status": "OFF_MARKET", "time": now.isoformat()}
 
         if is_killswitch_active(self.killswitch_path):
             logger.critical("Killswitch active at %s! Skipping run.", self.killswitch_path)
