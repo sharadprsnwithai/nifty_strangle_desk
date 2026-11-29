@@ -38,13 +38,43 @@ class StrangleDesk:
         self,
         order_manager: OrderManager,
         state_file: Optional[Path] = None,
-        notifier: Optional[TelegramNotifier] = None
+        notifier: Optional[TelegramNotifier] = None,
+        regime_file: Optional[Path | str] = None,
+        regime_classifier: Optional[Any] = None,
     ):
         self.order_manager = order_manager
         om_mode = getattr(order_manager, "mode", "LIVE") if order_manager is not None else "LIVE"
         self.state_file = Path(state_file).resolve() if state_file else get_default_strangle_state_file(mode=om_mode)
         self.notifier = notifier
+        self.regime_file = Path(regime_file) if regime_file is not None else (self.state_file.parent / "nifty_regime.json")
+        self.regime_classifier = regime_classifier
         self.state: Optional[Dict[str, Any]] = None
+
+    def get_regime(self, kite: Any = None, now_dt: Optional[datetime] = None) -> Optional[str]:
+        """
+        Check or evaluate the NIFTY regime for today.
+        Returns 'DIRECTIONAL', 'NON_DIRECTIONAL', 'CASH_SKIP', or None if unresolved.
+        """
+        ref_dt = now_dt or datetime.now()
+        today = ref_dt.date()
+
+        if self.regime_file and self.regime_file.exists():
+            try:
+                data = json.loads(self.regime_file.read_text(encoding="utf-8"))
+                ts = data.get("timestamp", "")
+                if ts and datetime.fromisoformat(ts).date() == today:
+                    return str(data.get("regime", "")).upper() or None
+            except Exception as e:
+                logger.warning("Error reading regime file %s: %s", self.regime_file, e)
+
+        if self.regime_classifier is not None and kite is not None:
+            try:
+                dec = self.regime_classifier.evaluate_0945(kite=kite, now_dt=ref_dt)
+                return dec.regime
+            except Exception as e:
+                logger.warning("Error evaluating regime via classifier in StrangleDesk: %s", e)
+
+        return None
 
     def _get_fallback_file(self) -> Path:
         fallback_dir = Path(tempfile.gettempdir()) / "trading_state"
@@ -939,6 +969,7 @@ class StrangleDesk:
         target_price: float = 30.0,
         exit_time_str: str = "15:15",
         max_adr14: float = 0.0,
+        enforce_regime: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """
         Executes and monitors the 10:00 AM Short Strangle intraday session.
@@ -1028,6 +1059,32 @@ class StrangleDesk:
                         "date": today_str,
                         "underlying": underlying,
                         "filter_details": {"adr14": adr14, "max_adr14": max_adr14},
+                    }
+                    self.save_state(skipped_state)
+                    return skipped_state
+
+            # Evaluate 09:45 AM LLM Regime Filter (Directional ORB active or Cash Skip)
+            if enforce_regime and not dry_run and underlying == "NIFTY":
+                regime = self.get_regime(kite=kite)
+                if regime in ("DIRECTIONAL", "CASH_SKIP"):
+                    reason_msg = (
+                        f"09:45 AM LLM Regime is '{regime}'. "
+                        f"Skipping Strangle Desk today ({'Directional ORB active' if regime == 'DIRECTIONAL' else 'Capital preservation / High risk'})."
+                    )
+                    logger.warning(reason_msg)
+                    if self.notifier:
+                        emoji = "🚀" if regime == "DIRECTIONAL" else "🛡️"
+                        self.notifier.send_message(
+                            f"{emoji} <b>[Strangle Skipped - {regime} Regime]</b>\n"
+                            f"{reason_msg}"
+                        )
+                    skip_status = "SKIPPED_CASH_REGIME" if regime == "CASH_SKIP" else f"SKIPPED_{regime}_REGIME"
+                    skipped_state = {
+                        "status": skip_status,
+                        "reason": reason_msg,
+                        "date": today_str,
+                        "underlying": underlying,
+                        "regime": regime,
                     }
                     self.save_state(skipped_state)
                     return skipped_state

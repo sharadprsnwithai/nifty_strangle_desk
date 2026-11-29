@@ -112,6 +112,8 @@ class DirectionalOrbDesk:
         state_file: Optional[Path] = None,
         notifier: Optional[TelegramNotifier] = None,
         lot_size: int = DEFAULT_LOT_SIZE,
+        regime_classifier: Optional[Any] = None,
+        regime_file: Optional[Path | str] = None,
     ):
         self.order_manager = order_manager
         self.mode = order_manager.mode
@@ -129,6 +131,8 @@ class DirectionalOrbDesk:
         )
         self.state_file = Path(state_file) if state_file else (data_dir / default_name)
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        self.regime_file = Path(regime_file) if regime_file is not None else (self.state_file.parent / "nifty_regime.json")
+        self.regime_classifier = regime_classifier
         self.state: Dict[str, Any] = self._load_or_init_state()
 
     def _empty_state(self, today_str: str) -> Dict[str, Any]:
@@ -177,6 +181,34 @@ class DirectionalOrbDesk:
                 self.notifier.send_message(msg)
             except Exception as e:
                 logger.warning("Telegram notification failed: %s", e)
+
+    def get_regime(self, kite: Any, now_dt: Optional[datetime] = None) -> Optional[str]:
+        """
+        Check or evaluate the NIFTY regime for today.
+        Returns 'DIRECTIONAL', 'NON_DIRECTIONAL', 'CASH_SKIP', or None if disabled/unresolved.
+        """
+        ref_dt = now_dt or datetime.now()
+        today = ref_dt.date()
+
+        # 1. Check if state file already has today's decision
+        if self.regime_file and self.regime_file.exists():
+            try:
+                data = json.loads(self.regime_file.read_text(encoding="utf-8"))
+                ts = data.get("timestamp", "")
+                if ts and datetime.fromisoformat(ts).date() == today:
+                    return str(data.get("regime", "")).upper() or None
+            except Exception as e:
+                logger.warning("Error reading regime file %s: %s", self.regime_file, e)
+
+        # 2. If classifier is provided, evaluate
+        if self.regime_classifier is not None and kite is not None:
+            try:
+                dec = self.regime_classifier.evaluate_0945(kite=kite, now_dt=ref_dt)
+                return dec.regime
+            except Exception as e:
+                logger.warning("Error evaluating regime via classifier: %s", e)
+
+        return None
 
     @staticmethod
     def evaluate_signal(
@@ -624,6 +656,7 @@ class DirectionalOrbDesk:
         order_type: str = "LIMIT",
         limit_buffer_pct: float = 0.05,
         now_dt: Optional[datetime] = None,
+        enforce_regime: bool = True,
     ) -> str:
         """Run one monitoring/execution cycle. Returns current state status."""
         now_dt = now_dt or datetime.now()
@@ -640,6 +673,16 @@ class DirectionalOrbDesk:
             if self._last_checked_bar_start == cur_bar_start:
                 return "IDLE"
             self._last_checked_bar_start = cur_bar_start
+
+            if enforce_regime:
+                regime = self.get_regime(kite, now_dt)
+                if regime is not None and regime != "DIRECTIONAL":
+                    logger.info(
+                        "[ORB] Breakout scan skipped: Market regime is '%s' (only DIRECTIONAL permitted)",
+                        regime,
+                    )
+                    return "IDLE"
+
             bars_df = self._fetch_recent_5m_bars(kite, now_dt)
             signal = self.evaluate_signal(
                 bars_df,

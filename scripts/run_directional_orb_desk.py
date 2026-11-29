@@ -52,6 +52,9 @@ def main(args=None) -> int:
     parser.add_argument("--no-rsi-filter", dest="rsi_filter", action="store_false")
     parser.add_argument("--rsi-exit", dest="rsi_exit", action="store_true", default=False, help="Exit when 5m RSI crosses against 15m RSI (default: False)")
     parser.add_argument("--no-rsi-exit", dest="rsi_exit", action="store_false")
+    parser.add_argument("--regime-filter", dest="regime_filter", action="store_true", default=True, help="Enforce 09:45 LLM market regime filter (default: True)")
+    parser.add_argument("--no-regime-filter", dest="regime_filter", action="store_false")
+    parser.add_argument("--regime-file", type=str, default="data/nifty_regime.json", help="Path to nifty regime JSON file")
     parser.add_argument("--order-type", choices=["LIMIT", "MARKET"], default="LIMIT")
     parser.add_argument("--limit-buffer-pct", type=float, default=0.05)
     parser.add_argument("--product", choices=["MIS", "NRML"], default="MIS")
@@ -78,6 +81,7 @@ def main(args=None) -> int:
         order_manager=om,
         state_file=Path(parsed.state_file) if parsed.state_file else None,
         notifier=notifier,
+        regime_file=Path(parsed.regime_file) if parsed.regime_file else None,
     )
 
     step_kwargs = dict(
@@ -96,6 +100,7 @@ def main(args=None) -> int:
         use_rsi_exit=parsed.rsi_exit,
         order_type=parsed.order_type,
         limit_buffer_pct=parsed.limit_buffer_pct,
+        enforce_regime=parsed.regime_filter,
     )
 
     logger.info(

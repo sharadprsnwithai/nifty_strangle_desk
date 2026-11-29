@@ -155,6 +155,46 @@ def test_desk_entry_and_50pct_sl_exit(tmp_path):
     )
     assert status == "OPEN"
     assert desk.state["symbol"] == "NFO:NIFTY26DEC0125750PE"
+
+
+def test_directional_orb_with_mock_regime_classifier(tmp_path):
+    from strategy.nifty_regime import NiftyRegimeDecision
+
+    mock_classifier = MagicMock()
+    mock_classifier.evaluate_0945.return_value = NiftyRegimeDecision(
+        regime="NON_DIRECTIONAL",
+        direction="NEUTRAL",
+        confidence=0.88,
+        conviction="HIGH",
+        primary_driver="TEST",
+        rationale="Chop expected",
+        source="LLM_GEMINI",
+        timestamp="2026-11-27T09:45:05+05:30",
+    )
+
+    om = OrderManager(mode="PAPER")
+    desk = DirectionalOrbDesk(
+        order_manager=om,
+        state_file=tmp_path / "paper_clf.json",
+        regime_classifier=mock_classifier,
+    )
+    kite = MagicMock()
+    kite.historical_data.return_value = _make_bars([25800] * 6 + [25860]).to_dict("records")
+    kite.ltp.return_value = {"NFO:NIFTY26DEC0125750PE": {"last_price": 100.0}}
+
+    instruments = _mock_instruments()
+    status = desk.step(
+        kite=kite,
+        instruments=instruments,
+        lots=1,
+        orb_end_time=time(9, 45),
+        min_adx=0.0,
+        use_rsi_filter=False,
+        now_dt=datetime(2026, 11, 27, 9, 50),
+    )
+    assert status == "IDLE"
+    assert mock_classifier.evaluate_0945.call_count == 1
+
     assert desk.state["quantity"] == 130
 
     kite.ltp.return_value = {"NFO:NIFTY26DEC0125750PE": {"last_price": 180.0}}
@@ -262,3 +302,126 @@ def test_ledger_records_why_taken_times_and_pnl(tmp_path):
     assert rows[0]["exit_time"] == "14:20:05"
     assert "RSI5=62.1" in rows[0]["why_taken"]
     assert rows[0]["realized_pnl"] == "11700.0"
+
+
+def test_directional_orb_regime_filter_blocks_non_directional(tmp_path):
+    import json
+
+    regime_file = tmp_path / "nifty_regime.json"
+    regime_file.write_text(
+        json.dumps({
+            "timestamp": "2026-11-27T09:45:05+05:30",
+            "regime": "NON_DIRECTIONAL",
+            "direction": "NEUTRAL",
+            "confidence": 0.85,
+            "source": "LLM_GEMINI",
+        }),
+        encoding="utf-8",
+    )
+
+    om = OrderManager(mode="PAPER")
+    desk = DirectionalOrbDesk(
+        order_manager=om,
+        state_file=tmp_path / "paper_regime.json",
+        regime_file=regime_file,
+    )
+    kite = MagicMock()
+    kite.historical_data.return_value = _make_bars([25800] * 6 + [25860]).to_dict("records")
+    kite.ltp.return_value = {"NFO:NIFTY26DEC0125750PE": {"last_price": 100.0}}
+
+    instruments = _mock_instruments()
+    # At 09:50, breakout signal is valid (BULL), but regime is NON_DIRECTIONAL -> entry blocked
+    status = desk.step(
+        kite=kite,
+        instruments=instruments,
+        lots=1,
+        orb_end_time=time(9, 45),
+        min_adx=0.0,
+        use_rsi_filter=False,
+        now_dt=datetime(2026, 11, 27, 9, 50),
+        enforce_regime=True,
+    )
+    assert status == "IDLE"
+    assert desk.state["status"] == "IDLE"
+
+
+def test_directional_orb_regime_filter_allows_directional(tmp_path):
+    import json
+
+    regime_file = tmp_path / "nifty_regime.json"
+    regime_file.write_text(
+        json.dumps({
+            "timestamp": "2026-11-27T09:45:05+05:30",
+            "regime": "DIRECTIONAL",
+            "direction": "BULLISH",
+            "confidence": 0.90,
+            "source": "LLM_GEMINI",
+        }),
+        encoding="utf-8",
+    )
+
+    om = OrderManager(mode="PAPER")
+    desk = DirectionalOrbDesk(
+        order_manager=om,
+        state_file=tmp_path / "paper_regime.json",
+        regime_file=regime_file,
+    )
+    kite = MagicMock()
+    kite.historical_data.return_value = _make_bars([25800] * 6 + [25860]).to_dict("records")
+    kite.ltp.return_value = {"NFO:NIFTY26DEC0125750PE": {"last_price": 100.0}}
+
+    instruments = _mock_instruments()
+    # At 09:50, regime is DIRECTIONAL -> entry allowed
+    status = desk.step(
+        kite=kite,
+        instruments=instruments,
+        lots=1,
+        orb_end_time=time(9, 45),
+        min_adx=0.0,
+        use_rsi_filter=False,
+        now_dt=datetime(2026, 11, 27, 9, 50),
+        enforce_regime=True,
+    )
+    assert status == "OPEN"
+    assert desk.state["symbol"] == "NFO:NIFTY26DEC0125750PE"
+
+
+def test_directional_orb_with_mock_regime_classifier(tmp_path):
+    from strategy.nifty_regime import NiftyRegimeDecision
+
+    mock_classifier = MagicMock()
+    mock_classifier.evaluate_0945.return_value = NiftyRegimeDecision(
+        regime="NON_DIRECTIONAL",
+        direction="NEUTRAL",
+        confidence=0.88,
+        conviction="HIGH",
+        primary_driver="TEST",
+        rationale="Chop expected",
+        source="LLM_GEMINI",
+        timestamp="2026-11-27T09:45:05+05:30",
+    )
+
+    om = OrderManager(mode="PAPER")
+    desk = DirectionalOrbDesk(
+        order_manager=om,
+        state_file=tmp_path / "paper_clf.json",
+        regime_classifier=mock_classifier,
+    )
+    kite = MagicMock()
+    kite.historical_data.return_value = _make_bars([25800] * 6 + [25860]).to_dict("records")
+    kite.ltp.return_value = {"NFO:NIFTY26DEC0125750PE": {"last_price": 100.0}}
+
+    instruments = _mock_instruments()
+    status = desk.step(
+        kite=kite,
+        instruments=instruments,
+        lots=1,
+        orb_end_time=time(9, 45),
+        min_adx=0.0,
+        use_rsi_filter=False,
+        now_dt=datetime(2026, 11, 27, 9, 50),
+    )
+    assert status == "IDLE"
+    assert mock_classifier.evaluate_0945.call_count == 1
+
+

@@ -1298,6 +1298,91 @@ def test_run_session_skips_when_morning_filter_triggered(tmp_path):
         assert saved_state["status"] == "SKIPPED_TREND_DAY"
 
 
+def test_run_session_skips_when_directional_regime(tmp_path):
+    import json
+
+    state_file = tmp_path / "trades_today.json"
+    regime_file = tmp_path / "nifty_regime.json"
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    regime_file.write_text(
+        json.dumps({
+            "timestamp": f"{today_str}T09:45:05+05:30",
+            "regime": "DIRECTIONAL",
+            "direction": "BULLISH",
+            "confidence": 0.85,
+            "source": "LLM_GEMINI",
+        }),
+        encoding="utf-8",
+    )
+
+    mock_om = MagicMock()
+    mock_notifier = MagicMock()
+    desk = StrangleDesk(
+        order_manager=mock_om,
+        state_file=state_file,
+        notifier=mock_notifier,
+        regime_file=regime_file,
+    )
+    mock_kite = MagicMock()
+
+    res = desk.run_session(
+        underlying="NIFTY",
+        lots=10,
+        kite=mock_kite,
+        ignore_holidays=True,
+    )
+
+    assert res["status"] == "SKIPPED_DIRECTIONAL_REGIME"
+    assert "DIRECTIONAL" in res["reason"]
+    mock_om.sell.assert_not_called()
+    mock_notifier.send_message.assert_called_once()
+    saved = desk.load_state()
+    assert saved["status"] == "SKIPPED_DIRECTIONAL_REGIME"
+
+
+def test_run_session_skips_when_cash_skip_regime(tmp_path):
+    import json
+
+    state_file = tmp_path / "trades_today.json"
+    regime_file = tmp_path / "nifty_regime.json"
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    regime_file.write_text(
+        json.dumps({
+            "timestamp": f"{today_str}T09:45:05+05:30",
+            "regime": "CASH_SKIP",
+            "direction": "NEUTRAL",
+            "confidence": 0.90,
+            "source": "LLM_GEMINI",
+        }),
+        encoding="utf-8",
+    )
+
+    mock_om = MagicMock()
+    mock_notifier = MagicMock()
+    desk = StrangleDesk(
+        order_manager=mock_om,
+        state_file=state_file,
+        notifier=mock_notifier,
+        regime_file=regime_file,
+    )
+    mock_kite = MagicMock()
+
+    res = desk.run_session(
+        underlying="NIFTY",
+        lots=10,
+        kite=mock_kite,
+        ignore_holidays=True,
+    )
+
+    assert res["status"] == "SKIPPED_CASH_REGIME"
+    assert "CASH_SKIP" in res["reason"]
+    mock_om.sell.assert_not_called()
+    mock_notifier.send_message.assert_called_once()
+    saved = desk.load_state()
+    assert saved["status"] == "SKIPPED_CASH_REGIME"
+
+
+
 def test_run_strategy_cli_morning_filter_flags():
     with patch("run_strategy.load_config"), \
          patch("run_strategy.get_kite_client"), \

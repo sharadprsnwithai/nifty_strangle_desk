@@ -69,6 +69,9 @@ def run_strategy_cli(args=None) -> int:
     roll_untested_default = os.getenv("STRANGLE_ROLL_UNTESTED", "true").lower() in ("true", "1", "yes")
     parser.add_argument("--roll-untested", dest="roll_untested", action="store_true", default=roll_untested_default, help="Roll untested leg to ATM on 80%% decay target when combined P&L <= 0 (default: True)")
     parser.add_argument("--no-roll-untested", dest="roll_untested", action="store_false", help="Disable rolling untested leg on decay target")
+    parser.add_argument("--regime-filter", dest="regime_filter", action="store_true", default=True, help="Enable 09:45 AM LLM Regime Filter (default: True)")
+    parser.add_argument("--no-regime-filter", dest="regime_filter", action="store_false", help="Disable 09:45 AM LLM Regime Filter")
+    parser.add_argument("--regime-file", type=str, default=None, help="Path to nifty regime JSON file (default: data/nifty_regime.json)")
 
     parsed = parser.parse_args(args)
     if parsed.no_sl:
@@ -97,7 +100,10 @@ def run_strategy_cli(args=None) -> int:
     elif parsed.data_dir:
         state_file_path = Path(parsed.data_dir) / "trades_today.json"
 
-    desk = StrangleDesk(order_manager=om, state_file=state_file_path, notifier=notifier)
+    desk_kwargs = {}
+    if parsed.regime_file:
+        desk_kwargs["regime_file"] = parsed.regime_file
+    desk = StrangleDesk(order_manager=om, state_file=state_file_path, notifier=notifier, **desk_kwargs)
     logger.info(
         "Strangle config | mode=%s lots=%d max_loss=Rs %.0f use_leg_sl=%s trail_to_cost=%s "
         "strike_mode=%s atr_mult=%.2f morning_filter=%s (%.2f%%) exit_time=%s state_file=%s",
@@ -168,6 +174,8 @@ def run_strategy_cli(args=None) -> int:
             extra_time_kwargs["leg_sl_pct"] = parsed.leg_sl_pct
         if parsed.max_adr14 > 0:
             extra_time_kwargs["max_adr14"] = parsed.max_adr14
+        if not parsed.regime_filter:
+            extra_time_kwargs["enforce_regime"] = False
         if mode == "LIVE" and (parsed.dry_run or parsed.once):
             extra_time_kwargs["check_market_hours"] = True
 
