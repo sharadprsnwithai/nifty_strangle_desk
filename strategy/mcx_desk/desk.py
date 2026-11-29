@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from strategy.holidays import is_mcx_trading_holiday
 from strategy.ledger import append_trade_ledger
+from notifications.telegram import TelegramNotifier
 from strategy.mcx_desk.calendar_events import EventBlackoutEngine, load_events
 from strategy.mcx_desk.config import McxDeskConfig
 from strategy.mcx_desk.consensus import ConsensusEngine, log_verdict_csv
@@ -52,6 +53,8 @@ class McxDirectionalDesk:
         self.clock = clock or (lambda: datetime.now(IST))
         self.state_path = Path(state_path or (cfg.paper_state_file if paper_mode else cfg.live_state_file))
         self.killswitch_path = Path(killswitch_path or cfg.killswitch_file)
+        self.notifier = TelegramNotifier()
+        self._llm_key_alert_sent = False
 
         # Components
         self.session_fn = session_for
@@ -126,11 +129,31 @@ class McxDirectionalDesk:
         now = now_ist or self.clock()
         self.risk_state.roll_if_needed(now)
 
+        # 1. Check Gemini API key health once at startup / first run
+        if not self._llm_key_alert_sent:
+            if not self.cfg.gemini_api_key:
+                self.notifier.send_message(
+                    "⚠️ <b>[MCX Desk Warning]</b>: <code>GEMINI_API_KEY</code> is missing in .env! "
+                    "LLM Gateway is running in fail-safe mode (NEUTRAL). No trades will be taken."
+                )
+                self._llm_key_alert_sent = True
+            elif not self.llm.health_check():
+                self.notifier.send_message(
+                    f"⚠️ <b>[MCX Desk Warning]</b>: Gemini API key check failed for model <code>{self.cfg.gemini_model}</code>. "
+                    "Please verify your GEMINI_API_KEY. LLM Gateway will default to NEUTRAL."
+                )
+                self._llm_key_alert_sent = True
+            else:
+                self._llm_key_alert_sent = True
+
         if not self._is_market_open(now):
             return {"status": "OFF_MARKET", "time": now.isoformat()}
 
         if is_killswitch_active(self.killswitch_path):
             logger.critical("Killswitch active at %s! Skipping run.", self.killswitch_path)
+            self.notifier.send_message(
+                f"🚨 <b>[MCX Desk HALT]</b>: Killswitch is ACTIVE at <code>{self.killswitch_path}</code>. Desk paused!"
+            )
             return {"status": "KILLSWITCH_ACTIVE", "time": now.isoformat()}
 
         sess: SessionInfo = self.session_fn(now.date())

@@ -80,6 +80,13 @@ def main() -> int:
             logger.info("Desk tick: %s", res)
         except Exception as e:
             logger.exception("Error in desk run loop: %s", e)
+            try:
+                desk.notifier.send_message(
+                    f"🔥 <b>[MCX Desk FATAL ERROR]</b>:\n<code>{type(e).__name__}: {str(e)[:300]}</code>\n"
+                    "Please inspect container logs: <code>docker logs mcx_directional_desk</code>"
+                )
+            except Exception:
+                pass
         time.sleep(args.poll_interval)
 
 
