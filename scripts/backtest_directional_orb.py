@@ -95,8 +95,11 @@ def run_directional_orb_backtest(
     iv: float = 0.13,
     r: float = 0.065,
     expiry_weekday: int = 1,
+    orb_start_time: time = time(9, 15),
 ) -> Dict[str, Any]:
     """Simulate intraday ORB + TWAP + EMA(9/21) directional option selling."""
+    if orb_start_time >= orb_end_time:
+        raise ValueError("Opening range start must precede its end")
     df = bars_df.copy()
     df = compute_mtf_rsi(df, now_dt=None)
     df["trade_date"] = df["dt"].dt.date
@@ -116,7 +119,8 @@ def run_directional_orb_backtest(
         day_df = day_df.sort_values("dt").copy()
         day_df["twap"] = day_df["tp"].expanding().mean()
 
-        orb_bars = day_df[day_df["dt"].dt.time < orb_end_time]
+        times = day_df["dt"].dt.time
+        orb_bars = day_df[(times >= orb_start_time) & (times < orb_end_time)]
         if orb_bars.empty:
             continue
         orb_high = float(orb_bars["high"].max())
@@ -151,7 +155,7 @@ def run_directional_orb_backtest(
             twap = float(row["twap"])
             ema9 = float(row["ema9"])
             ema21 = float(row["ema21"])
-            bar_iv = max(float(row["vix"]) / 100.0, 0.05)
+            bar_iv = float(row["vix"]) / 100.0
 
             if not in_trade:
                 if bar_t > entry_cutoff_time or bar_t >= exit_cutoff_time:
@@ -234,7 +238,7 @@ def run_directional_orb_backtest(
             last_row = day_df.iloc[-1]
             exit_dt = last_row["dt"].to_pydatetime()
             dte = compute_fractional_dte(target_expiry, exit_dt)
-            last_iv = max(float(last_row["vix"]) / 100.0, 0.05)
+            last_iv = float(last_row["vix"]) / 100.0
             short_exit_px = black_76_price(float(last_row["close"]), short_strike, dte, last_iv, r, opt_type)
             hedge_exit_px = (
                 black_76_price(float(last_row["close"]), hedge_strike, dte, last_iv, r, opt_type)
@@ -290,13 +294,14 @@ def fetch_kite_nifty_5m(days: int = 45, include_vix: bool = False) -> pd.DataFra
     if include_vix and not df.empty:
         vix_records = kite.historical_data(264969, start_dt, end_dt, "5minute")
         vix_df = pd.DataFrame(vix_records)
-        if not vix_df.empty:
-            df["date"] = pd.to_datetime(df["date"])
-            vix_df["date"] = pd.to_datetime(vix_df["date"])
-            df = df.sort_values("date")
-            vix_df = vix_df[["date", "close"]].rename(columns={"close": "vix"}).sort_values("date")
-            df = pd.merge_asof(df, vix_df, on="date", direction="backward")
-            df["vix"] = df["vix"].bfill().fillna(13.0)
+        if vix_df.empty:
+            raise ValueError("Kite returned no India VIX candles for the requested period")
+        df["date"] = pd.to_datetime(df["date"])
+        vix_df["date"] = pd.to_datetime(vix_df["date"])
+        quotes = vix_df[["date", "close"]].rename(columns={"close": "vix"})
+        df = df.merge(quotes, on="date", how="left", validate="one_to_one")
+        if not np.isfinite(df["vix"]).all() or (df["vix"] <= 0).any():
+            raise ValueError("Missing or invalid Kite India VIX candle at a NIFTY timestamp")
     return df
 
 
@@ -310,6 +315,7 @@ def main() -> None:
     parser.add_argument("--compare-spreads", action="store_true", help="Compare 100 OTM Naked vs 200/300/400-pt Credit Spreads")
     parser.add_argument("--otm-offset", type=int, default=0, help="OTM offset in points for --single (default: 0)")
     parser.add_argument("--hedge-width", type=int, default=0, help="Hedge wing width in points for --single (default: 0)")
+    parser.add_argument("--orb-start", type=time.fromisoformat, default=time(9, 15), help="Inclusive ORB start for --single (HH:MM)")
     parser.add_argument("--orb-end", type=str, default="09:30", help="ORB end time HH:MM for --single (default: 09:30)")
     parser.add_argument("--leg-sl", type=float, default=0.35, help="Leg SL fraction for --single (default: 0.35)")
     parser.add_argument("--min-adx", type=float, default=20.0, help="Min 5m ADX(14) for --single (0 = disabled, default: 20.0)")
@@ -324,6 +330,8 @@ def main() -> None:
     else:
         df = pd.read_parquet(ROOT_DIR / args.cache)
 
+    if args.use_vix and ("vix" not in df or not np.isfinite(df["vix"]).all() or (df["vix"] <= 0).any()):
+        parser.error("--use-vix requires observed VIX at every timestamp; use --fetch-kite or a cache with VIX")
     ts_col = "date" if "date" in df.columns else "timestamps"
     dt = pd.to_datetime(df[ts_col])
     print(f"Loaded {len(df)} bars | {dt.dt.date.nunique()} trading days ({dt.min().date()} to {dt.max().date()})")
@@ -391,6 +399,7 @@ def main() -> None:
             lots=args.lots,
             slippage=args.slippage,
             orb_end_time=time(oh, om),
+            orb_start_time=args.orb_start,
             otm_offset=args.otm_offset,
             hedge_width=args.hedge_width,
             leg_sl_pct=args.leg_sl,
@@ -404,7 +413,7 @@ def main() -> None:
             trades = [t for t in trades if datetime.strptime(t["date"], "%Y-%m-%d").date() >= cutoff_date]
 
         s = _compute_metrics(trades)
-        orb_mins = (oh * 60 + om) - (9 * 60 + 15)
+        orb_mins = (oh * 60 + om) - (args.orb_start.hour * 60 + args.orb_start.minute)
         struct = f"{args.otm_offset} OTM Naked" if args.hedge_width == 0 else f"{args.otm_offset}/{args.otm_offset + args.hedge_width} Spread"
         label = f"{orb_mins}m ORB ({args.orb_end}) | {struct} | SL {int(args.leg_sl * 100)}%"
         vix_note = "Actual 5m INDIA VIX" if args.use_vix else "Constant 13% IV"

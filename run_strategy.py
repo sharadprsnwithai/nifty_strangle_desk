@@ -69,8 +69,8 @@ def run_strategy_cli(args=None) -> int:
     roll_untested_default = os.getenv("STRANGLE_ROLL_UNTESTED", "true").lower() in ("true", "1", "yes")
     parser.add_argument("--roll-untested", dest="roll_untested", action="store_true", default=roll_untested_default, help="Roll untested leg to ATM on 80%% decay target when combined P&L <= 0 (default: True)")
     parser.add_argument("--no-roll-untested", dest="roll_untested", action="store_false", help="Disable rolling untested leg on decay target")
-    parser.add_argument("--regime-filter", dest="regime_filter", action="store_true", default=True, help="Enable 09:45 AM LLM Regime Filter (default: True)")
-    parser.add_argument("--no-regime-filter", dest="regime_filter", action="store_false", help="Disable 09:45 AM LLM Regime Filter")
+    parser.add_argument("--regime-filter", dest="regime_filter", action="store_true", default=True, help="Enable 09:45 AM opening-range/ADX regime Filter (default: True)")
+    parser.add_argument("--no-regime-filter", dest="regime_filter", action="store_false", help="Disable 09:45 AM opening-range/ADX regime Filter")
     parser.add_argument("--regime-file", type=str, default=None, help="Path to nifty regime JSON file (default: data/nifty_regime.json)")
 
     parsed = parser.parse_args(args)

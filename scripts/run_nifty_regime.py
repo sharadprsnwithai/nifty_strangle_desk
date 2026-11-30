@@ -1,4 +1,4 @@
-"""CLI Runner for NIFTY 09:45 AM LLM Regime Classifier (Option 1).
+"""CLI Runner for NIFTY 09:45 AM opening-range/ADX regime Classifier (Option 1).
 
 Evaluates morning NIFTY price action (09:15-09:45 IST), indicators, India VIX,
 and macro news using Gemini 3.5 Flash-Lite (with deterministic fallback).
@@ -41,7 +41,7 @@ IST = ZoneInfo("Asia/Kolkata")
 
 def parse_args(args=None):
     parser = argparse.ArgumentParser(
-        description="NIFTY 09:45 AM LLM Market Regime Classifier (Option 1 Router)"
+        description="NIFTY 09:45 AM opening-range/ADX regime Classifier (Option 1 Router)"
     )
     parser.add_argument(
         "--state-file",

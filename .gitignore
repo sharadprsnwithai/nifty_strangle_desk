@@ -20,3 +20,5 @@ data/cache_*/
 data/*.txt
 *.lock
 data/*.lock
+data/nifty_paper_study/
+data/stop_diagnostics.jsonl

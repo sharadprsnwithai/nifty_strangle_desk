@@ -1,15 +1,11 @@
-"""NIFTY 09:45 AM LLM Regime Classifier (Option 1).
-
-Evaluates NIFTY morning price action (09:15-09:45 IST), technical indicators,
-India VIX, and macro news to determine whether the market regime is
-DIRECTIONAL (ORB / Credit Spread), NON_DIRECTIONAL (Short Strangle), or CASH_SKIP.
-"""
+"""NIFTY 09:45 opening-range and ADX gateway for new intraday positions."""
 from __future__ import annotations
 
 import csv
 import json
 import logging
 import os
+from uuid import uuid4
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -38,7 +34,7 @@ class NiftyRegimeDecision:
     conviction: str
     primary_driver: str
     rationale: str
-    source: Literal["LLM_GEMINI", "DETERMINISTIC_FALLBACK"]
+    source: Literal["LLM_GEMINI", "DETERMINISTIC_FALLBACK", "OPENING_RANGE_V1"]
     timestamp: str
     features: Dict[str, Any] = field(default_factory=dict)
 
@@ -63,7 +59,8 @@ def extract_0945_features(
     ts_col = "date" if "date" in df.columns else ("timestamps" if "timestamps" in df.columns else df.columns[0])
     df["dt"] = pd.to_datetime(df[ts_col])
     if df["dt"].dt.tz is not None:
-        df["dt"] = df["dt"].dt.tz_localize(None)
+        df["dt"] = df["dt"].dt.tz_convert(IST).dt.tz_localize(None)
+    df = df.sort_values("dt")
 
     ref_date = now_dt.date() if now_dt else df["dt"].dt.date.max()
     day_df = df[df["dt"].dt.date == ref_date].sort_values("dt").reset_index(drop=True)
@@ -71,8 +68,12 @@ def extract_0945_features(
         return {}
 
     # Filter strictly to completed bars before 09:45:00
-    m_bars = day_df[day_df["dt"].dt.time < time(9, 45)]
-    if m_bars.empty:
+    expected = pd.date_range(datetime.combine(ref_date, time(9, 15)), periods=6, freq="5min")
+    m_bars = day_df[day_df["dt"].between(expected[0], expected[-1])]
+    if list(m_bars["dt"]) != list(expected) or (now_dt and now_dt.time() < time(9, 45)):
+        return {}
+    prices = m_bars[["open", "high", "low", "close"]]
+    if not np.isfinite(prices).all().all() or (prices <= 0).any().any():
         return {}
 
     open_px = float(m_bars.iloc[0]["open"])
@@ -101,12 +102,12 @@ def extract_0945_features(
     vwap = float(tp.expanding().mean().iloc[-1])
 
     # India VIX
-    vix_ltp = 14.0
-    vix_change_pct = 0.0
-    if vix_data:
-        vix_ltp = float(vix_data.get("last_price") or 14.0)
+    vix_ltp = None
+    vix_change_pct = None
+    if vix_data and vix_data.get("last_price"):
+        vix_ltp = float(vix_data["last_price"])
         vix_ohlc = vix_data.get("ohlc", {})
-        prev_close = float(vix_ohlc.get("close") or vix_ltp)
+        prev_close = float(vix_ohlc.get("close") or 0.0)
         if prev_close > 0:
             vix_change_pct = round(((vix_ltp - prev_close) / prev_close) * 100.0, 2)
 
@@ -116,16 +117,16 @@ def extract_0945_features(
         "low": round(low_px, 2),
         "close": round(close_px, 2),
         "range_pts": round(range_pts, 2),
-        "range_pct": round(range_pct, 2),
+        "range_pct": range_pct,
         "vwap": round(vwap, 2),
         "ema9": round(ema9_val, 2),
         "ema21": round(ema21_val, 2),
-        "adx14": round(adx_val, 1),
+        "adx14": adx_val,
         "rsi5": round(rsi5_val, 1),
         "rsi15": round(rsi15_val, 1),
         "ema9_above_ema21": ema9_val > ema21_val,
         "price_above_vwap": close_px > vwap,
-        "india_vix": round(vix_ltp, 2),
+        "india_vix": round(vix_ltp, 2) if vix_ltp is not None else None,
         "vix_change_pct": vix_change_pct,
     }
 
@@ -278,7 +279,7 @@ class NiftyRegimeClassifier:
 
     def save_state(self, decision: NiftyRegimeDecision) -> None:
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_file.with_suffix(".tmp")
+        tmp = self.state_file.with_suffix(f".{uuid4().hex}.tmp")
         tmp.write_text(json.dumps(decision.to_dict(), indent=2), encoding="utf-8")
         os.replace(tmp, self.state_file)
 
@@ -334,7 +335,7 @@ class NiftyRegimeClassifier:
 
         # Check if already evaluated today
         existing = self.load_today_state(now.date())
-        if existing is not None:
+        if existing is not None and existing.source == "OPENING_RANGE_V1":
             return existing
 
         # Fetch 5m candles if not provided
@@ -357,23 +358,23 @@ class NiftyRegimeClassifier:
 
         effective_df = df_5m if df_5m is not None else pd.DataFrame()
         features = extract_0945_features(effective_df, vix_data=vix_data, now_dt=now)
-        if not features:
-            # No 09:15-09:45 candles (fetch failed / empty data): never ask the LLM to judge from
-            # nothing, and never default to selling — skip the day instead.
-            decision = NiftyRegimeDecision(
-                regime="CASH_SKIP",
-                direction="NEUTRAL",
-                confidence=0.70,
-                conviction="MEDIUM",
-                primary_driver="NO_MORNING_DATA",
-                rationale="No 09:15-09:45 candle data available; refusing to classify from absent data.",
-                source="DETERMINISTIC_FALLBACK",
-                timestamp=now.isoformat(),
-                features=features,
-            )
+        regime = "CASH_SKIP"
+        if features:
+            width, adx = features["range_pct"], features["adx14"]
+            if width < 0.50 and adx < 18:
+                regime = "NON_DIRECTIONAL"
+            elif 0.60 <= width <= 0.65 and adx >= 18:
+                regime = "DIRECTIONAL"
+            reason = f"Opening range {width:.4f}%, ADX {adx:.2f}"
         else:
-            decision = self.classify_with_llm(features, headlines or [], now)
-
+            reason = "Complete opening candles unavailable"
+        decision = NiftyRegimeDecision(
+            regime=regime, direction="NEUTRAL", confidence=0.0, conviction="UNRATED",
+            primary_driver="OPENING_RANGE_ADX", rationale=reason, source="OPENING_RANGE_V1",
+            timestamp=now.isoformat(), features=features,
+        )
+        if now.time() < time(9, 45):
+            return decision
         self.save_state(decision)
         self.log_verdict_csv(decision)
 
@@ -392,7 +393,7 @@ class NiftyRegimeClassifier:
                 logger.warning("Failed to dispatch regime Telegram alert: %s", te)
 
         logger.info(
-            "[REGIME 09:45] Decision: %s (%s) | Conviction=%s Conf=%.2f Source=%s | Range=%.2f%% VIX=%.2f",
+            "[REGIME 09:45] Decision: %s (%s) | Conviction=%s Conf=%.2f Source=%s | Range=%.2f%% VIX=%s",
             decision.regime,
             decision.direction,
             decision.conviction,

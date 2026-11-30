@@ -214,7 +214,7 @@ def test_strangle_desk_run_session_sl_removed_and_target_exit(tmp_path):
 
     with patch("strategy.strangle_desk.datetime") as mock_dt:
         mock_dt.now.return_value = datetime(2026, 11, 3, 10, 15)
-        state = desk.run_session(lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite, use_leg_sl=False)
+        state = desk.run_session(enforce_regime=False, lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite, use_leg_sl=False)
 
     assert state is not None
     assert state["status"] == "COMPLETED"
@@ -248,7 +248,7 @@ def test_strangle_desk_run_session_single_leg_sl_exit(tmp_path):
 
     with patch("strategy.strangle_desk.datetime") as mock_dt:
         mock_dt.now.return_value = datetime(2026, 11, 3, 10, 15)
-        state = desk.run_session(lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite, use_leg_sl=True, leg_sl_pct=0.50, trail_to_cost=True)
+        state = desk.run_session(enforce_regime=False, lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite, use_leg_sl=True, leg_sl_pct=0.50, trail_to_cost=True)
 
     assert state is not None
     assert state["status"] == "OPEN"
@@ -277,7 +277,7 @@ def test_strangle_desk_run_session_no_exit_when_sl_exceeded_and_no_target(tmp_pa
 
     with patch("strategy.strangle_desk.datetime") as mock_dt:
         mock_dt.now.return_value = datetime(2026, 11, 3, 10, 15)
-        state = desk.run_session(lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite, use_leg_sl=False)
+        state = desk.run_session(enforce_regime=False, lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite, use_leg_sl=False)
 
     assert state is not None
     assert state["status"] == "OPEN"
@@ -305,7 +305,7 @@ def test_strangle_desk_run_session_time_exit(tmp_path):
     # Freeze time past 15:15
     with patch("strategy.strangle_desk.datetime") as mock_dt:
         mock_dt.now.return_value = datetime(2026, 11, 3, 15, 16)
-        state = desk.run_session(lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite)
+        state = desk.run_session(enforce_regime=False, lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite)
 
     assert state is not None
     assert state["status"] == "COMPLETED"
@@ -333,7 +333,7 @@ def test_strangle_desk_run_session_1445_cutoff_exit(tmp_path):
     # Freeze time at 15:16 (past 15:15 cutoff)
     with patch("strategy.strangle_desk.datetime") as mock_dt:
         mock_dt.now.return_value = datetime(2026, 11, 3, 15, 16)
-        state = desk.run_session(lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite)
+        state = desk.run_session(enforce_regime=False, lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite)
 
     assert state is not None
     assert state["status"] == "COMPLETED"
@@ -417,6 +417,7 @@ def test_strangle_desk_run_session_strategy_max_loss_exit(tmp_path):
     with patch("strategy.strangle_desk.datetime") as mock_dt:
         mock_dt.now.return_value = datetime(2026, 11, 3, 10, 15)
         state = desk.run_session(
+            enforce_regime=False,
             lots=10,
             poll_seconds=0,
             dry_run=False,
@@ -457,6 +458,7 @@ def test_strangle_desk_run_session_single_leg_10k_loss_exit(tmp_path):
     with patch("strategy.strangle_desk.datetime") as mock_dt:
         mock_dt.now.return_value = datetime(2026, 11, 3, 10, 15)
         state = desk.run_session(
+            enforce_regime=False,
             lots=10,
             poll_seconds=0,
             dry_run=False,
@@ -671,7 +673,7 @@ def test_strangle_desk_run_session_order_timeout_zero_fill_aborts(tmp_path):
     ]
 
     desk = StrangleDesk(order_manager=om, state_file=state_file)
-    res = desk.run_session(lots=1, order_timeout=1, poll_seconds=0, execute_once=True, kite=mock_kite)
+    res = desk.run_session(enforce_regime=False, lots=1, order_timeout=1, poll_seconds=0, execute_once=True, kite=mock_kite)
 
     assert res is not None
     assert res["status"] == "ABORTED"
@@ -710,7 +712,7 @@ def test_strangle_desk_run_session_partial_fill_aborts_and_squares_off(tmp_path)
     ]
 
     desk = StrangleDesk(order_manager=om, state_file=state_file)
-    res = desk.run_session(lots=10, order_timeout=1, poll_seconds=0, execute_once=True, kite=mock_kite)
+    res = desk.run_session(enforce_regime=False, lots=10, order_timeout=1, poll_seconds=0, execute_once=True, kite=mock_kite)
 
     assert res is not None
     assert res["status"] == "ABORTED"
@@ -823,7 +825,7 @@ def test_strangle_desk_run_session_ce_entry_exception(tmp_path):
             "ce": {"symbol": "NIFTY26N0924300CE", "ltp": 30.5, "sl_price": 45.75, "target_price": 6.1},
             "pe": {"symbol": "NIFTY26N0923800PE", "ltp": 31.0, "sl_price": 46.5, "target_price": 6.2},
         }
-        res = desk.run_session(lots=1, kite=mock_kite, execute_once=True)
+        res = desk.run_session(enforce_regime=False, lots=1, kite=mock_kite, execute_once=True)
 
     assert res["status"] == "ABORTED"
     assert "Failed to place CE entry order" in res["reason"]
@@ -852,7 +854,7 @@ def test_strangle_desk_run_session_pe_entry_exception_cleans_up_ce(tmp_path):
             "ce": {"symbol": "NIFTY26N0924300CE", "ltp": 30.5, "sl_price": 45.75, "target_price": 6.1},
             "pe": {"symbol": "NIFTY26N0923800PE", "ltp": 31.0, "sl_price": 46.5, "target_price": 6.2},
         }
-        res = desk.run_session(lots=1, kite=mock_kite, execute_once=True)
+        res = desk.run_session(enforce_regime=False, lots=1, kite=mock_kite, execute_once=True)
 
     assert res["status"] == "ABORTED"
     assert "Failed to place PE entry order" in res["reason"]
@@ -1171,7 +1173,7 @@ def test_no_preflight_equity_margin_check_proceeds_to_entry(tmp_path):
             "ce": {"symbol": "NIFTY26N0924300CE", "ltp": 30.5, "sl_price": 45.75, "target_price": 6.1},
             "pe": {"symbol": "NIFTY26N0923800PE", "ltp": 31.0, "sl_price": 46.5, "target_price": 6.2},
         }
-        res = desk.run_session(lots=2, kite=mock_kite, execute_once=True, ignore_holidays=True)
+        res = desk.run_session(enforce_regime=False, lots=2, kite=mock_kite, execute_once=True, ignore_holidays=True)
         # Pre-flight equity margin check removed: does not abort, sells both CE and PE legs directly
         assert res is not None
         assert mock_om.sell.call_count == 2
@@ -1280,6 +1282,7 @@ def test_run_session_skips_when_morning_filter_triggered(tmp_path):
 
     with patch.object(desk, "check_morning_trend_filter", return_value=(True, {"range_pts": 200.0, "range_pct": 0.83, "triggered": True})):
         res = desk.run_session(
+            enforce_regime=False,
             underlying="NIFTY",
             lots=10,
             kite=mock_kite,
@@ -1310,7 +1313,7 @@ def test_run_session_skips_when_directional_regime(tmp_path):
             "regime": "DIRECTIONAL",
             "direction": "BULLISH",
             "confidence": 0.85,
-            "source": "LLM_GEMINI",
+            "source": "OPENING_RANGE_V1",
         }),
         encoding="utf-8",
     )
@@ -1352,7 +1355,7 @@ def test_run_session_skips_when_cash_skip_regime(tmp_path):
             "regime": "CASH_SKIP",
             "direction": "NEUTRAL",
             "confidence": 0.90,
-            "source": "LLM_GEMINI",
+            "source": "OPENING_RANGE_V1",
         }),
         encoding="utf-8",
     )
@@ -1462,7 +1465,7 @@ def test_strangle_desk_concurrent_entry_order_placement(tmp_path):
             "ce": {"symbol": "NIFTY26N0925300CE", "strike": 25300, "ltp": 30.0, "sl_price": 45.0, "target_price": 6.0},
             "pe": {"symbol": "NIFTY26N0924700PE", "strike": 24700, "ltp": 30.0, "sl_price": 45.0, "target_price": 6.0},
         }
-        res = desk.run_session(lots=1, kite=mock_kite, execute_once=True, morning_filter=False, ignore_holidays=True)
+        res = desk.run_session(enforce_regime=False, lots=1, kite=mock_kite, execute_once=True, morning_filter=False, ignore_holidays=True)
 
     assert res["status"] == "OPEN"
     # Verify both calls were executed across distinct threads (concurrently)

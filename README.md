@@ -278,3 +278,9 @@ Each commit checks staged Python files with Ruff and runs the full pytest suite.
 To scan all tracked files after a fix, run `uv run --no-sync pre-commit run --all-files`.
 GitHub Actions runs the same full scan on pushes and pull requests. The job name
 for branch protection is `Trading desk quality`.
+
+### NIFTY paper comparison
+
+Run `python -m scripts.run_nifty_paper_study` from the repository root using the project environment on an IST host. The monitor uses Kite quotes and paper orders, records the 09:45 decision, and follows both desks independently. Its files live under `data/nifty_paper_study/YYYY-MM-DD/`. Keep the process and computer running through the session. Restart the command after a reboot.
+
+Run `python -m scripts.run_nifty_paper_study --report` for the routed result, ORB alone, and strangle alone. The report uses fully observed sessions and deducts the repository's estimated fees and slippage per completed leg. Each desk writes sampled premiums, trigger details, and recorded exits to `stop_diagnostics.jsonl` next to its state file.

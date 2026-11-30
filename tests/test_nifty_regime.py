@@ -92,7 +92,9 @@ def test_llm_classification_with_mock_client(tmp_path):
 
     now = datetime(2026, 11, 30, 9, 45, tzinfo=IST)
     df = _make_morning_df(range_pct=0.70)
-    decision = classifier.evaluate_0945(kite=None, now_dt=now, df_5m=df)
+    decision = classifier.classify_with_llm(extract_0945_features(df, now_dt=now), [], now)
+    classifier.save_state(decision)
+    classifier.log_verdict_csv(decision)
 
     assert decision.regime == "DIRECTIONAL"
     assert decision.direction == "BEARISH"
@@ -125,7 +127,7 @@ def test_evaluate_0945_with_no_candles_skips_llm(tmp_path):
     decision = classifier.evaluate_0945(kite=None, now_dt=now, df_5m=pd.DataFrame())
 
     assert decision.regime == "CASH_SKIP"
-    assert decision.source == "DETERMINISTIC_FALLBACK"
+    assert decision.source == "OPENING_RANGE_V1"
     mock_client.models.generate_content.assert_not_called()
 
 
@@ -151,7 +153,7 @@ def test_llm_response_confidence_and_conviction_are_sanitized(tmp_path):
     )
     now = datetime(2026, 11, 30, 9, 45, tzinfo=IST)
 
-    decision = classifier.evaluate_0945(kite=None, now_dt=now, df_5m=_make_morning_df(range_pct=0.70))
+    decision = classifier.classify_with_llm(extract_0945_features(_make_morning_df(range_pct=0.70), now_dt=now), [], now)
 
     assert decision.confidence == 1.0
     assert decision.conviction == "MEDIUM"
@@ -179,7 +181,7 @@ def test_prompt_carries_date_context_and_low_temperature(tmp_path):
     )
     now = datetime(2026, 11, 30, 9, 45, tzinfo=IST)
 
-    classifier.evaluate_0945(kite=None, now_dt=now, df_5m=_make_morning_df(range_pct=0.40))
+    classifier.classify_with_llm(extract_0945_features(_make_morning_df(range_pct=0.40), now_dt=now), [], now)
 
     call = mock_client.models.generate_content.call_args
     prompt = call.kwargs["contents"]
@@ -188,6 +190,33 @@ def test_prompt_carries_date_context_and_low_temperature(tmp_path):
     config = call.kwargs.get("config")
     temperature = getattr(config, "temperature", None)
     assert temperature is not None and temperature <= 0.2
+
+
+@pytest.mark.parametrize(("width", "adx", "expected"), [
+    (0.499, 17.99, "NON_DIRECTIONAL"), (0.5, 17, "CASH_SKIP"),
+    (0.4, 18, "CASH_SKIP"), (0.52, 35.7, "CASH_SKIP"),
+    (0.60, 18, "DIRECTIONAL"), (0.65, 22, "DIRECTIONAL"),
+    (0.651, 30, "CASH_SKIP"),
+])
+def test_opening_range_gateway(tmp_path, monkeypatch, width, adx, expected):
+    classifier = NiftyRegimeClassifier(state_file=tmp_path / "state.json", log_file=tmp_path / "log.csv")
+    now = datetime(2026, 11, 30, 9, 45, tzinfo=IST)
+    monkeypatch.setattr("strategy.nifty_regime.extract_0945_features",
+                        lambda *args, **kwargs: {"range_pct": width, "adx14": adx})
+    result = classifier.evaluate_0945(kite=None, now_dt=now)
+    assert result.regime == expected
+    assert result.direction == "NEUTRAL"
+    assert classifier.load_today_state(now.date()) == result
+
+
+def test_partial_opening_cannot_authorize_or_cache_early(tmp_path):
+    classifier = NiftyRegimeClassifier(state_file=tmp_path / "state.json", log_file=tmp_path / "log.csv")
+    bars = _make_morning_df()
+    early = datetime(2026, 11, 30, 9, 44, tzinfo=IST)
+    assert classifier.evaluate_0945(None, early, df_5m=bars).regime == "CASH_SKIP"
+    assert not classifier.state_file.exists()
+    result = classifier.evaluate_0945(None, early.replace(minute=45), df_5m=bars.drop(index=2))
+    assert result.regime == "CASH_SKIP"
 
 
 def test_run_nifty_regime_cli(tmp_path, monkeypatch):
@@ -200,6 +229,10 @@ def test_run_nifty_regime_cli(tmp_path, monkeypatch):
     mock_kite = MagicMock()
     mock_kite.historical_data.return_value = _make_morning_df(range_pct=0.40).to_dict("records")
     mock_kite.quote.return_value = {"NSE:INDIA VIX": {"last_price": 13.0, "ohlc": {"close": 13.5}}}
+
+    clock = MagicMock(wraps=datetime)
+    clock.now.return_value = datetime(2026, 11, 30, 9, 45, tzinfo=IST)
+    monkeypatch.setattr("scripts.run_nifty_regime.datetime", clock)
 
     with patch("kite.get_kite_client", return_value=mock_kite):
         exit_code = main([

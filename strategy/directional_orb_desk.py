@@ -13,7 +13,7 @@ import pandas as pd
 from kite.client import ensure_kite_session, is_token_error
 from notifications.telegram import TelegramNotifier
 from strategy.holidays import is_market_open
-from strategy.ledger import append_trade_ledger
+from strategy.ledger import append_trade_ledger, observe_premium, record_exit_diagnostic
 from strategy.option_chain import NIFTY_INDEX_TOKEN, resolve_target_expiry
 from strategy.order_manager import OrderManager
 
@@ -186,6 +186,8 @@ class DirectionalOrbDesk:
         """
         Check or evaluate the NIFTY regime for today.
         Returns (regime, direction) e.g. ('DIRECTIONAL', 'BULL') or (None, None).
+        Reads the persisted regime file (09:45 morning run, no LLM) when present,
+        otherwise falls back to the deterministic regime classifier.
         """
         ref_dt = now_dt or datetime.now()
         today = ref_dt.date()
@@ -195,14 +197,14 @@ class DirectionalOrbDesk:
             try:
                 data = json.loads(self.regime_file.read_text(encoding="utf-8"))
                 ts = data.get("timestamp", "")
-                if ts and datetime.fromisoformat(ts).date() == today:
+                if data.get("source") == "OPENING_RANGE_V1" and ts and datetime.fromisoformat(ts).date() == today:
                     regime = str(data.get("regime", "")).upper() or None
                     direction = str(data.get("direction", "")).upper() or None
                     return regime, direction
             except Exception as e:
                 logger.warning("Error reading regime file %s: %s", self.regime_file, e)
 
-        # 2. If classifier is provided, evaluate
+        # 2. If classifier is provided, evaluate (deterministic regime via evaluate_0945).
         if self.regime_classifier is not None and kite is not None:
             try:
                 dec = self.regime_classifier.evaluate_0945(kite=kite, now_dt=ref_dt)
@@ -576,6 +578,8 @@ class DirectionalOrbDesk:
         otm_offset: int = 100,
         order_type: str = "LIMIT",
         limit_buffer_pct: float = 0.05,
+        leg_sl_pct: float = 0.50,
+        max_loss_rs: float = 0.0,
     ) -> bool:
         """Sell the directional 100 OTM option leg and persist state."""
         symbol, strike, expiry, inst_lot_size = self.resolve_option_contract(
@@ -670,9 +674,15 @@ class DirectionalOrbDesk:
         })
         self.save_state()
 
+        distance = fill_px * leg_sl_pct
+        if max_loss_rs > 0:
+            distance = min(distance, max_loss_rs / filled_qty)
+        logger.info("[%s] %s effective initial stop: %.2f (+%.2f points), filled qty %d",
+                    self.mode, symbol, fill_px + distance, distance, filled_qty)
         self._notify(
             f"<b>[ORB-{self.mode}] ENTRY {signal['direction']}</b>\n"
             f"Sold <code>{symbol}</code> x {filled_qty} @ ₹{fill_px:.2f}\n"
+            f"Effective initial stop: {fill_px + distance:.2f} (+{distance:.2f} points)\n"
             f"Spot: {signal['spot']:.1f} | ORB: [{signal['orb_low']:.1f}, {signal['orb_high']:.1f}]\n"
             f"ADX14: {signal.get('adx14', 0):.1f} | RSI5: {signal.get('rsi5', 0):.1f} | RSI15: {signal.get('rsi15', 0):.1f}"
         )
@@ -736,6 +746,15 @@ class DirectionalOrbDesk:
                 filled_qty = total_f
                 rem_qty = max(0, qty - filled_qty)
 
+        if filled_qty > 0:
+            record_exit_diagnostic(self.state_file.parent, {
+                "desk": "ORB", "mode": self.mode, "date": self.state.get("date"),
+                "symbol": symbol, "quantity": filled_qty, "entry_price": entry_px,
+                "entry_time": self.state.get("entry_time"), "exit_price": exit_px,
+                "reason": reason, "active_stop": self.state.get("active_stop"),
+                "observed_high": self.state.get("observed_high"), "observed_low": self.state.get("observed_low"),
+                "trigger_time": self.state.get("sample_time"), "trigger_quote": self.state.get("sample_quote"),
+            })
         pnl = round((entry_px - exit_px) * filled_qty, 2) if filled_qty > 0 else 0.0
         self.state["realized_pnl"] = round(float(self.state.get("realized_pnl", 0.0)) + pnl, 2)
         if rem_qty > 0:
@@ -855,16 +874,15 @@ class DirectionalOrbDesk:
             expected_direction = None
             if enforce_regime:
                 regime, pred_direction = self.get_regime_decision(kite, now_dt)
-                if regime is not None and regime != "DIRECTIONAL":
+                if regime != "DIRECTIONAL":
                     logger.info(
                         "[ORB] Breakout scan skipped: Market regime is '%s' (only DIRECTIONAL permitted)",
                         regime,
                     )
                     return "IDLE"
                 if regime == "DIRECTIONAL" and pred_direction:
-                    # The classifier's vocabulary is BULLISH/BEARISH/NEUTRAL while the signal
-                    # evaluator compares against BULL/BEAR. Normalise here: without this the
-                    # direction filter could never match and never blocked a counter-trend entry.
+                    # Deterministic regime direction (BULLISH/BEARISH -> BULL/BEAR) from the
+                    # 09:45 opening-range + ADX rules. No LLM call at entry time.
                     expected_direction = self._normalise_direction(pred_direction)
 
             bars_df = self._fetch_recent_5m_bars(kite, now_dt)
@@ -887,6 +905,8 @@ class DirectionalOrbDesk:
                     instruments=instruments,
                     signal=signal,
                     lots=lots,
+                    leg_sl_pct=leg_sl_pct,
+                    max_loss_rs=max_loss_rs,
                     otm_offset=otm_offset,
                     order_type=order_type,
                     limit_buffer_pct=limit_buffer_pct,
@@ -926,6 +946,11 @@ class DirectionalOrbDesk:
             logger.info("[%s] %s decayed >= %.0f%%; SL trailed to cost ₹%.2f", self.mode, symbol, trail_decay_pct * 100, entry_px)
 
         sl_px = entry_px if self.state.get("trailed_to_cost") else entry_px * (1.0 + leg_sl_pct)
+        self.state["active_stop"] = min(sl_px, entry_px + max_loss_rs / qty) if max_loss_rs > 0 and qty > 0 else sl_px
+        self.state["sample_time"] = now_dt.isoformat()
+        self.state["sample_quote"] = cur_ltp if quote_ok else None
+        if quote_ok:
+            observe_premium(self.state, cur_ltp)
         target_px = entry_px * (1.0 - target_decay_pct)
         unrealized_pnl = (entry_px - cur_ltp) * qty
 

@@ -11,7 +11,7 @@ from kite.client import is_token_error
 from strategy.order_manager import OrderManager
 from strategy.option_chain import find_strangle_strikes, resolve_target_expiry, _normalize_date, fetch_daily_adr
 from strategy.holidays import is_trading_holiday
-from strategy.ledger import append_trade_ledger
+from strategy.ledger import append_trade_ledger, observe_premium, record_exit_diagnostic
 from notifications.telegram import TelegramNotifier
 
 logger = logging.getLogger("strategy.desk")
@@ -62,7 +62,7 @@ class StrangleDesk:
             try:
                 data = json.loads(self.regime_file.read_text(encoding="utf-8"))
                 ts = data.get("timestamp", "")
-                if ts and datetime.fromisoformat(ts).date() == today:
+                if data.get("source") == "OPENING_RANGE_V1" and ts and datetime.fromisoformat(ts).date() == today:
                     return str(data.get("regime", "")).upper() or None
             except Exception as e:
                 logger.warning("Error reading regime file %s: %s", self.regime_file, e)
@@ -207,6 +207,7 @@ class StrangleDesk:
         """
         try:
             leg_state = state.setdefault(leg_name, {})
+            trigger_time = datetime.now().astimezone().isoformat()
             prev_filled = int(leg_state.get("exit_filled_qty") or 0)
             prev_exit_px = float(leg_state["exit_price"]) if leg_state.get("exit_price") is not None else 0.0
             remaining_qty = max(0, qty - prev_filled)
@@ -349,6 +350,14 @@ class StrangleDesk:
             if order_id:
                 leg_state["exit_order_id"] = order_id
             self.save_state(state)
+            record_exit_diagnostic(self.state_file.parent, {
+                "desk": "STRANGLE", "mode": mode, "date": state.get("date"), "symbol": symbol,
+                "quantity": qty, "entry_price": leg_state.get("entry_price"), "exit_price": actual_exit_price,
+                "entry_time": leg_state.get("entry_time", state.get("entry_time")), "trigger_time": trigger_time,
+                "trigger_quote": leg_state.get("sample_quote"), "exit_reference": exit_price, "reason": reason, "active_stop": leg_state.get("sl_price"),
+                "observed_high": leg_state.get("observed_high"), "observed_low": leg_state.get("observed_low"),
+                "portfolio_loss_trigger": state.get("portfolio_loss_trigger"),
+            })
             return True
         except Exception as e:
             # A freeze-slice failure can leave part of the exit filled on the exchange.
@@ -483,6 +492,7 @@ class StrangleDesk:
                 "symbol": new_sym,
                 "strike": float(atm_strike),
                 "entry_price": exec_px,
+                "entry_time": datetime.now().strftime("%H:%M:%S"),
                 "sl_price": round(exec_px * (1.0 + leg_sl_pct), 2),
                 "target_price": round(exec_px * 0.20, 2),
                 "status": "OPEN",
@@ -1142,6 +1152,9 @@ class StrangleDesk:
             kite = self._ensure_kite_session(kite)
             state = self.reconcile_with_broker(kite, state, underlying=underlying)
 
+        if state is not None and str(state.get("status", "")).startswith("SKIPPED_"):
+            return state
+
         if state is None:
             if kite is None:
                 raise ValueError("KiteConnect instance required to discover strikes and fetch live quotes.")
@@ -1173,12 +1186,13 @@ class StrangleDesk:
                     self.save_state(skipped_state)
                     return skipped_state
 
-            # Evaluate 09:45 AM LLM Regime Filter (Directional ORB active or Cash Skip)
+            # Evaluate 09:45 AM NIFTY regime Filter (Directional ORB active or Cash Skip)
             if enforce_regime and not dry_run and underlying == "NIFTY":
                 regime = self.get_regime(kite=kite)
-                if regime in ("DIRECTIONAL", "CASH_SKIP"):
+                if regime != "NON_DIRECTIONAL":
+                    regime = regime or "CASH_SKIP"
                     reason_msg = (
-                        f"09:45 AM LLM Regime is '{regime}'. "
+                        f"10:00 AM NIFTY regime is '{regime}'. "
                         f"Skipping Strangle Desk today ({'Directional ORB active' if regime == 'DIRECTIONAL' else 'Capital preservation / High risk'})."
                     )
                     logger.warning(reason_msg)
@@ -1567,6 +1581,7 @@ class StrangleDesk:
                 "expiry": str(strikes["expiry"]),
                 "lots": strikes["total_lots"],
                 "lot_size": strikes.get("lot_size", 65),
+                "portfolio_loss_trigger": strategy_max_loss,
                 "quantity": total_qty,
                 "entry_time": datetime.now().strftime("%H:%M:%S"),
                 "why_taken": f"10:00 Strangle ({strike_mode} {atr_multiplier:.2f}x) | Spot={strikes.get('spot', 0):.1f}",
@@ -1639,6 +1654,12 @@ class StrangleDesk:
                 ce_ltp = self._extract_ltp(quotes, ce_sym, default=ce_fallback)
                 pe_ltp = self._extract_ltp(quotes, pe_sym, default=pe_fallback)
 
+                for name, symbol in (("ce", ce_sym), ("pe", pe_sym)):
+                    if state[name].get("status") == "OPEN":
+                        price = self._extract_ltp(quotes, symbol)
+                        state[name]["sample_quote"] = price if price > 0 else None
+                        observe_premium(state[name], price)
+
                 if state["ce"].get("status") == "OPEN":
                     self._safe_exit_leg("ce", ce_sym, qty, ce_ltp, "TIME_EXIT", order_type, limit_buffer_pct, state, min_buffer_rs=1.5, escalate_to_market=True)
 
@@ -1694,6 +1715,12 @@ class StrangleDesk:
 
             ce_ltp = self._extract_ltp(quotes, ce_sym, default=state["ce"].get("last_ltp") or state["ce"]["entry_price"])
             pe_ltp = self._extract_ltp(quotes, pe_sym, default=state["pe"].get("last_ltp") or state["pe"]["entry_price"])
+            for name, symbol in (("ce", ce_sym), ("pe", pe_sym)):
+                if state[name].get("status") == "OPEN":
+                    price = self._extract_ltp(quotes, symbol)
+                    state[name]["sample_quote"] = price if price > 0 else None
+                    observe_premium(state[name], price)
+            state["portfolio_loss_trigger"] = strategy_max_loss
             state["ce"]["last_ltp"] = ce_ltp
             state["pe"]["last_ltp"] = pe_ltp
 
