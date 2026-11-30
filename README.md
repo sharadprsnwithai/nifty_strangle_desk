@@ -263,3 +263,18 @@ uv run pytest
 │   └── ...
 └── data/                          # State JSON files, caches, and universes
 ```
+
+## Code quality checks
+
+With uv installed, enable the checks once per clone:
+
+```sh
+uv sync --frozen --group dev --no-install-project
+uv pip install -r requirements-quality.txt
+uv run --no-sync pre-commit install
+```
+
+Each commit checks staged Python files with Ruff and runs the full pytest suite.
+To scan all tracked files after a fix, run `uv run --no-sync pre-commit run --all-files`.
+GitHub Actions runs the same full scan on pushes and pull requests. The job name
+for branch protection is `Trading desk quality`.
