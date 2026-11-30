@@ -7,14 +7,30 @@ from typing import Dict, Iterable, List
 ENERGY_SYMBOLS = {"CRUDEOIL", "CRUDEOILM", "NATURALGAS", "NATGASMINI"}
 PRECIOUS_SYMBOLS = {"GOLD", "GOLDM", "SILVER", "SILVERM"}
 
-# Expected lot_size and rupees_per_point from Zerodha/MCX documentation (D2/D3)
-EXPECTED_LOT_SIZES: Dict[str, int] = {
-    "CRUDEOIL": 100,
-    "CRUDEOILM": 10,
-    "NATURALGAS": 1250,
-    "NATGASMINI": 250,
-    "GOLDM": 100,
-    "SILVERM": 5,
+# Expected lot_size (Zerodha Kite uses lot_size=1 for all MCX commodity options and futures,
+# while exchange contract units are 10 barrels, 250 mmBtu, 100g, 5kg, etc.)
+EXPECTED_LOT_SIZES: Dict[str, set[int]] = {
+    "CRUDEOIL": {1, 100},
+    "CRUDEOILM": {1, 10},
+    "NATURALGAS": {1, 1250},
+    "NATGASMINI": {1, 250},
+    "GOLD": {1, 1000},
+    "GOLDM": {1, 100},
+    "SILVER": {1, 30},
+    "SILVERM": {1, 5},
+    "SILVERMIC": {1},
+}
+
+DEFAULT_RUPEES_PER_POINT: Dict[str, float] = {
+    "CRUDEOIL": 100.0,
+    "CRUDEOILM": 10.0,
+    "NATURALGAS": 1250.0,
+    "NATGASMINI": 250.0,
+    "GOLD": 100.0,
+    "GOLDM": 10.0,
+    "SILVER": 30.0,
+    "SILVERM": 5.0,
+    "SILVERMIC": 1.0,
 }
 
 QUOTE_UNIT_DIVISOR: Dict[str, float] = {
@@ -50,7 +66,10 @@ class CommoditySpec:
 
 
 def rupees_per_point(name: str, lot_size: int) -> float:
-    divisor = QUOTE_UNIT_DIVISOR.get(name.upper(), 1.0)
+    name_u = name.upper()
+    if lot_size == 1:
+        return DEFAULT_RUPEES_PER_POINT.get(name_u, 1.0)
+    divisor = QUOTE_UNIT_DIVISOR.get(name_u, 1.0)
     return float(lot_size) / divisor
 
 
@@ -75,9 +94,9 @@ def load_specs(instruments: Iterable[dict], watchlist: List[str]) -> Dict[str, C
             raise SpecMismatch(f"Ambiguous lot_size for {sym_u}: {lot_sizes}")
         lot_size = next(iter(lot_sizes))
 
-        expected_lot = EXPECTED_LOT_SIZES.get(sym_u)
-        if expected_lot is not None and lot_size != expected_lot:
-            raise SpecMismatch(f"Lot size mismatch for {sym_u}: dump={lot_size}, expected={expected_lot}")
+        valid_lots = EXPECTED_LOT_SIZES.get(sym_u, {1})
+        if lot_size not in valid_lots:
+            raise SpecMismatch(f"Lot size mismatch for {sym_u}: dump={lot_size}, expected one of {valid_lots}")
 
         tick_size = float(rows[0].get("tick_size") or 0.05)
         strikes = sorted({float(r["strike"]) for r in rows if r.get("strike") is not None})

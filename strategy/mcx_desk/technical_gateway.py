@@ -28,6 +28,17 @@ def _atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
     return tr.ewm(alpha=1.0 / period, adjust=False).mean()
 
 
+def atr_from_bars(df: pd.DataFrame, period: int = 14) -> pd.Series:
+    """Public ATR in price points.
+
+    Callers must use this (or similar) rather than ADX: ADX is a 0-100 index, and using it
+    as a points distance made MCX stops/strike offsets effectively zero or arbitrary.
+    """
+    if df is None or df.empty:
+        return pd.Series(dtype=float)
+    return _atr(df, period)
+
+
 def _adx(df: pd.DataFrame, period: int = 14) -> pd.Series:
     up = df["high"].diff()
     down = -df["low"].diff()

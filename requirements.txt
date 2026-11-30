@@ -9,4 +9,7 @@ scipy>=1.11.0
 numpy>=1.24.0
 pandas>=2.0.0
 pyarrow>=14.0.0
+# Required by strategy/stock_swing/scanner.py (Desk 2). Was missing, so following the
+# README's `uv pip install -r requirements.txt` path broke the swing desk.
+yfinance>=1.8.0
 pytest>=8.0.0

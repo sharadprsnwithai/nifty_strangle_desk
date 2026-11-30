@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -10,17 +11,22 @@ from zoneinfo import ZoneInfo
 from strategy.mcx_desk.models import Direction, GatewayVerdict
 from strategy.mcx_desk.news_fetcher import sanitize_headline
 
+logger = logging.getLogger("strategy.mcx_desk.llm_gateway")
 IST = ZoneInfo("Asia/Kolkata")
+
+# Last-resort model used only when the configured one is unavailable. Any switch to it is
+# logged, because silently answering with a different model hides a misconfigured GEMINI_MODEL.
+FALLBACK_MODEL = "gemini-3.5-flash-lite"
 
 
 class LlmGateway:
     def __init__(
         self,
         api_key: str,
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-3.5-flash-lite",
         cache_ttl_seconds: int = 1800,
         max_calls_per_day: int = 60,
-        timeout_ms: int = 8000,
+        timeout_ms: int = 15000,
         client: Any = None,
     ) -> None:
         self.api_key = api_key
@@ -33,6 +39,8 @@ class LlmGateway:
         self._calls_date: Optional[date] = None
         self._calls_today: int = 0
         self._recent_errors: List[bool] = []
+        # Which model actually produced the last successful answer (may be FALLBACK_MODEL).
+        self.last_served_model: Optional[str] = None
 
     def _get_client(self) -> Any:
         if self._client is not None:
@@ -47,20 +55,27 @@ class LlmGateway:
         return self._client
 
     def health_check(self) -> bool:
+        """
+        Verify the CONFIGURED model specifically.
+
+        This used to return True whenever *any* model answered - including the hardcoded
+        fallback - so an invalid GEMINI_MODEL passed the desk's startup check while every
+        real call was silently served by a different model.
+        """
         try:
             client = self._get_client()
-            models_to_try = [self.model]
-            if self.model != "gemini-3.5-flash-lite":
-                models_to_try.append("gemini-3.5-flash-lite")
-            for m in models_to_try:
-                try:
-                    resp = client.models.generate_content(model=m, contents="Reply OK")
-                    if bool(getattr(resp, "text", "")):
-                        return True
-                except Exception:
-                    continue
+            try:
+                resp = client.models.generate_content(model=self.model, contents="Reply OK")
+            except Exception as e:
+                logger.warning("Configured Gemini model %r is not usable: %s", self.model, e)
+                return False
+            if bool(getattr(resp, "text", "")):
+                self.last_served_model = self.model
+                return True
+            logger.warning("Configured Gemini model %r returned an empty response.", self.model)
             return False
-        except Exception:
+        except Exception as e:
+            logger.warning("Could not initialise the Gemini client: %s", e)
             return False
 
     def invalidate_cache(self, symbol: str) -> None:
@@ -136,8 +151,8 @@ class LlmGateway:
         try:
             client = self._get_client()
             models_to_try = [self.model]
-            if self.model != "gemini-3.5-flash-lite":
-                models_to_try.append("gemini-3.5-flash-lite")
+            if self.model != FALLBACK_MODEL:
+                models_to_try.append(FALLBACK_MODEL)
 
             resp = None
             last_err = None
@@ -150,6 +165,13 @@ class LlmGateway:
                     except Exception:
                         resp = client.models.generate_content(model=m, contents=prompt)
                     if getattr(resp, "text", ""):
+                        self.last_served_model = m
+                        if m != self.model:
+                            logger.warning(
+                                "Configured Gemini model %r failed (%s); this answer came from the "
+                                "fallback %r. Fix GEMINI_MODEL to make the configured model take effect.",
+                                self.model, last_err, m,
+                            )
                         break
                 except TimeoutError as te:
                     raise te

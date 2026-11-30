@@ -87,7 +87,9 @@ class RiskManager:
             return 0
         cap = spec.max_lots if paper_mode else min(spec.max_lots, self.cfg.live_max_lots)
         lots = min(lots, cap)
-        if (max_loss_pts * spec.rupees_per_point * lots) > (2.0 * self.cfg.per_trade_max_loss):
+        # Worst case is the spread going to full width (width - credit). Cap it at ONE
+        # per-trade budget: the previous 2.0 multiplier allowed double the configured risk.
+        if (max_loss_pts * spec.rupees_per_point * lots) > self.cfg.per_trade_max_loss:
             return 0
         return lots
 

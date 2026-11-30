@@ -98,12 +98,39 @@ def _make_watchdog_flatten_fn(live: bool, state_file: Path):
 
             kite_syms = [f"MCX:{s}" for s in syms]
             quote_map = kite.quote(kite_syms) if hasattr(kite, "quote") else {}
-            quotes = {s: quote_map.get(f"MCX:{s}", {}) for s in syms}
+            # Only use quotes that actually carry a two-sided market. Substituting an empty
+            # dict used to raise KeyError('bid') inside the exit ladder and abort the flatten
+            # of *every* position (the whole body is one try block).
+            quotes = {}
+            missing = []
+            for s in syms:
+                q = quote_map.get(f"MCX:{s}") or {}
+                if q.get("bid") and q.get("ask"):
+                    quotes[s] = q
+                else:
+                    missing.append(s)
+            if missing:
+                logger.critical("Watchdog: no bid/ask for %s; those legs cannot be priced.", missing)
 
             closed_positions = []
+            skipped_positions = []
             for pos in pos_objs:
-                closed = executor.exit_position(pos, quotes, reason="WATCHDOG_HEARTBEAT_TIMEOUT", now_ist=now_dt)
-                closed_positions.append(closed)
+                needed = [pos.short_leg.tradingsymbol]
+                if pos.hedge_leg:
+                    needed.append(pos.hedge_leg.tradingsymbol)
+                if any(s not in quotes for s in needed):
+                    logger.critical(
+                        "Watchdog: skipping flatten of %s (%s) - missing quote. Retrying next poll.",
+                        pos.position_id, pos.symbol,
+                    )
+                    skipped_positions.append(pos.position_id)
+                    continue
+                try:
+                    closed = executor.exit_position(pos, quotes, reason="WATCHDOG_HEARTBEAT_TIMEOUT", now_ist=now_dt)
+                    closed_positions.append(closed)
+                except Exception as pos_err:
+                    logger.critical("Watchdog: flatten of %s (%s) raised: %s", pos.position_id, pos.symbol, pos_err)
+                    skipped_positions.append(pos.position_id)
 
             raw = json.loads(state_file.read_text(encoding="utf-8"))
             closed_map = {p.position_id: p.to_dict() for p in closed_positions}
@@ -115,21 +142,37 @@ def _make_watchdog_flatten_fn(live: bool, state_file: Path):
             tmp = state_file.with_suffix(".tmp")
             tmp.write_text(json.dumps(raw, indent=2), encoding="utf-8")
             os.replace(tmp, state_file)
-            logger.info("Watchdog flattened %d live positions and updated state file.", len(closed_positions))
+            logger.info("Watchdog processed %d live positions and updated state file.", len(closed_positions))
+
+            still_open = [
+                p.position_id for p in closed_positions if getattr(p, "status", "CLOSED") != "CLOSED"
+            ]
+            unresolved = skipped_positions + still_open
+            if unresolved:
+                # Raising tells run_watchdog_once to report FLATTEN_FAILED and retry next poll
+                # instead of latching the desk on a partial flatten.
+                raise RuntimeError(f"Unflattened MCX positions remain: {unresolved}")
         except Exception as e:
             logger.critical("🚨 Live watchdog flatten failed: %s", e, exc_info=True)
+            raise
 
     return flatten_positions
 
 
 def _make_watchdog_alert_fn():
+    from notifications.telegram import TelegramNotifier
+
+    # Previously this constructed TelegramNotifier() with no arguments, which leaves
+    # .enabled False, so every watchdog alert was silently dropped. Wire the env credentials.
+    notifier = TelegramNotifier(
+        bot_token=os.getenv("TELEGRAM_BOT_TOKEN"),
+        chat_id=os.getenv("TELEGRAM_CHAT_ID"),
+    )
+
     def alert(msg: str):
         logger.critical("🚨 [WATCHDOG ALERT] %s", msg)
-        try:
-            from notifications.telegram import TelegramNotifier
-            TelegramNotifier().send_message(f"🚨 <b>[MCX WATCHDOG ALERT]</b>\n{msg}")
-        except Exception as e:
-            logger.error("Failed to send Telegram watchdog alert: %s", e)
+        if not notifier.send_message(f"🚨 <b>[MCX WATCHDOG ALERT]</b>\n{msg}"):
+            logger.error("Watchdog Telegram alert was NOT delivered (notifier disabled or send failed).")
 
     return alert
 
@@ -168,13 +211,32 @@ def main() -> int:
             logger.debug("Watchdog status: %s", res)
             time.sleep(args.poll_interval)
 
-    kite = None
+    from kite.client import get_kite_client
+
     if args.live:
         if not cfg.live_enabled:
             logger.error("LIVE trading blocked: MCX_LIVE_ENABLED is not set to true.")
             return 1
-        from kite.client import get_kite_client
+        # The go-live gate module existed but was never called, so preflight/IV-warmup/
+        # paper-trade/expectancy requirements were silently unenforced.
+        from strategy.mcx_desk.live_gate import check_live_gates
+
+        gates_ok, gate_failures = check_live_gates(cfg)
+        if not gates_ok:
+            logger.error("LIVE trading blocked by go-live gates: %s", "; ".join(gate_failures))
+            return 1
+
+    # Market data (quotes and historical bars) needs an authenticated client in BOTH modes;
+    # paper mode simply never sends orders. Previously paper ran with kite=None, so it had no
+    # bars and could never evaluate an entry.
+    kite = None
+    try:
         kite = get_kite_client()
+    except Exception as e:
+        if args.live:
+            logger.critical("Cannot start LIVE MCX desk without a Kite session: %s", e)
+            return 1
+        logger.error("Paper MCX desk has no market data (Kite session unavailable): %s", e)
 
     desk = McxDirectionalDesk(cfg=cfg, paper_mode=not args.live, kite=kite)
 

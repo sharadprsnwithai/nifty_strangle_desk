@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, List
+from typing import Any, Callable, List, Optional
 
 from strategy.mcx_desk.session import SessionInfo
+
+logger = logging.getLogger("strategy.mcx_desk.watchdog")
 
 
 def write_heartbeat(path: str | Path, now_ist: datetime, loop_name: str, open_positions: int) -> None:
@@ -27,15 +30,30 @@ def is_killswitch_active(killswitch_path: str | Path) -> bool:
     return Path(killswitch_path).exists()
 
 
-def _load_open_positions(state_path: str | Path) -> List[dict]:
+def _load_open_positions(state_path: str | Path) -> Optional[List[dict]]:
+    """
+    Positions the watchdog must protect.
+
+    Returns [] when the state file is absent (nothing to protect) and None when the file
+    exists but cannot be parsed. None is deliberately distinct from []: reading a corrupt
+    file as "no positions" would silently leave live shorts unsupervised.
+    """
     p = Path(state_path)
     if not p.exists():
         return []
     try:
         raw = json.loads(p.read_text(encoding="utf-8"))
-        return [pos for pos in raw.get("positions", []) if pos.get("status") == "OPEN"]
-    except Exception:
-        return []
+    except Exception as e:
+        logger.critical("Watchdog could not parse state file %s: %s", p, e)
+        return None
+    if not isinstance(raw, dict):
+        logger.critical("Watchdog state file %s is not a JSON object.", p)
+        return None
+    positions = raw.get("positions", [])
+    if not isinstance(positions, list):
+        logger.critical("Watchdog state file %s has a non-list 'positions' field.", p)
+        return None
+    return [pos for pos in positions if pos.get("status") in ("OPEN", "EXIT_FAILED")]
 
 
 def run_watchdog_once(
@@ -54,6 +72,12 @@ def run_watchdog_once(
         return "OFF_MARKET"
 
     open_pos = _load_open_positions(state_path)
+    if open_pos is None:
+        alert_fn(
+            f"CRITICAL: WATCHDOG CANNOT READ STATE FILE {state_path}. "
+            "Open positions are UNSUPERVISED - operator action required."
+        )
+        return "STATE_UNREADABLE"
     if not open_pos:
         return "NO_OPEN_POSITIONS"
 
@@ -74,17 +98,23 @@ def run_watchdog_once(
     if not stale:
         return "HEALTHY"
 
-    # Activate killswitch & latch before flattening so a waking desk cannot fight us
+    # Activate the killswitch BEFORE flattening so a waking desk cannot fight us.
     kp = Path(killswitch_path)
     kp.parent.mkdir(parents=True, exist_ok=True)
     kp.write_text(now_ist.isoformat(), encoding="utf-8")
-    lp.parent.mkdir(parents=True, exist_ok=True)
-    lp.write_text(now_ist.isoformat(), encoding="utf-8")
 
     try:
         flatten_fn(open_pos)
-        alert_fn(f"WATCHDOG FLATTENED {len(open_pos)} MCX position(s) due to stale heartbeat.")
-        return "FLATTENED"
     except Exception as e:
-        alert_fn(f"CRITICAL: WATCHDOG FLATTEN FAILED: {e}")
+        # Do NOT write the latch here. The latch is checked before this block, so latching on
+        # a failed flatten permanently disabled BOTH the watchdog and the desk, leaving the
+        # position open with nothing able to close it. Keep the killswitch and retry next poll.
+        alert_fn(f"CRITICAL: WATCHDOG FLATTEN FAILED: {e}. Retrying on the next poll.")
         return "FLATTEN_FAILED"
+
+    # Latch only after the flatten is confirmed to have been executed without error.
+    lp = Path(latch_path)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    lp.write_text(now_ist.isoformat(), encoding="utf-8")
+    alert_fn(f"WATCHDOG FLATTENED {len(open_pos)} MCX position(s) due to stale heartbeat.")
+    return "FLATTENED"

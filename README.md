@@ -40,9 +40,9 @@ A production-grade algorithmic trading platform connected to the Zerodha Kite Co
 ### 1. Desk 1: 10:00 AM NIFTY Adaptive Short Strangle Desk
 - **Dynamic ATR & OTM Strike Selection**: Uses prior-day 14-day Daily ATR to position OTM strikes at $\max(1.25\times\text{ATR}, 150)$ points (nearest 50 step), preferring non-zero LTP strikes and falling back cleanly to `PRICE` mode (`>= ₹30` OTM strikes) when needed. Automatically rolls 0-DTE expiries to next week.
 - **Morning Range Trend Filter (09:15–09:59 IST)**: Skips sessions where pre-10:00 AM range is $\ge 0.60\%$ of open, with `TokenException` propagation so auth failures are never masked.
-- **Single-Leg Exit & Pending Cost Trailing**: When one leg hits +50% SL or `SINGLE_LEG_10K_EXIT` closes the losing leg on a ₹10,000 portfolio breach, only the losing leg is exited (without same-tick cascading on the surviving leg). The surviving leg trails to entry cost immediately if profitable or arms `cost_trail_pending` to lock breakeven once it drops below entry.
+- **Single-Leg Exit & Pending Cost Trailing**: When one leg hits its leg stop-loss (`--leg-sl-pct`, default `0.70` = +70%) or `SINGLE_LEG_10K_EXIT` closes the losing leg on a ₹10,000 portfolio breach, only the losing leg is exited (without same-tick cascading on the surviving leg). The surviving leg trails to entry cost immediately if profitable or arms `cost_trail_pending` to lock breakeven once it drops below entry.
 - **Execution Hardening**: Concurrent `ThreadPoolExecutor` CE/PE entry protected by `threading.RLock`, automatic NIFTY freeze-limit (`1755` qty) order slicing with partial-slice rollback protection, partial-fill exit tracking (`exit_filled_qty`) with `MARKET` escalation, atomic `.tmp` state persistence with `PAPER` (`paper_trades_today.json`) vs `LIVE` (`trades_today.json`) isolation, and periodic 60s LIVE broker reconciliation.
-- **Circuit Breakers & Cutoff**: Portfolio max loss cap (`--max-loss`, default ₹10,000), 80% decay target, and configurable intraday cutoff exit (`--exit-time`, default `14:45 IST`) with market-hours and post-cutoff entry guards.
+- **Circuit Breakers & Cutoff**: Portfolio max loss cap (`--max-loss`; **disabled unless you pass a value** — production uses `10000`), 80% decay target, and configurable intraday cutoff exit (`--exit-time`, default `15:15 IST`) with market-hours and post-cutoff entry guards. The desk logs a startup warning when the portfolio cap is disabled.
 ### 2. Desk 2: NSE Stock Swing Trading Desk (Cash CNC)
 - **High-Momentum Universe**: Scans liquid large and mid-cap stocks via Footprint Volume Acceleration (FP-ALL) and multi-factor technical criteria.
 - **Strict Risk Sizing**: ₹10,00,000 allocated across 3 concurrent equity slots with a fixed 2.0% capital risk per trade and trailing stop-losses.
@@ -170,6 +170,11 @@ The platform is fully containerized using Docker and Docker Compose with `Asia/K
 - `directional-orb-desk`: NIFTY 30m ORB Directional Option Selling Desk (2 Lots Live, 100 OTM, 50% SL).
 - `mcx-directional-desk`: MCX Commodities Directional Option Desk (SILVERMIC/CRUDEOIL loop).
 - `mcx-watchdog`: Standalone MCX Risk Watchdog (10s polling, auto-flattening on max-loss breach).
+
+> **MCX mode note:** both MCX services run in **PAPER** mode by default (the compose
+> command has no `--live`). To go live you must pass `--live`, set `MCX_LIVE_ENABLED=true`,
+> and satisfy `check_live_gates()` (preflight, static-IP/test-order, IV warm-up, ≥50 paper
+> trades with positive expectancy). The desk fetches real market data in both modes.
 
 ```bash
 # Start all desks in the background

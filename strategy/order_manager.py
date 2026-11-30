@@ -316,13 +316,15 @@ class OrderManager:
                     "average_price": float(order_info.get("fill_price", 0.0)),
                     "status_message": order_info.get("status_message")
                 }
+            # Unknown paper order: report UNKNOWN, not COMPLETE/0. Callers treat a terminal
+            # COMPLETE with filled_quantity 0 as "nothing happened" and may re-send the order.
             return {
                 "order_id": order_id,
-                "status": "COMPLETE",
+                "status": "UNKNOWN",
                 "filled_quantity": 0,
                 "pending_quantity": 0,
                 "average_price": 0.0,
-                "status_message": None
+                "status_message": "Unknown paper order id",
             }
 
         with self._kite_lock:

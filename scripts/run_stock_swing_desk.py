@@ -55,7 +55,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--risk", type=float, default=0.02, help="Risk per trade fraction (default: 0.02 = 2.0%%)")
     parser.add_argument("--slots", type=int, default=3, help="Max concurrent positions (default: 3)")
     parser.add_argument("--scan-only", "--scan", action="store_true", help="Scan only without placing orders")
-    parser.add_argument("--execute", action="store_true", help="Run daily scan and execute exits/entries now")
+    parser.add_argument("--execute", "--rebalance", action="store_true", help="Run daily scan and execute exits/entries now")
     parser.add_argument("--loop", action="store_true", help="Run daily daemon executing at 15:20 IST on trading days")
     parser.add_argument("--state-file", type=str, default="data/stock_swing_state.json", help="JSON state path")
     parser.add_argument("--no-telegram", action="store_true", help="Disable Telegram alerts")
@@ -135,9 +135,17 @@ def main() -> int:
             f"Done [{mode}] | Regime: {res['scan']['regime_ok']} | "
             f"Exits: {len(res['exits'])} | Entries: {len(res['entries'])}"
         )
+        if res.get("errors"):
+            for err in res["errors"]:
+                logger.error("Rebalance error: %s", err)
+            # A run where every order failed must not report success to cron/health checks.
+            return 1
         return 0
 
     scan = desk.scan_only()
+    if scan.get("stale"):
+        logger.error("Scan aborted: daily data feed is stale.")
+        return 2
     print(
         f"Scan [{mode}] | Nifty50: {scan['nifty_close']} (EMA50: {scan['nifty_ema50']}) | "
         f"Regime: {'ON' if scan['regime_ok'] else 'OFF'}"

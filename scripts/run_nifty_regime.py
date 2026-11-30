@@ -86,7 +86,7 @@ def parse_args(args=None):
 
 def main(args=None) -> int:
     parsed = parse_args(args)
-    setup_logging(log_level=parsed.log_level)
+    setup_logging(log_level=parsed.log_level, log_filename="nifty_regime.log")
 
     state_path = Path(parsed.state_file)
     log_path = Path(parsed.log_file)
@@ -123,6 +123,9 @@ def main(args=None) -> int:
         state_file=state_path,
         log_file=log_path,
         notifier=notifier,
+        # Without this the classifier silently ignored GEMINI_MODEL and always used its
+        # hardcoded default, so changing .env had no effect on the regime gate.
+        model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
     )
 
     logger.info("Executing NIFTY 09:45 AM Regime Classification (now: %s IST)...", now_dt.strftime("%Y-%m-%d %H:%M:%S"))

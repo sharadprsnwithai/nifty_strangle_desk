@@ -109,10 +109,21 @@ def run_strategy_cli(args=None) -> int:
             regime_file_path = Path(parsed.regime_file) if parsed.regime_file else (
                 state_file_path.parent / "nifty_regime.json" if state_file_path else Path("data/nifty_regime.json")
             )
-            desk_kwargs["regime_classifier"] = NiftyRegimeClassifier(state_file=regime_file_path, notifier=notifier)
+            desk_kwargs["regime_classifier"] = NiftyRegimeClassifier(
+                state_file=regime_file_path,
+                notifier=notifier,
+                # Honour GEMINI_MODEL here too; the classifier previously ignored it.
+                model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
+            )
         except Exception as e:
             logger.warning("Failed to initialize NiftyRegimeClassifier for StrangleDesk: %s", e)
     desk = StrangleDesk(order_manager=om, state_file=state_file_path, notifier=notifier, **desk_kwargs)
+    if parsed.strategy_max_loss <= 0:
+        logger.warning(
+            "PORTFOLIO MAX LOSS IS DISABLED (--max-loss 0). Only the per-leg %.0f%% stop protects "
+            "this session. Pass --max-loss 10000 to cap total loss.",
+            parsed.leg_sl_pct * 100,
+        )
     logger.info(
         "Strangle config | mode=%s lots=%d max_loss=Rs %.0f use_leg_sl=%s trail_to_cost=%s "
         "strike_mode=%s atr_mult=%.2f morning_filter=%s (%.2f%%) exit_time=%s state_file=%s",

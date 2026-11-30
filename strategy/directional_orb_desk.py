@@ -400,9 +400,35 @@ class DirectionalOrbDesk:
         records = kite.historical_data(NIFTY_INDEX_TOKEN, start_dt, now_dt, "5minute")
         return pd.DataFrame(records)
 
+    @staticmethod
+    def _normalise_direction(value: Any) -> Optional[str]:
+        """
+        Map NiftyRegimeClassifier's vocabulary (BULLISH/BEARISH/NEUTRAL) onto the signal
+        evaluator's (BULL/BEAR). The classifier can never emit BULL/BEAR, so comparing its
+        raw output to those values meant the regime direction filter never fired.
+        """
+        if value is None:
+            return None
+        token = str(value).strip().upper()
+        return {
+            "BULLISH": "BULL",
+            "BEARISH": "BEAR",
+            "BULL": "BULL",
+            "BEAR": "BEAR",
+        }.get(token)
+
     def _fetch_ltp(self, kite: Any, symbol: str) -> float:
+        """Return the last price, or 0.0 when the quote is missing/unusable.
+
+        Never raises for a missing key: callers must treat 0.0 as "no quote" rather than
+        as a tradable price.
+        """
         data = kite.ltp([symbol])
-        return float(data[symbol]["last_price"])
+        payload = data.get(symbol) or {} if isinstance(data, dict) else {}
+        try:
+            return float(payload.get("last_price") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
 
     def _verify_order_fill(
         self,
@@ -439,6 +465,33 @@ class DirectionalOrbDesk:
         ap = float(st.get("average_price") or fallback_price)
         return (fq > 0), fq, ap, ("TIMEOUT_PARTIAL" if fq > 0 else "TIMEOUT_CANCELLED")
 
+    def _adopt_broker_short(self, kite: Any, symbol: Optional[str]) -> int:
+        """
+        Absolute short quantity held at the broker for `symbol` (0 = confirmed flat,
+        -1 = broker unreadable / unknown), adopting its average price into state.
+        """
+        if self.mode != "LIVE" or not symbol:
+            return 0
+        tsym = str(symbol).split(":")[-1]
+        try:
+            net = kite.positions().get("net", [])
+        except Exception as e:
+            logger.error("[ORB] Could not read broker positions while resolving %s: %s", tsym, e)
+            return -1
+        short_qty = 0
+        avg_px = 0.0
+        for p in net:
+            if p.get("tradingsymbol") == tsym:
+                qty = int(p.get("quantity") or 0)
+                if qty < 0:
+                    short_qty = abs(qty)
+                    avg_px = float(p.get("average_price") or 0.0)
+        if short_qty > 0:
+            self.state["quantity"] = short_qty
+            if avg_px > 0:
+                self.state["entry_price"] = avg_px
+        return short_qty
+
     def reconcile_positions(self, kite: Any, now_dt: Optional[datetime] = None) -> bool:
         """
         In LIVE mode, verify OPEN position still exists in kite.positions().
@@ -463,10 +516,25 @@ class DirectionalOrbDesk:
             )
             if broker_qty == 0:
                 now_dt = now_dt or datetime.now()
+                entry_px = float(self.state.get("entry_price") or 0.0)
+                open_qty = int(self.state.get("quantity") or 0)
+                exit_px = float(self.state.get("current_ltp") or 0.0)
+                if exit_px <= 0:
+                    exit_px = entry_px
+                reconciled_pnl = (
+                    round((entry_px - exit_px) * open_qty, 2)
+                    if (entry_px > 0 and open_qty > 0)
+                    else 0.0
+                )
                 self.state.update({
                     "status": "CLOSED",
+                    "quantity": 0,
+                    "exit_price": exit_px,
                     "exit_time": now_dt.strftime("%H:%M:%S"),
                     "exit_reason": "BROKER_RECONCILED",
+                    "realized_pnl": round(
+                        float(self.state.get("realized_pnl", 0.0)) + reconciled_pnl, 2
+                    ),
                 })
                 self.save_state()
                 append_trade_ledger(
@@ -477,18 +545,21 @@ class DirectionalOrbDesk:
                         "direction": self.state.get("direction", ""),
                         "instrument": symbol,
                         "lots": self.state.get("lots", ""),
-                        "quantity": self.state.get("quantity", 0),
+                        "quantity": open_qty,
                         "entry_time": self.state.get("entry_time", ""),
                         "exit_time": self.state.get("exit_time", ""),
-                        "entry_price": self.state.get("entry_price", 0.0),
-                        "exit_price": self.state.get("current_ltp", 0.0),
+                        "entry_price": entry_px,
+                        "exit_price": exit_px,
                         "why_taken": self.state.get("why_taken", ""),
                         "exit_reason": "BROKER_RECONCILED",
-                        "realized_pnl": self.state.get("realized_pnl", 0.0),
+                        "realized_pnl": reconciled_pnl,
                     },
                     ledger_path=self.state_file.parent / "trade_ledger.csv",
                 )
-                self._notify(f"<b>[ORB-LIVE] BROKER RECONCILED</b>\n<code>{symbol}</code> has 0 qty in Kite. Marked CLOSED.")
+                self._notify(
+                    f"<b>[ORB-LIVE] BROKER RECONCILED</b>\n<code>{symbol}</code> has 0 qty in Kite. "
+                    f"Marked CLOSED (estimated P&amp;L ₹{reconciled_pnl:+,.2f})."
+                )
                 return False
         except Exception as e:
             if is_token_error(e):
@@ -520,6 +591,24 @@ class DirectionalOrbDesk:
             logger.warning("Skipping entry: %s LTP is %.2f", symbol, ltp)
             return False
 
+        # Persist the intent BEFORE sending the order. A crash (or an order_history error)
+        # between the fill and the state write used to leave state IDLE while a short existed
+        # at the broker, so the next bar sold the same breakout again.
+        self.state.update({
+            "status": "ENTRY_PENDING",
+            "symbol": symbol,
+            "strike": strike,
+            "expiry": str(expiry),
+            "direction": signal["direction"],
+            "opt_type": signal["opt_type"],
+            "lots": lots,
+            "quantity": qty,
+            "entry_price": ltp,
+            "current_ltp": ltp,
+            "entry_time": datetime.now().strftime("%H:%M:%S"),
+        })
+        self.save_state()
+
         order_res = self.order_manager.sell(
             symbol=symbol,
             quantity=qty,
@@ -534,9 +623,29 @@ class DirectionalOrbDesk:
             timeout_sec=15,
         )
         if not ok or filled_qty <= 0:
-            logger.warning("[%s] Entry order %s not filled (%s). Staying IDLE.", self.mode, symbol, fill_msg)
-            self._notify(f"<b>[ORB-{self.mode}] ENTRY FAILED</b>\n<code>{symbol}</code>: {fill_msg}")
-            return False
+            # The order status was unknown/unfilled. Ask the broker before assuming flat.
+            adopted = self._adopt_broker_short(kite, symbol)
+            if adopted > 0:
+                logger.critical(
+                    "[%s] Entry for %s reported '%s' but the broker holds a %d short. Adopting it as OPEN.",
+                    self.mode, symbol, fill_msg, adopted,
+                )
+                filled_qty = adopted
+                fill_px = float(self.state.get("entry_price") or ltp)
+            elif adopted < 0:
+                logger.critical(
+                    "[%s] Entry status for %s is UNKNOWN (%s) and the broker book is unreadable; "
+                    "keeping ENTRY_PENDING rather than risking a duplicate short.",
+                    self.mode, symbol, fill_msg,
+                )
+                self._notify(f"<b>[ORB-{self.mode}] ENTRY UNRESOLVED</b>\n<code>{symbol}</code>: {fill_msg}\nBroker book unreadable - not trading until resolved.")
+                return False
+            else:
+                logger.warning("[%s] Entry order %s not filled (%s). Broker confirms flat; staying IDLE.", self.mode, symbol, fill_msg)
+                self.state.update({"status": "IDLE", "symbol": None, "quantity": 0})
+                self.save_state()
+                self._notify(f"<b>[ORB-{self.mode}] ENTRY FAILED</b>\n<code>{symbol}</code>: {fill_msg}")
+                return False
 
         why_taken = (
             f"ORB {signal['direction']} @ {signal.get('bar_time', '')} | "
@@ -580,7 +689,17 @@ class DirectionalOrbDesk:
         symbol = self.state["symbol"]
         qty = int(self.state["quantity"])
         entry_px = float(self.state["entry_price"])
-        cur_ltp = self._fetch_ltp(kite, symbol)
+        try:
+            cur_ltp = self._fetch_ltp(kite, symbol)
+        except Exception as e:
+            if is_token_error(e):
+                raise
+            logger.warning("[%s] Exit quote fetch failed for %s (%s); using last known price.", self.mode, symbol, e)
+            cur_ltp = float(self.state.get("current_ltp") or entry_px)
+        if cur_ltp <= 0:
+            # A zero/missing quote must not block the exit; it is only a fallback reference
+            # for the order price and fill verification.
+            cur_ltp = float(self.state.get("current_ltp") or entry_px)
 
         buy_res = self.order_manager.buy_to_cover(
             symbol=symbol,
@@ -689,6 +808,25 @@ class DirectionalOrbDesk:
         now_t = now_dt.time()
         status = self.state.get("status", "IDLE")
 
+        if status == "ENTRY_PENDING":
+            # An entry was sent but never confirmed (crash, timeout, order_history error).
+            # Resolve it against the broker before anything else so we cannot sell twice.
+            adopted = self._adopt_broker_short(kite, self.state.get("symbol"))
+            if adopted < 0:
+                logger.critical("[ORB] Entry for %s is unresolved and the broker is unreadable; not trading.", self.state.get("symbol"))
+                return "ENTRY_PENDING"
+            if adopted > 0:
+                self.state["status"] = "OPEN"
+                self.state["quantity"] = adopted
+                status = "OPEN"
+                self.save_state()
+                logger.critical("[ORB] Adopted an unconfirmed entry: %s short %d at the broker.", self.state.get("symbol"), adopted)
+            else:
+                logger.warning("[ORB] Pending entry for %s never filled; broker confirms flat.", self.state.get("symbol"))
+                self.state.update({"status": "IDLE", "symbol": None, "quantity": 0})
+                self.save_state()
+                return "IDLE"
+
         if status == "CLOSED":
             return "CLOSED"
 
@@ -710,7 +848,9 @@ class DirectionalOrbDesk:
             cur_bar_start = now_dt.replace(minute=(now_dt.minute // 5) * 5, second=0, microsecond=0, tzinfo=None)
             if self._last_checked_bar_start == cur_bar_start:
                 return "IDLE"
-            self._last_checked_bar_start = cur_bar_start
+            # NOTE: the bar is marked as checked only AFTER the bars are fetched and the
+            # signal evaluated (below). Marking it here meant one transient historical-data
+            # failure consumed the whole 5-minute bar and the breakout was never actionable.
 
             expected_direction = None
             if enforce_regime:
@@ -721,8 +861,11 @@ class DirectionalOrbDesk:
                         regime,
                     )
                     return "IDLE"
-                if regime == "DIRECTIONAL" and pred_direction in ("BULL", "BEAR"):
-                    expected_direction = pred_direction
+                if regime == "DIRECTIONAL" and pred_direction:
+                    # The classifier's vocabulary is BULLISH/BEARISH/NEUTRAL while the signal
+                    # evaluator compares against BULL/BEAR. Normalise here: without this the
+                    # direction filter could never match and never blocked a counter-trend entry.
+                    expected_direction = self._normalise_direction(pred_direction)
 
             bars_df = self._fetch_recent_5m_bars(kite, now_dt)
             signal = self.evaluate_signal(
@@ -736,6 +879,8 @@ class DirectionalOrbDesk:
                 now_dt=now_dt,
                 expected_direction=expected_direction,
             )
+            # Evaluation completed successfully: this bar is now consumed.
+            self._last_checked_bar_start = cur_bar_start
             if signal:
                 self.enter_position(
                     kite=kite,
@@ -755,10 +900,27 @@ class DirectionalOrbDesk:
         symbol = self.state["symbol"]
         entry_px = float(self.state["entry_price"])
         qty = int(self.state["quantity"])
-        cur_ltp = self._fetch_ltp(kite, symbol)
+        quote_ok = False
+        cur_ltp = 0.0
+        try:
+            cur_ltp = self._fetch_ltp(kite, symbol)
+            quote_ok = cur_ltp > 0
+        except Exception as e:
+            if is_token_error(e):
+                raise
+            logger.warning("[%s] Could not fetch LTP for %s: %s", self.mode, symbol, e)
+        if not quote_ok:
+            # Fall back to the last known price for record-keeping only. SL/target checks are
+            # skipped below (a stale/zero price must never fabricate a target or stop trigger),
+            # but the EOD cutoff must still fire: an exit cannot depend on a working quote.
+            cur_ltp = float(self.state.get("current_ltp") or entry_px)
+            logger.warning(
+                "[%s] No valid quote for %s; skipping SL/target this cycle, EOD exit still armed.",
+                self.mode, symbol,
+            )
         self.state["current_ltp"] = cur_ltp
 
-        if not self.state.get("trailed_to_cost") and cur_ltp <= entry_px * (1.0 - trail_decay_pct):
+        if not self.state.get("trailed_to_cost") and quote_ok and cur_ltp <= entry_px * (1.0 - trail_decay_pct):
             self.state["trailed_to_cost"] = True
             self.save_state()
             logger.info("[%s] %s decayed >= %.0f%%; SL trailed to cost ₹%.2f", self.mode, symbol, trail_decay_pct * 100, entry_px)
@@ -769,12 +931,12 @@ class DirectionalOrbDesk:
 
         if now_t >= exit_cutoff_time:
             self.exit_position(kite, "EOD_CUTOFF", order_type="MARKET", limit_buffer_pct=limit_buffer_pct)
-        elif max_loss_rs > 0 and unrealized_pnl <= -abs(max_loss_rs):
+        elif quote_ok and max_loss_rs > 0 and unrealized_pnl <= -abs(max_loss_rs):
             self.exit_position(kite, "MAX_LOSS_CAP", order_type="MARKET", limit_buffer_pct=limit_buffer_pct)
-        elif cur_ltp >= sl_px:
+        elif quote_ok and cur_ltp >= sl_px:
             reason = "COST_TRAIL_SL" if self.state.get("trailed_to_cost") else "LEG_SL"
             self.exit_position(kite, reason, order_type="MARKET", limit_buffer_pct=limit_buffer_pct)
-        elif cur_ltp <= target_px:
+        elif quote_ok and cur_ltp <= target_px:
             self.exit_position(kite, "TARGET_DECAY", order_type=order_type, limit_buffer_pct=limit_buffer_pct)
         else:
             if use_rsi_exit:
@@ -801,7 +963,10 @@ class DirectionalOrbDesk:
         instruments = None
         while True:
             now_dt = datetime.now()
-            if not is_market_open(now_dt, ignore_holidays=ignore_holidays):
+            market_open, market_reason = is_market_open(now_dt, ignore_holidays=ignore_holidays)
+            if not market_open:
+                # is_market_open() returns (bool, reason); treating the tuple as a bool made
+                # this guard always-false, so the daemon polled Kite around the clock.
                 py_time.sleep(60)
                 continue
 

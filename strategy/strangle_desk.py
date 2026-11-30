@@ -174,7 +174,7 @@ class StrangleDesk:
         print(f"Order Sizing  : {strikes['total_lots']} lots ({strikes['total_quantity']} qty)")
         print(f"CALL Leg      : {ce_info['symbol']} @ Rs {ce_info['ltp']:.2f} | Target: Rs {ce_info['target_price']:.2f} (80% decay)")
         print(f"PUT Leg       : {pe_info['symbol']} @ Rs {pe_info['ltp']:.2f} | Target: Rs {pe_info['target_price']:.2f} (80% decay)")
-        print(f"Exit Rules    : Single-Leg 50% SL (winner stays open & trails to cost) | Target: 80% decay | Cutoff: {exit_time_str} IST")
+        print(f"Exit Rules    : Single-Leg SL (configurable, --leg-sl-pct) | Target: 80% decay | Cutoff: {exit_time_str} IST")
         print("=" * 65 + "\n")
 
     @staticmethod
@@ -351,6 +351,43 @@ class StrangleDesk:
             self.save_state(state)
             return True
         except Exception as e:
+            # A freeze-slice failure can leave part of the exit filled on the exchange.
+            # Record what actually filled so the next tick buys only the remainder; without
+            # this, a retry would over-buy and leave an unintended long position.
+            try:
+                leg_state = state.setdefault(leg_name, {})
+                placed = list(getattr(e, "placed_order_ids", None) or [])
+                recovered_qty = int(leg_state.get("exit_filled_qty") or 0)
+                recovered_px = float(leg_state["exit_price"]) if leg_state.get("exit_price") is not None else 0.0
+                recovered_value = recovered_qty * recovered_px
+                newly_filled = 0
+                for failed_oid in placed:
+                    st = self.order_manager.get_order_status(str(failed_oid))
+                    fq = int(st.get("filled_quantity") or 0)
+                    if fq <= 0:
+                        continue
+                    px = float(st.get("average_price") or 0.0) or exit_price
+                    recovered_value += fq * px
+                    newly_filled += fq
+                if newly_filled > 0:
+                    total = recovered_qty + newly_filled
+                    leg_state["exit_filled_qty"] = total
+                    leg_state["exit_price"] = round(recovered_value / total, 2)
+                    self.save_state(state)
+                    logger.critical(
+                        "[LIVE] Exit for %s partially filled %d/%d qty before failing. Recorded for retry.",
+                        symbol, total, qty,
+                    )
+                    if self.notifier:
+                        self.notifier.send_message(
+                            f"🚨 <b>Partial Exit Recorded</b>: {leg_name.upper()} <code>{symbol}</code> "
+                            f"filled {total}/{qty} before the order failed. Remainder retries next tick."
+                        )
+            except Exception as track_err:
+                logger.critical(
+                    "Could not record partial exit fills for %s (%s); position may be over-bought on retry: %s",
+                    symbol, leg_name.upper(), track_err,
+                )
             logger.error("Failed to execute %s exit for %s (%s): %s", reason, leg_name.upper(), symbol, e)
             if self.notifier:
                 self.notifier.send_message(
@@ -589,6 +626,61 @@ class StrangleDesk:
 
         return new_kite
 
+    def _reopen_residual_legs(self, state: Dict[str, Any], net_map: Dict[str, Dict[str, Any]]) -> bool:
+        """
+        An aborted (or otherwise closed) session can still leave a leg filled at the broker
+        if the abort square-off failed. Those legs must never be abandoned: re-open them in
+        state so the normal monitoring loop protects them (leg SL / decay target / cutoff exit).
+        """
+        reopened = False
+        max_broker_qty = 0
+        for leg_name in ("ce", "pe"):
+            leg = state.get(leg_name) or {}
+            symbol = leg.get("symbol")
+            if not symbol:
+                continue
+            broker_pos = net_map.get(symbol) or {}
+            broker_qty = abs(int(broker_pos.get("quantity") or 0))
+            if broker_qty <= 0:
+                continue
+            max_broker_qty = max(max_broker_qty, broker_qty)
+            if leg.get("status") == "OPEN":
+                continue
+            entry_px = float(broker_pos.get("average_price") or leg.get("entry_price") or 0.0)
+            if entry_px <= 0:
+                entry_px = float(broker_pos.get("last_price") or 0.0)
+            state[leg_name] = {
+                "symbol": symbol,
+                "strike": leg.get("strike"),
+                "entry_price": entry_px,
+                "sl_price": round(entry_px * 1.50, 2),
+                "target_price": round(entry_px * 0.20, 2),
+                "status": "OPEN",
+                "product": broker_pos.get("product") or leg.get("product"),
+                "order_id": leg.get("order_id"),
+                "exit_price": None,
+                "exit_reason": None,
+            }
+            reopened = True
+            logger.critical(
+                "Reconciliation: %s leg %s is STILL SHORT %d qty at the broker after a %s session. "
+                "Re-adopted for management (entry %.2f, SL %.2f, target %.2f).",
+                leg_name.upper(), symbol, broker_qty, state.get("status"), entry_px,
+                state[leg_name]["sl_price"], state[leg_name]["target_price"],
+            )
+            if self.notifier:
+                self.notifier.send_message(
+                    f"🚨 <b>Residual Short Re-Adopted</b>: {leg_name.upper()} <code>{symbol}</code> "
+                    f"qty {broker_qty} was still open at the broker after the session ended. "
+                    f"It is now managed (SL ₹{state[leg_name]['sl_price']:.2f})."
+                )
+        if reopened:
+            state["status"] = "OPEN"
+            state.pop("reason", None)
+            if max_broker_qty > 0:
+                state["quantity"] = max(int(state.get("quantity") or 0), max_broker_qty)
+        return reopened
+
     def reconcile_with_broker(
         self,
         kite: Optional[KiteConnect] = None,
@@ -624,8 +716,23 @@ class StrangleDesk:
 
             today_str = datetime.now().strftime("%Y-%m-%d")
 
+            # A transient/empty positions payload must never be read as "everything is flat":
+            # that would mark live short legs CLOSED and stop the desk from protecting them.
+            if not net_positions:
+                logger.warning(
+                    "Reconciliation: Kite returned an empty net-position list. Skipping closed-leg "
+                    "inference this cycle to avoid abandoning live short legs."
+                )
+                return state
+
             # 1. Existing open trade: check if broker has closed legs
-            if state is not None and state.get("date") == today_str and state.get("status") == "OPEN":
+            if state is not None and state.get("date") == today_str and state.get("status") in ("OPEN", "ABORTED"):
+                # An aborted entry whose square-off failed leaves a real short at the broker.
+                # Re-adopt it before doing anything else so it gets SL/target/cutoff protection.
+                if state.get("status") == "ABORTED" and self._reopen_residual_legs(state, net_map):
+                    self.save_state(state)
+                    return state
+
                 ce_sym = state.get("ce", {}).get("symbol")
                 pe_sym = state.get("pe", {}).get("symbol")
                 ce_qty = net_map.get(ce_sym, {}).get("quantity", 0)
@@ -1013,9 +1120,12 @@ class StrangleDesk:
                 logger.info("Existing state from prior date (%s != %s). Initializing fresh session.", state.get("date"), today_str)
                 self.clear_state()
                 state = None
-            elif state.get("status") in ("COMPLETED", "ABORTED", "SKIPPED_TREND_DAY"):
+            elif state.get("status") in ("COMPLETED", "SKIPPED_TREND_DAY"):
                 logger.info("Session for today (%s) is already %s.", today_str, state.get("status"))
                 return state
+            # NOTE: an ABORTED session is deliberately NOT short-circuited here. An aborted
+            # entry can still hold a filled leg if the square-off failed, so it must fall
+            # through to reconcile_with_broker() below, which re-adopts any residual short.
 
         if state is None and check_market_hours and not dry_run and now_time >= cutoff_time:
             err_msg = (
@@ -1495,11 +1605,15 @@ class StrangleDesk:
         cutoff_time = dt_time(exit_h, exit_m)
         last_intraday_reconcile_ts = time.time()
 
-        ce_sym = state["ce"]["symbol"]
-        pe_sym = state["pe"]["symbol"]
         qty = int(state.get("quantity") or (lots * int(state.get("lot_size") or 65)))
 
         while state.get("status") == "OPEN":
+            # Re-read the leg contracts every tick. _roll_untested_leg replaces a leg with a
+            # new ATM strike, so a symbol captured once before the loop would keep polling the
+            # OLD (already closed) contract: the new short would never be managed, and the
+            # decay-target branch would buy back a leg we no longer hold (opening a naked long).
+            ce_sym = state["ce"]["symbol"]
+            pe_sym = state["pe"]["symbol"]
             # Periodic intraday broker reconciliation (LIVE) so manual Kite exits aren't re-entered
             if mode == "LIVE" and kite is not None and not execute_once and (time.time() - last_intraday_reconcile_ts) >= 60.0:
                 reconciled = self.reconcile_with_broker(kite, state, underlying=underlying)
@@ -1883,6 +1997,8 @@ class StrangleDesk:
         atr_multiplier: float = 1.25,
         target_price: float = 30.0,
         max_adr14: float = 0.0,
+        check_market_hours: bool = False,
+        enforce_regime: bool = True,
     ) -> None:
         """
         Runs the automated daily daemon scheduler for the 10:00 AM Short Strangle Desk.
@@ -2017,14 +2133,20 @@ class StrangleDesk:
                         target_price=target_price,
                         exit_time_str=exit_time_str,
                         max_adr14=max_adr14,
+                        check_market_hours=check_market_hours,
+                        enforce_regime=enforce_regime,
                     )
                 except Exception as e:
                     logger.exception("Error during active strangle session: %s", e)
                 time.sleep(idle_sleep_seconds)
                 continue
 
-            # 2. If today's session is already completed, aborted, or skipped by morning filter, wait for next trading day
-            if state is not None and state.get("date") == today_str and state.get("status") in ("COMPLETED", "ABORTED", "SKIPPED_TREND_DAY"):
+            # 2. If today's session is already completed or skipped by the morning filter,
+            #    wait for the next trading day.
+            #    NOTE: ABORTED is deliberately excluded. An aborted entry can still hold a
+            #    filled leg, so it must reach the broker reconciliation in step 4, which
+            #    re-adopts any residual short for management instead of abandoning it.
+            if state is not None and state.get("date") == today_str and state.get("status") in ("COMPLETED", "SKIPPED_TREND_DAY"):
                 phase_key = f"DONE:{today_str}:{state.get('status')}"
                 if last_phase_logged != phase_key:
                     logger.info("Today's session (%s) is %s. Waiting for next trading day.", today_str, state.get("status"))
@@ -2097,6 +2219,8 @@ class StrangleDesk:
                         target_price=target_price,
                         exit_time_str=exit_time_str,
                         max_adr14=max_adr14,
+                        check_market_hours=check_market_hours,
+                        enforce_regime=enforce_regime,
                     )
                     if isinstance(session_res, dict) and session_res.get("status") in ("ABORTED", "COMPLETED", "SKIPPED_TREND_DAY"):
                         logger.info("Strangle session returned %s. Pausing before next scheduler cycle.", session_res.get("status"))

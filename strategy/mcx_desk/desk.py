@@ -9,6 +9,9 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
+import numpy as np
+import pandas as pd
+
 from strategy.holidays import is_mcx_trading_holiday
 from strategy.ledger import append_trade_ledger
 from notifications.telegram import TelegramNotifier
@@ -26,11 +29,12 @@ from strategy.mcx_desk.market_data import (
 )
 from strategy.mcx_desk.models import McxPosition
 from strategy.mcx_desk.news_fetcher import NewsFetcher
+from strategy.mcx_desk.pricing import solve_implied_vol
 from strategy.mcx_desk.reconcile import reconcile_positions
 from strategy.mcx_desk.risk import RiskManager, RiskState
 from strategy.mcx_desk.session import SessionInfo, next_mcx_open, session_for
 from strategy.mcx_desk.specs import CommoditySpec, load_specs
-from strategy.mcx_desk.technical_gateway import TechnicalGateway, TechnicalSnapshot
+from strategy.mcx_desk.technical_gateway import TechnicalGateway, TechnicalSnapshot, atr_from_bars
 from strategy.mcx_desk.watchdog import is_killswitch_active, write_heartbeat
 
 logger = logging.getLogger("strategy.mcx_desk.desk")
@@ -145,8 +149,145 @@ class McxDirectionalDesk:
         except Exception as e:
             logger.error("Error refreshing instruments/specs for date %s: %s", today, e, exc_info=True)
 
+    # ------------------------------------------------------------------ market data
+    def _historical_bars(self, token: Any, interval: str, now_ist: datetime, lookback_days: int) -> pd.DataFrame:
+        """
+        Completed OHLCV bars from Kite historical data.
+
+        CandleBuilder is tick-driven and nothing in this repo feeds it a tick, so
+        candle_builder.bars() was always empty and the desk could never satisfy the
+        "len(bars_15m) < 20" entry gate. Historical data is the reliable completed-bar source.
+        """
+        empty = pd.DataFrame(columns=["date", "bar_end", "open", "high", "low", "close", "volume"])
+        if self.kite is None or not token:
+            return empty
+        kite_interval = {"5m": "5minute", "15m": "15minute", "1h": "60minute", "1d": "day"}[interval]
+        minutes = {"5m": 5, "15m": 15, "1h": 60}.get(interval)
+        try:
+            rows = self.kite.historical_data(
+                int(token), now_ist - timedelta(days=lookback_days), now_ist, kite_interval
+            )
+        except Exception as e:
+            logger.warning("Historical %s bars failed for token %s: %s", interval, token, e)
+            return empty
+        if not rows:
+            return empty
+        df = pd.DataFrame(rows)
+        if "date" not in df.columns:
+            return empty
+        ts = pd.to_datetime(df["date"])
+        if getattr(ts.dt, "tz", None) is None:
+            ts = ts.dt.tz_localize(IST)
+        else:
+            ts = ts.dt.tz_convert(IST)
+        df["date"] = ts
+        if interval == "1d":
+            df["bar_end"] = df["date"] + pd.Timedelta(days=1)
+        else:
+            df["bar_end"] = df["date"] + pd.Timedelta(minutes=minutes)
+        df = df[df["bar_end"] <= now_ist].sort_values("date").reset_index(drop=True)
+        for col in ("open", "high", "low", "close", "volume"):
+            if col not in df.columns:
+                df[col] = 0.0
+        return df
+
+    def _completed_bars(self, token: Any, interval: str, now_ist: datetime) -> pd.DataFrame:
+        """Completed bars for one interval, preferring live-built bars when enough exist."""
+        need = {"5m": 25, "15m": 20, "1h": 20}.get(interval, 20)
+        built = self.candle_builder.bars(token, interval, now_ist)
+        if not built.empty and len(built) >= need:
+            return built
+        lookback = {"5m": 7, "15m": 20, "1h": 60}.get(interval, 30)
+        return self._historical_bars(token, interval, now_ist, lookback)
+
+    def _atm_iv(self, sym: str, target_expiry: Any, futures_ltp: float, dte: int) -> float:
+        """Cheap ATM implied-vol probe (one quote) for the IV/RV gate."""
+        if self.kite is None or futures_ltp <= 0:
+            return 0.0
+        rows = [
+            r for r in self.instruments.options_for_expiry(sym, target_expiry)
+            if r.get("instrument_type") == "CE"
+        ]
+        if not rows:
+            return 0.0
+        atm = min(rows, key=lambda r: abs(float(r.get("strike") or 0) - futures_ltp))
+        key = f"MCX:{atm['tradingsymbol']}"
+        try:
+            raw = self.kite.quote([key])
+        except Exception as e:
+            logger.warning("ATM IV probe failed for %s: %s", sym, e)
+            return 0.0
+        quote = (raw or {}).get(key) or {}
+        depth = quote.get("depth") or {}
+        buys = depth.get("buy") or []
+        sells = depth.get("sell") or []
+        bid = float(buys[0]["price"]) if buys and buys[0].get("price", 0) > 0 else 0.0
+        ask = float(sells[0]["price"]) if sells and sells[0].get("price", 0) > 0 else 0.0
+        mid = 0.5 * (bid + ask) if (bid > 0 and ask > 0) else float(quote.get("last_price") or 0.0)
+        if mid <= 0:
+            return 0.0
+        iv = solve_implied_vol(
+            mid,
+            futures_ltp,
+            float(atm.get("strike") or 0),
+            max(dte, 1) / 365.0,
+            "CE",
+            tick_size=float(atm.get("tick_size") or 0.05),
+        )
+        return float(iv) if iv else 0.0
+
+    @staticmethod
+    def _realized_vol(bars_1d: pd.DataFrame, sessions: int = 20) -> float:
+        """Annualised realised volatility from daily closes."""
+        if bars_1d is None or bars_1d.empty or "close" not in bars_1d.columns:
+            return 0.0
+        closes = bars_1d["close"].astype(float).tail(sessions + 1)
+        if len(closes) < 5:
+            return 0.0
+        returns = np.log(closes / closes.shift(1)).dropna()
+        if returns.empty:
+            return 0.0
+        return float(returns.std(ddof=1) * np.sqrt(252.0))
+
+    def _alert_missing_quote(self, tradingsymbol: str, now: datetime) -> None:
+        """Send at most one missing-quote alert per symbol per 5 minutes."""
+        if not hasattr(self, "_missing_quote_alerts"):
+            self._missing_quote_alerts: Dict[str, datetime] = {}
+        last = self._missing_quote_alerts.get(tradingsymbol)
+        if last is not None and (now - last).total_seconds() < 300:
+            return
+        self._missing_quote_alerts[tradingsymbol] = now
+        try:
+            self.notifier.send_message(
+                f"🚨 <b>[MCX NO QUOTE]</b> <code>{tradingsymbol}</code>\n"
+                f"No live quote/depth available. The stop cannot be evaluated until quotes return."
+            )
+        except Exception:
+            pass
+
+    def _broker_leg_quantity(self, tradingsymbol: str) -> Optional[int]:
+        """
+        Net broker quantity for one MCX leg.
+        Returns 0 when the leg is absent from the book (flat) and None when the position
+        book could not be read. Callers must never act on None.
+        """
+        if self.paper_mode or self.kite is None:
+            return None
+        try:
+            net = self.kite.positions().get("net", [])
+        except Exception as e:
+            logger.warning("Could not read broker positions for %s: %s", tradingsymbol, e)
+            return None
+        for p in net:
+            if p.get("exchange") == "MCX" and p.get("tradingsymbol") == tradingsymbol:
+                return int(p.get("quantity") or 0)
+        return 0
+
     def _monitor_open_positions(self, now: datetime, sess: SessionInfo) -> int:
-        open_positions = [p for p in self.positions if p.status == "OPEN"]
+        # EXIT_FAILED positions MUST stay in the monitored set: they are still live at the
+        # broker. Previously only "OPEN" was monitored, so a failed exit was abandoned with a
+        # naked short and ₹0 booked P&L (which also disabled the daily loss limit).
+        open_positions = [p for p in self.positions if p.status in ("OPEN", "EXIT_FAILED")]
         if not open_positions:
             return 0
 
@@ -180,15 +321,68 @@ class McxDirectionalDesk:
                 s_sym = pos.short_leg.tradingsymbol
                 quotes = dict(batch_quotes)
 
-                # Fallback quotes for paper testing if no live quotes available
+                # Fallback quotes for paper testing if no live quotes available.
+                # In LIVE mode we must never substitute the entry price: doing so makes the
+                # stop mathematically unreachable (close_cost == entry credit) exactly when a
+                # quote outage would otherwise trip it. Refuse to price instead.
                 if s_sym not in quotes:
-                    quotes[s_sym] = {"bid": pos.short_leg.entry_price_pts, "ask": pos.short_leg.entry_price_pts, "last_price": pos.short_leg.entry_price_pts}
+                    if self.paper_mode:
+                        quotes[s_sym] = {"bid": pos.short_leg.entry_price_pts, "ask": pos.short_leg.entry_price_pts, "last_price": pos.short_leg.entry_price_pts}
+                    else:
+                        logger.critical(
+                            "No live quote for short leg %s; refusing to fabricate a price. "
+                            "Position stays open and is re-polled.",
+                            s_sym,
+                        )
+                        self._alert_missing_quote(s_sym, now)
+                        continue
                 if pos.hedge_leg is not None and pos.hedge_leg.tradingsymbol not in quotes:
-                    quotes[pos.hedge_leg.tradingsymbol] = {
-                        "bid": pos.hedge_leg.entry_price_pts,
-                        "ask": pos.hedge_leg.entry_price_pts,
-                        "last_price": pos.hedge_leg.entry_price_pts,
-                    }
+                    if self.paper_mode:
+                        quotes[pos.hedge_leg.tradingsymbol] = {
+                            "bid": pos.hedge_leg.entry_price_pts,
+                            "ask": pos.hedge_leg.entry_price_pts,
+                            "last_price": pos.hedge_leg.entry_price_pts,
+                        }
+                    else:
+                        logger.critical(
+                            "No live quote for hedge leg %s; refusing to fabricate a price. "
+                            "Position stays open and is re-polled.",
+                            pos.hedge_leg.tradingsymbol,
+                        )
+                        self._alert_missing_quote(pos.hedge_leg.tradingsymbol, now)
+                        continue
+
+                # A previous exit attempt failed. Reconcile with the broker BEFORE retrying:
+                # if the short is already flat, re-sending the BUY-back would open a NEW long.
+                if pos.status == "EXIT_FAILED":
+                    short_qty_now = self._broker_leg_quantity(s_sym)
+                    if short_qty_now is None:
+                        logger.critical(
+                            "Cannot verify whether EXIT_FAILED position %s (%s) is flat; "
+                            "refusing to retry the exit blind.",
+                            pos.position_id, s_sym,
+                        )
+                        continue
+                    if short_qty_now == 0:
+                        pos.status = "CLOSED"
+                        pos.exit_time = now.strftime("%H:%M:%S")
+                        pos.exit_reason = f"{pos.exit_reason or 'EXIT'}:VERIFIED_FLAT"
+                        self.risk_state.record_trade_exit(pos.realized_pnl_inr)
+                        self._save_state()
+                        logger.critical(
+                            "EXIT_FAILED position %s (%s) is verified FLAT at the broker. Marked CLOSED; "
+                            "realized P&L cannot be recovered automatically and needs manual reconciliation.",
+                            pos.position_id, pos.symbol,
+                        )
+                        try:
+                            self.notifier.send_message(
+                                f"✅ <b>[MCX EXIT VERIFIED]</b>\n<b>{pos.symbol}</b> {pos.direction} is flat at the broker.\n"
+                                f"Exit reason: <code>{pos.exit_reason}</code>\n"
+                                f"<b>Reconcile the actual P&amp;L from the contract note</b> (local PnL was not recoverable)."
+                            )
+                        except Exception:
+                            pass
+                        continue
 
                 # 2. Compute completed 5m bar close if available
                 completed_5m_close = None
@@ -217,6 +411,24 @@ class McxDirectionalDesk:
                 if exit_dec is not None:
                     logger.info("Exit triggered for %s (%s): %s", pos.position_id, pos.symbol, exit_dec.reason)
                     self.executor.exit_position(pos, quotes, exit_dec.reason, now)
+                    if pos.status != "CLOSED":
+                        # The exit did NOT complete. Do not book a trade, do not clear the
+                        # position: it is still live at the broker and is retried next tick.
+                        logger.critical(
+                            "🚨 Exit for %s (%s) did not complete (status=%s). Position remains live; retrying.",
+                            pos.position_id, pos.symbol, pos.status,
+                        )
+                        self._save_state()
+                        try:
+                            self.notifier.send_message(
+                                f"🚨 <b>[MCX EXIT FAILED]</b>\n<b>{pos.symbol}</b> {pos.direction} ({pos.horizon})\n"
+                                f"Reason: <code>{exit_dec.reason}</code>\nStatus: <code>{pos.status}</code>\n"
+                                f"<b>Position is STILL OPEN at the broker.</b> Retrying next tick."
+                            )
+                        except Exception:
+                            pass
+                        continue
+
                     self.risk_state.record_trade_exit(pos.realized_pnl_inr)
                     if "STOP" in exit_dec.reason:
                         self.risk_state.record_stop_out(pos.symbol, now, pos.direction)
@@ -304,50 +516,78 @@ class McxDirectionalDesk:
                     logger.debug("Entry for %s blocked by risk rule: %s", sym, risk_reason)
                     continue
 
-                # Completed bars check
-                fut_info = self.instruments.resolve_underlying(sym, now.date())
+                # Pre-Gate 1: Expiry resolution (must come first - the underlying future and the
+                # option chain both have to be resolved against the OPTION's expiry, not today).
+                expiries = self.instruments.tradable_expiries(sym, now.date())
+                if not expiries:
+                    continue
+                target_expiry = expiries[0]
+                dte = max(1, (target_expiry - now.date()).days)
+
+                fut_info = self.instruments.resolve_underlying(sym, target_expiry)
                 if not fut_info:
                     continue
                 token = fut_info.get("instrument_token")
                 if not token:
                     continue
 
-                bars_15m = self.candle_builder.bars(token, "15m", now)
-                bars_1h = self.candle_builder.bars(token, "1h", now)
-                if bars_15m.empty or len(bars_15m) < 20:
+                bars_5m = self._completed_bars(token, "5m", now)
+                bars_15m = self._completed_bars(token, "15m", now)
+                bars_1h = self._completed_bars(token, "1h", now)
+                bars_1d = self._historical_bars(token, "1d", now, lookback_days=200)
+                if len(bars_15m) < 20:
+                    logger.debug("Insufficient completed 15m bars for %s (%d)", sym, len(bars_15m))
                     continue
 
                 last_bar_end = bars_15m["bar_end"].iloc[-1]
                 if self._last_evaluated_bar.get(sym) == last_bar_end:
                     continue  # Already evaluated on this completed 15m candle; do not re-scan until next bar closes
 
-                # Technical evaluation
-                tech_verdict, tech_feat = self.technical.evaluate(sym, spec.bucket, bars_15m, bars_1h, now)
+                futures_ltp = float(bars_15m["close"].iloc[-1])
+                atr_15m_series = atr_from_bars(bars_15m, 14)
+                atr_15m = float(atr_15m_series.iloc[-1]) if not atr_15m_series.empty else 0.0
+                atr_1d_series = atr_from_bars(bars_1d, 14)
+                atr_daily = float(atr_1d_series.iloc[-1]) if not atr_1d_series.empty else atr_15m * 4.0
+
+                # Real ATM implied vol and realised vol for the IV/RV gate.
+                atm_iv = self._atm_iv(sym, target_expiry, futures_ltp, dte)
+                realized_vol = self._realized_vol(bars_1d)
+
+                # Technical evaluation (the gateway takes a TechnicalSnapshot, not loose frames)
+                snapshot = TechnicalSnapshot(
+                    symbol=sym,
+                    underlying_future=str(fut_info.get("tradingsymbol") or sym),
+                    ltp=futures_ltp,
+                    bars_5m=bars_5m,
+                    bars_15m=bars_15m,
+                    bars_1h=bars_1h,
+                    bars_1d_adjusted=bars_1d,
+                    atm_iv=atm_iv,
+                    pcr=0.0,
+                    call_wall=None,
+                    put_wall=None,
+                )
+                tech_verdict = self.technical.evaluate(snapshot, now)
                 if tech_verdict.direction == "NEUTRAL":
                     self._last_evaluated_bar[sym] = last_bar_end
                     continue
 
-                # Pre-Gate 1: Minimum technical confidence threshold
+                # Pre-Gate 2: Minimum technical confidence threshold
                 if tech_verdict.confidence < self.cfg.min_tech_confidence:
                     logger.debug("Technical confidence %.2f below threshold %.2f for %s; skipping LLM call", tech_verdict.confidence, self.cfg.min_tech_confidence, sym)
                     self._last_evaluated_bar[sym] = last_bar_end
                     continue
 
-                # Pre-Gate 2: Expiry resolution
-                expiries = self.instruments.tradable_expiries(sym, now.date())
-                if not expiries:
-                    self._last_evaluated_bar[sym] = last_bar_end
-                    continue
-                target_expiry = expiries[0]
-                dte = max(1, (target_expiry - now.date()).days)
-
                 # Pre-Gate 3: IV/RV filter check (blocks LLM if market IV percentile is low)
-                iv_ok, iv_reason, iv_pct = self.iv_store.check_iv_filter(
+                iv_ok, iv_reason, iv_mode = self.iv_store.passes_filter(
                     sym,
-                    dte,
-                    min_iv_percentile=self.cfg.min_iv_percentile,
-                    min_iv_rv_ratio=self.cfg.min_iv_rv_ratio,
+                    current_iv=atm_iv,
+                    realized_vol=realized_vol,
+                    min_pct=self.cfg.min_iv_percentile,
+                    min_iv_rv=self.cfg.min_iv_rv_ratio,
+                    dte=dte,
                 )
+                iv_pct_value = self.iv_store.iv_percentile(sym, atm_iv, dte=dte) if atm_iv > 0 else None
                 if not iv_ok:
                     logger.debug("IV filter rejected %s (%s); skipping LLM call", sym, iv_reason)
                     self._last_evaluated_bar[sym] = last_bar_end
@@ -361,8 +601,8 @@ class McxDirectionalDesk:
 
                 # ALL PRE-GATES PASSED: Fetch sanitized headlines (cached) and query LLM Gateway
                 headlines = self.news_fetcher.fetch_headlines(sym, now, limit=6)
-                ltp = float(bars_15m["close"].iloc[-1])
-                atr = float(tech_feat.adx_value) if tech_feat else 20.0
+                ltp = futures_ltp
+                atr = atr_15m
                 ctx = {"ltp": ltp, "atr_15m": atr, "dte": dte}
 
                 llm_verdict = self.llm.evaluate(
@@ -396,8 +636,8 @@ class McxDirectionalDesk:
                     reason="OK" if signal else reject_reason,
                     futures_price=ltp,
                     atr=atr,
-                    iv_percentile=iv_pct,
-                    iv_mode="IV_PERCENTILE" if self.iv_store.history_sessions_count(sym) >= self.cfg.min_iv_history_sessions else "DAY_ONE_IV_RV",
+                    iv_percentile=iv_pct_value or 0.0,
+                    iv_mode=iv_mode,
                     blackout=blackout_active,
                 )
 
@@ -412,8 +652,8 @@ class McxDirectionalDesk:
                     signal=signal,
                     futures_price=ltp,
                     dte=dte,
-                    iv=0.30,
-                    atr_daily=atr * 2.0,
+                    iv=atm_iv if atm_iv > 0 else 0.30,
+                    atr_daily=atr_daily,
                     spec=spec,
                     cfg=self.cfg,
                 )
@@ -423,7 +663,10 @@ class McxDirectionalDesk:
 
                 lots = self.risk.calculate_lots(
                     spec=spec,
-                    stop_loss_pts=choice.credit_pts * (2.0 if signal.horizon == "INTRADAY" else 2.5),
+                    # Size on the loss actually incurred at the stop: the exit fires when the
+                    # close cost is ~2x the credit, i.e. a loss of ~1x the credit. The old
+                    # 2.0x/2.5x factor sized against a stop that never triggers.
+                    stop_loss_pts=choice.credit_pts,
                     max_loss_pts=max(0.0, choice.width_pts - choice.credit_pts),
                     paper_mode=self.paper_mode,
                 )
@@ -495,8 +738,10 @@ class McxDirectionalDesk:
                 self._llm_key_alert_sent = True
             elif not self.llm.health_check():
                 self.notifier.send_message(
-                    f"⚠️ <b>[MCX Desk Warning]</b>: Gemini API key check failed for model <code>{self.cfg.gemini_model}</code>. "
-                    "Please verify your GEMINI_API_KEY. LLM Gateway will default to NEUTRAL."
+                    f"⚠️ <b>[MCX Desk Warning]</b>: configured Gemini model "
+                    f"<code>{self.cfg.gemini_model}</code> is not usable. "
+                    "The LLM Gateway will fall back to gemini-3.5-flash-lite if that works, "
+                    "otherwise it stays fail-safe NEUTRAL. Check GEMINI_MODEL / GEMINI_API_KEY."
                 )
                 self._llm_key_alert_sent = True
             else:

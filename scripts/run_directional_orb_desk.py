@@ -68,9 +68,14 @@ def main(args=None) -> int:
     parser.add_argument("--state-file", type=str, default=None)
 
     parsed = parser.parse_args(args)
-    setup_logging(log_dir=parsed.log_dir, log_level=parsed.log_level)
+    setup_logging(log_dir=parsed.log_dir, log_level=parsed.log_level, log_filename="orb_desk.log")
 
     mode = "LIVE" if parsed.live else "PAPER"
+    if parsed.once and mode == "LIVE":
+        # A single step can submit a real SELL and then the process exits with nothing left
+        # to manage or exit the position. Refuse this combination outright.
+        logger.error("Refusing --once with --live: the position would be left unmanaged. Use --paper or run without --once.")
+        return 2
     config = load_config()
     kite = get_kite_client(
         config=None,

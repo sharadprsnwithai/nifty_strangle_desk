@@ -111,6 +111,85 @@ def test_llm_classification_with_mock_client(tmp_path):
     assert "BEARISH" in content
 
 
+def test_evaluate_0945_with_no_candles_skips_llm(tmp_path):
+    """Rule 1 enforced in code: no 09:15-09:45 feature data -> fallback, never ask the LLM."""
+    mock_client = MagicMock()
+    classifier = NiftyRegimeClassifier(
+        api_key="fake-key",
+        state_file=tmp_path / "nifty_regime.json",
+        log_file=tmp_path / "nifty_regime_log.csv",
+        client=mock_client,
+    )
+    now = datetime(2026, 11, 30, 9, 45, tzinfo=IST)
+
+    decision = classifier.evaluate_0945(kite=None, now_dt=now, df_5m=pd.DataFrame())
+
+    assert decision.regime == "CASH_SKIP"
+    assert decision.source == "DETERMINISTIC_FALLBACK"
+    mock_client.models.generate_content.assert_not_called()
+
+
+def test_llm_response_confidence_and_conviction_are_sanitized(tmp_path):
+    """Model returning confidence as a percent and a free-text conviction must be normalized."""
+    mock_client = MagicMock()
+    mock_resp = MagicMock()
+    mock_resp.text = json.dumps({
+        "regime": "DIRECTIONAL",
+        "direction": "BEARISH",
+        "confidence": 85,
+        "conviction": "HIGH-ish",
+        "primary_driver": "BREAKDOWN",
+        "rationale": "Gap down below support with expanding ADX.",
+    })
+    mock_client.models.generate_content.return_value = mock_resp
+
+    classifier = NiftyRegimeClassifier(
+        api_key="fake-key",
+        state_file=tmp_path / "nifty_regime.json",
+        log_file=tmp_path / "nifty_regime_log.csv",
+        client=mock_client,
+    )
+    now = datetime(2026, 11, 30, 9, 45, tzinfo=IST)
+
+    decision = classifier.evaluate_0945(kite=None, now_dt=now, df_5m=_make_morning_df(range_pct=0.70))
+
+    assert decision.confidence == 1.0
+    assert decision.conviction == "MEDIUM"
+
+
+def test_prompt_carries_date_context_and_low_temperature(tmp_path):
+    """Prompt must state the date (event/expiry awareness) and the call must pin temperature."""
+    mock_client = MagicMock()
+    mock_resp = MagicMock()
+    mock_resp.text = json.dumps({
+        "regime": "NON_DIRECTIONAL",
+        "direction": "NEUTRAL",
+        "confidence": 0.7,
+        "conviction": "MEDIUM",
+        "primary_driver": "RANGE_BOUND",
+        "rationale": "Quiet range, low ADX.",
+    })
+    mock_client.models.generate_content.return_value = mock_resp
+
+    classifier = NiftyRegimeClassifier(
+        api_key="fake-key",
+        state_file=tmp_path / "nifty_regime.json",
+        log_file=tmp_path / "nifty_regime_log.csv",
+        client=mock_client,
+    )
+    now = datetime(2026, 11, 30, 9, 45, tzinfo=IST)
+
+    classifier.evaluate_0945(kite=None, now_dt=now, df_5m=_make_morning_df(range_pct=0.40))
+
+    call = mock_client.models.generate_content.call_args
+    prompt = call.kwargs["contents"]
+    assert "2026-11-30" in prompt
+    assert "Monday" in prompt
+    config = call.kwargs.get("config")
+    temperature = getattr(config, "temperature", None)
+    assert temperature is not None and temperature <= 0.2
+
+
 def test_run_nifty_regime_cli(tmp_path, monkeypatch):
     from unittest.mock import patch
     from scripts.run_nifty_regime import main

@@ -3,15 +3,27 @@
 from __future__ import annotations
 
 import logging
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 import yfinance as yf
 
+from strategy.holidays import is_trading_holiday
 from strategy.stock_swing.config import StockSwingConfig
 
 logger = logging.getLogger("stock_swing.scanner")
+
+
+def _latest_trading_session(today: date) -> date:
+    """Most recent NSE trading session on or before `today` (weekends/holidays skipped)."""
+    d = today
+    for _ in range(10):
+        if not is_trading_holiday(d)[0]:
+            return d
+        d -= timedelta(days=1)
+    return today
 
 
 def compute_indicators(g: pd.DataFrame, nifty_ret60: pd.Series) -> pd.DataFrame:
@@ -170,6 +182,7 @@ class StockSwingScanner:
         stock_data: Optional[Dict[str, pd.DataFrame]] = None,
     ) -> Dict:
         """Run FP-ALL exit check on open positions and entry scan on universe."""
+        data_injected = (nifty_df is not None) or (stock_data is not None)
         ndf = nifty_df if nifty_df is not None else self.fetch_nifty_data()
         ndf = ndf.sort_index()
         nifty_ema50 = ndf["Close"].ewm(span=50, adjust=False).mean()
@@ -178,6 +191,27 @@ class StockSwingScanner:
         regime_ok = bool(nifty_regime_series.iloc[-2]) if len(nifty_regime_series) >= 2 else False
         latest_nifty_ts = pd.Timestamp(ndf.index[-1])
         latest_nifty_date = latest_nifty_ts.date()
+
+        # Absolute staleness guard. Comparing each stock to the Nifty series is not enough:
+        # if BOTH series are a day stale, every symbol "passes" and the desk sizes and stops
+        # off yesterday's close. Only enforced for live-fetched data; injected frames (tests,
+        # backtests) are the caller's responsibility.
+        expected_session = _latest_trading_session(datetime.now().date())
+        if not data_injected and latest_nifty_date < expected_session:
+            logger.error(
+                "Daily data feed is STALE: last Nifty bar is %s but the latest NSE session is %s. "
+                "Refusing to scan on stale levels.",
+                latest_nifty_date, expected_session,
+            )
+            return {
+                "regime_ok": False,
+                "stale": True,
+                "nifty_close": round(float(ndf["Close"].iloc[-1]), 2),
+                "nifty_ema50": round(float(nifty_ema50.iloc[-1]), 2),
+                "exits": [],
+                "holds": [],
+                "candidates": [],
+            }
 
         target_syms = sorted(set(self.symbols) | set(open_positions.keys()))
         raw_map = stock_data if stock_data is not None else self.fetch_universe_data(target_syms)

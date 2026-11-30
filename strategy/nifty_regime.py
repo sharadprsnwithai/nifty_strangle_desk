@@ -138,11 +138,13 @@ class NiftyRegimeClassifier:
         state_file: Optional[Path | str] = None,
         log_file: Optional[Path | str] = None,
         notifier: Optional[TelegramNotifier] = None,
-        timeout_ms: int = 8000,
+        timeout_ms: int = 15000,
         client: Any = None,
     ) -> None:
         self.api_key = api_key or os.getenv("GEMINI_API_KEY", "")
         self.model = model
+        # Which model actually answered last (may be the hardcoded fallback, not self.model).
+        self.last_served_model: Optional[str] = None
         self.state_file = Path(state_file or DEFAULT_STATE_FILE)
         self.log_file = Path(log_file or DEFAULT_LOG_FILE)
         self.notifier = notifier
@@ -202,17 +204,23 @@ class NiftyRegimeClassifier:
 
         prompt = (
             "You are an expert quantitative derivative strategist classifying NIFTY 50 morning market regime at 09:45 AM IST.\n"
-            "Task: Decide whether today favors a DIRECTIONAL option trade (30m ORB / Credit Spread), "
-            "a NON_DIRECTIONAL option trade (10:00 AM Short Strangle for theta decay), or CASH_SKIP (event risk/erratic chop).\n"
+            f"Today: {now_ist.strftime('%Y-%m-%d')} ({now_ist.strftime('%A')}).\n"
+            "Task: Decide which desk trades today — DIRECTIONAL (30m ORB / credit spread), "
+            "NON_DIRECTIONAL (10:00 AM short strangle for theta decay), or CASH_SKIP (event risk / erratic chop).\n"
             f"Market Features (09:15-09:45 IST): {json.dumps(features)}\n"
-            "News Headlines: " + " | ".join(headlines[:5]) + "\n"
-            "Rules:\n"
-            "1. Range < 0.50% with low ADX (<20) and VIX steady strongly favors NON_DIRECTIONAL (Short Strangle).\n"
-            "2. Range >= 0.60% with expanding ADX and directional EMA/RSI favors DIRECTIONAL (BULLISH or BEARISH).\n"
-            "3. Extreme opening volatility, binary budget/election/policy events, or conflicting violent swings favor CASH_SKIP.\n"
-            "Return strict JSON with keys: regime (DIRECTIONAL|NON_DIRECTIONAL|CASH_SKIP), "
-            "direction (BULLISH|BEARISH|NEUTRAL), confidence (float 0.0-1.0), conviction (LOW|MEDIUM|HIGH), "
-            "primary_driver (string), rationale (string)."
+            "News Headlines: " + (" | ".join(headlines[:5]) if headlines else "NONE PROVIDED") + "\n"
+            "Rules (apply in order, first match wins):\n"
+            "1. If features are missing or incomplete -> CASH_SKIP. Never guess from absent data.\n"
+            "2. Range < 0.50% AND ADX14 < 18 AND abs(VIX change %) < 3 -> NON_DIRECTIONAL.\n"
+            "3. Range >= 0.60% AND ADX14 >= 18 -> DIRECTIONAL. Direction: BULLISH if ema9_above_ema21 is true, "
+            "BEARISH if false; use NEUTRAL only when ema9_above_ema21 and price_above_vwap disagree.\n"
+            "4. Range 0.50-0.60%, conflicting signals, or a high-impact event in the headlines -> CASH_SKIP.\n"
+            "5. When torn between NON_DIRECTIONAL and CASH_SKIP, choose CASH_SKIP: a skipped day is cheaper "
+            "than a naked short on a trend day.\n"
+            "Return ONLY this JSON (rationale max 25 words):\n"
+            '{"regime": "DIRECTIONAL|NON_DIRECTIONAL|CASH_SKIP", "direction": "BULLISH|BEARISH|NEUTRAL", '
+            '"confidence": 0.0-1.0, "conviction": "LOW|MEDIUM|HIGH", "primary_driver": "short string", '
+            '"rationale": "max 25 words"}'
         )
 
         models_to_try = [self.model]
@@ -223,7 +231,7 @@ class NiftyRegimeClassifier:
             try:
                 try:
                     from google.genai import types
-                    cfg = types.GenerateContentConfig(response_mime_type="application/json")
+                    cfg = types.GenerateContentConfig(response_mime_type="application/json", temperature=0.2)
                     resp = client.models.generate_content(model=m, contents=prompt, config=cfg)
                 except Exception:
                     resp = client.models.generate_content(model=m, contents=prompt)
@@ -240,11 +248,22 @@ class NiftyRegimeClassifier:
                 if direction not in ("BULLISH", "BEARISH", "NEUTRAL"):
                     raise ValueError(f"Invalid direction: {direction}")
 
+                confidence = max(0.0, min(1.0, float(data.get("confidence", 0.75))))
+                conviction = str(data.get("conviction", "MEDIUM")).strip().upper()
+                if conviction not in ("LOW", "MEDIUM", "HIGH"):
+                    conviction = "MEDIUM"
+                self.last_served_model = m
+                if m != self.model:
+                    logger.warning(
+                        "Configured regime model %r failed; this decision came from the fallback %r. "
+                        "Fix GEMINI_MODEL to make the configured model take effect.",
+                        self.model, m,
+                    )
                 return NiftyRegimeDecision(
                     regime=regime,
                     direction=direction,
-                    confidence=float(data.get("confidence", 0.75)),
-                    conviction=str(data.get("conviction", "MEDIUM")),
+                    confidence=confidence,
+                    conviction=conviction,
                     primary_driver=str(data.get("primary_driver", "MACRO_PRICE_ACTION")),
                     rationale=str(data.get("rationale", ""))[:300],
                     source="LLM_GEMINI",
@@ -338,7 +357,22 @@ class NiftyRegimeClassifier:
 
         effective_df = df_5m if df_5m is not None else pd.DataFrame()
         features = extract_0945_features(effective_df, vix_data=vix_data, now_dt=now)
-        decision = self.classify_with_llm(features, headlines or [], now)
+        if not features:
+            # No 09:15-09:45 candles (fetch failed / empty data): never ask the LLM to judge from
+            # nothing, and never default to selling — skip the day instead.
+            decision = NiftyRegimeDecision(
+                regime="CASH_SKIP",
+                direction="NEUTRAL",
+                confidence=0.70,
+                conviction="MEDIUM",
+                primary_driver="NO_MORNING_DATA",
+                rationale="No 09:15-09:45 candle data available; refusing to classify from absent data.",
+                source="DETERMINISTIC_FALLBACK",
+                timestamp=now.isoformat(),
+                features=features,
+            )
+        else:
+            decision = self.classify_with_llm(features, headlines or [], now)
 
         self.save_state(decision)
         self.log_verdict_csv(decision)

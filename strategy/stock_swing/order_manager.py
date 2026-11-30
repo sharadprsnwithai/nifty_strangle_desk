@@ -127,13 +127,22 @@ class StockOrderManager:
                 )
             fill = self._poll_order_fill(order_id)
             if fill["status"] in ("COMPLETE", "PARTIAL"):
+                filled = int(fill.get("filled_qty") or 0)
+                if filled <= 0:
+                    # Never substitute the requested quantity: that books a phantom position.
+                    logger.error("[LIVE BUY] %s reported %s with 0 filled qty; treating as FAILED.", symbol, fill["status"])
+                    return {"status": "FAILED", "reason": "Order terminal with zero filled quantity", "symbol": symbol}
+                avg_px = float(fill.get("avg_price") or 0.0)
+                if avg_px <= 0:
+                    logger.warning("[LIVE BUY] %s fill price unavailable; using reference price %.2f", symbol, current_price)
+                    avg_px = float(current_price)
                 return {
                     "status": fill["status"],
                     "mode": "LIVE",
                     "order_id": order_id,
                     "symbol": symbol,
-                    "quantity": fill["filled_qty"] or quantity,
-                    "price": fill["avg_price"] or current_price,
+                    "quantity": filled,
+                    "price": avg_px,
                     "reason": fill.get("reason", ""),
                 }
             return fill
@@ -161,11 +170,13 @@ class StockOrderManager:
         try:
             holdings = self.kite.holdings()
             h_item = next((h for h in holdings if h.get("tradingsymbol") == symbol), None)
-            if h_item:
-                demat_qty = int(h_item.get("quantity", 0) + h_item.get("t1_quantity", 0))
-                if demat_qty < sell_qty:
-                    logger.warning("Adjusting %s sell qty from %d to Demat qty %d", symbol, sell_qty, demat_qty)
-                    sell_qty = demat_qty
+            # Absence from holdings means ZERO held, not "unverified, send anyway".
+            demat_qty = int(h_item.get("quantity", 0) + h_item.get("t1_quantity", 0)) if h_item else 0
+            if not h_item:
+                logger.warning("Symbol %s absent from Kite holdings; clamping sellable quantity to 0.", symbol)
+            if demat_qty < sell_qty:
+                logger.warning("Adjusting %s sell qty from %d to Demat qty %d", symbol, sell_qty, demat_qty)
+                sell_qty = demat_qty
         except Exception as e:
             logger.warning("Could not verify Kite holdings for %s: %s", symbol, e)
 
@@ -197,13 +208,21 @@ class StockOrderManager:
                 )
             fill = self._poll_order_fill(order_id)
             if fill["status"] in ("COMPLETE", "PARTIAL"):
+                filled = int(fill.get("filled_qty") or 0)
+                if filled <= 0:
+                    logger.error("[LIVE SELL] %s reported %s with 0 filled qty; treating as FAILED.", symbol, fill["status"])
+                    return {"status": "FAILED", "reason": "Order terminal with zero filled quantity", "symbol": symbol}
+                avg_px = float(fill.get("avg_price") or 0.0)
+                if avg_px <= 0:
+                    logger.warning("[LIVE SELL] %s fill price unavailable; using reference price %.2f", symbol, current_price)
+                    avg_px = float(current_price)
                 return {
                     "status": fill["status"],
                     "mode": "LIVE",
                     "order_id": order_id,
                     "symbol": symbol,
-                    "quantity": fill["filled_qty"] or sell_qty,
-                    "price": fill["avg_price"] or current_price,
+                    "quantity": filled,
+                    "price": avg_px,
                     "reason": fill.get("reason", ""),
                 }
             return fill

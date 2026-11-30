@@ -184,13 +184,18 @@ class StockSwingDesk:
             if not pos:
                 continue
             qty = int(pos["quantity"])
-            self.order_manager.delete_gtt_sl(pos.get("gtt_id"))
             res = self.order_manager.execute_sell(sym, qty, float(ex["ltp"]))
             if res.get("status") not in ("COMPLETE", "PARTIAL"):
                 err = f"SELL {sym} x {qty} failed: {res.get('reason', 'unknown')}"
                 logger.error(err)
                 order_errors.append(err)
+                # Keep the broker-side GTT stop in place: deleting it before a failed sell
+                # left the full delivery position with no protection whatsoever.
                 continue
+
+            # Sell confirmed (fully or partially): retire the old GTT and re-arm it for any
+            # unfilled remainder below, so the position is never left unprotected.
+            self.order_manager.delete_gtt_sl(pos.get("gtt_id"))
 
             exit_px = float(res["price"])
             entry_px = float(pos["entry_price"])
@@ -206,6 +211,14 @@ class StockSwingDesk:
                 warn = f"Partial SELL {sym}: {filled_qty}/{qty} filled ({remaining_qty} remaining)"
                 logger.warning(warn)
                 order_errors.append(warn)
+                # Re-arm the stop for the shares that did not get sold.
+                new_gtt = self.order_manager.place_gtt_sl(
+                    sym, remaining_qty, float(pos.get("sl_price") or 0.0), float(ex["ltp"])
+                )
+                self.state["positions"][sym]["gtt_id"] = new_gtt
+                if self.config.mode == "LIVE" and self.config.use_gtt_sl and not new_gtt:
+                    logger.error("Could not re-arm GTT stop for remaining %d shares of %s", remaining_qty, sym)
+                    order_errors.append(f"NO_GTT_PROTECTION:{sym}")
             else:
                 del self.state["positions"][sym]
 

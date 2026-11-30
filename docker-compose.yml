@@ -111,9 +111,9 @@ services:
       - ./data:/app/data
       - ./logs:/app/logs
       - ./.env:/app/.env
-      - ./strategy:/app/strategy
-      - ./scripts:/app/scripts
     entrypoint: ["python", "scripts/run_mcx_desk.py"]
+    # PAPER mode by default (no --live): the desk still fetches real market data and records
+    # paper fills. Add --live only after MCX_LIVE_ENABLED=true AND check_live_gates() passes.
     command: ["--loop", "--poll-interval", "10"]
 
   mcx-watchdog:
@@ -140,8 +140,6 @@ services:
       - ./data:/app/data
       - ./logs:/app/logs
       - ./.env:/app/.env
-      - ./strategy:/app/strategy
-      - ./scripts:/app/scripts
     entrypoint: ["python", "scripts/run_mcx_desk.py"]
     command: ["--watchdog", "--poll-interval", "10"]
 
