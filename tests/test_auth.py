@@ -24,6 +24,19 @@ def test_save_access_token_to_env(tmp_path):
     assert "old_token" not in updated_text
     assert "KITE_API_KEY=dummy" in updated_text
 
+def test_save_access_token_to_env_fallback_on_ebusy_mount_point(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text("KITE_API_KEY=dummy\nKITE_ACCESS_TOKEN=old_token\n")
+    
+    # Simulate Docker single-file bind mount where os.replace raises [Errno 16] Device or resource busy
+    with patch("os.replace", side_effect=OSError(16, "Device or resource busy")):
+        success = save_access_token_to_env("fallback_token_456", env_path=env_file)
+        assert success is True
+        
+    updated_text = env_file.read_text()
+    assert "KITE_ACCESS_TOKEN=fallback_token_456" in updated_text
+    assert "old_token" not in updated_text
+
 def test_save_access_token_to_env_creates_file_if_missing(tmp_path):
     env_file = tmp_path / "new_env.env"
     assert not env_file.exists()
