@@ -345,6 +345,10 @@ class NiftyRegimeClassifier:
                 records = kite.historical_data(NIFTY_INDEX_TOKEN, start_dt, now, "5minute")
                 df_5m = pd.DataFrame(records)
             except Exception as e:
+                from kite.client import is_token_error
+                if is_token_error(e):
+                    logger.error("Auth/token failure fetching 5m candles for NIFTY: %s", e)
+                    raise
                 logger.error("Failed to fetch 5m candles for NIFTY: %s", e)
 
         # Fetch India VIX quote if available

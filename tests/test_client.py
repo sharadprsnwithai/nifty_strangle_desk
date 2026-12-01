@@ -4,6 +4,12 @@ from kiteconnect.exceptions import TokenException
 from config import KiteConfig
 from kite.client import get_kite_client
 
+@pytest.fixture(autouse=True)
+def isolate_shared_session_files(tmp_path, monkeypatch):
+    monkeypatch.setattr("kite.client.SESSION_FILE", tmp_path / "kite_session.json")
+    monkeypatch.setattr("kite.client.LOCK_FILE", tmp_path / ".kite_auth.lock")
+
+
 @pytest.fixture
 def mock_config():
     return KiteConfig(
@@ -184,5 +190,124 @@ def test_ensure_kite_session_adopts_env_token_even_when_current_token_empty():
         assert res is mock_kite
         mock_kite.set_access_token.assert_called_once_with("peer_fresh_token")
         mock_get_client.assert_not_called()
+
+
+def test_managed_client_pre_call_rehydrates_from_shared_session(mock_config):
+    from kite.client import ManagedKiteClient, save_shared_session
+    raw_kite = MagicMock()
+    raw_kite.access_token = "old_token"
+    raw_kite.historical_data.return_value = [{"close": 24000.0}]
+
+    client = ManagedKiteClient(raw_kite, api_key=mock_config.api_key, access_token="old_token", config=mock_config)
+    save_shared_session(mock_config.api_key, "fresh_peer_token", updated_by="strangle-desk")
+
+    with patch("kite.client.login_with_totp") as mock_login:
+        bars = client.historical_data(256265, None, None, "5minute")
+        assert bars == [{"close": 24000.0}]
+        raw_kite.set_access_token.assert_called_with("fresh_peer_token")
+        mock_login.assert_not_called()
+
+
+def test_managed_client_simultaneous_failure_3_strategies_logs_in_once(mock_config):
+    from concurrent.futures import ThreadPoolExecutor
+    from kite.client import ManagedKiteClient
+
+    def make_raw_kite():
+        rk = MagicMock()
+        rk.access_token = "expired_token"
+        def set_tok(t):
+            rk.access_token = t
+        rk.set_access_token.side_effect = set_tok
+        def hist(*args, **kwargs):
+            if rk.access_token != "brand_new_token":
+                raise TokenException("Incorrect `api_key` or `access_token`.")
+            return [{"close": 24100.0}]
+        rk.historical_data.side_effect = hist
+        return rk
+
+    clients = [
+        ManagedKiteClient(make_raw_kite(), api_key=mock_config.api_key, access_token="expired_token", config=mock_config)
+        for _ in range(3)
+    ]
+
+    with patch("kite.client.login_with_totp", return_value="brand_new_token") as mock_login, \
+         patch("kite.client._validate_token", side_effect=lambda api_key, tok: MagicMock() if tok == "brand_new_token" else None):
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(lambda c: c.historical_data(256265, None, None, "5minute"), clients))
+
+    assert all(r == [{"close": 24100.0}] for r in results)
+    assert mock_login.call_count == 1
+    assert all(c._current_token == "brand_new_token" for c in clients)
+
+
+def test_managed_client_order_method_refreshes_but_does_not_blindly_retry(mock_config):
+    from kite.client import ManagedKiteClient
+    raw_kite = MagicMock()
+    raw_kite.access_token = "expired_token"
+    raw_kite.place_order.side_effect = TokenException("Incorrect `api_key` or `access_token`.")
+
+    client = ManagedKiteClient(raw_kite, api_key=mock_config.api_key, access_token="expired_token", config=mock_config)
+    with patch("kite.client.login_with_totp", return_value="fresh_token") as mock_login:
+        with pytest.raises(TokenException):
+            client.place_order(variety="regular", exchange="NFO", tradingsymbol="NIFTY26DEC24000CE",
+                               transaction_type="SELL", quantity=75, product="MIS", order_type="MARKET")
+        mock_login.assert_called_once()
+        raw_kite.place_order.assert_called_once()
+        raw_kite.set_access_token.assert_called_with("fresh_token")
+
+
+def test_managed_client_login_failure_enforces_cooldown(mock_config):
+    from kite.client import ManagedKiteClient
+    raw_kite = MagicMock()
+    raw_kite.access_token = "expired_token"
+    raw_kite.quote.side_effect = TokenException("Token expired")
+
+    client = ManagedKiteClient(raw_kite, api_key=mock_config.api_key, access_token="expired_token", config=mock_config)
+    with patch("kite.client.login_with_totp", return_value=None) as mock_login:
+        with pytest.raises(RuntimeError, match="Failed to authenticate"):
+            client.quote(["NSE:NIFTY 50"])
+        with pytest.raises(RuntimeError, match="cooldown"):
+            client.quote(["NSE:NIFTY 50"])
+        assert mock_login.call_count == 1
+
+
+def test_nifty_regime_recovers_from_premarket_stale_token(mock_config, tmp_path):
+    from datetime import datetime
+    from strategy.nifty_regime import NiftyRegimeClassifier, IST
+
+    raw_kite = MagicMock()
+    raw_kite.access_token = "stale_yesterday_token"
+    def set_tok(t):
+        raw_kite.access_token = t
+    raw_kite.set_access_token.side_effect = set_tok
+    def hist(*args, **kwargs):
+        if raw_kite.access_token != "fresh_0945_token":
+            raise TokenException("Incorrect `api_key` or `access_token`.")
+        return [
+            {"date": datetime(2026, 12, 1, 9, 15, tzinfo=IST), "open": 24000, "high": 24050, "low": 23980, "close": 24030, "volume": 1000},
+            {"date": datetime(2026, 12, 1, 9, 20, tzinfo=IST), "open": 24030, "high": 24080, "low": 24020, "close": 24070, "volume": 1000},
+            {"date": datetime(2026, 12, 1, 9, 25, tzinfo=IST), "open": 24070, "high": 24100, "low": 24060, "close": 24090, "volume": 1000},
+        ]
+    raw_kite.historical_data.side_effect = hist
+    raw_kite.quote.return_value = {"NSE:INDIA VIX": {"last_price": 14.5}}
+
+    with patch("kite.client.KiteConnect", return_value=raw_kite), \
+         patch("strategy.holidays.is_market_open", return_value=(False, "Pre-market")), \
+         patch("strategy.holidays.is_premarket_window", return_value=False):
+        client = get_kite_client(config=mock_config, check_market_hours=True)
+
+    classifier = NiftyRegimeClassifier(
+        state_file=tmp_path / "nifty_regime.json",
+        log_file=tmp_path / "nifty_regime_log.csv",
+    )
+    now_dt = datetime(2026, 12, 1, 9, 45, 5, tzinfo=IST)
+    with patch("kite.client.login_with_totp", return_value="fresh_0945_token") as mock_login:
+        decision = classifier.evaluate_0945(client, now_dt=now_dt)
+
+    mock_login.assert_called_once()
+    assert decision.source == "OPENING_RANGE_V1"
+    assert raw_kite.historical_data.call_count == 2
+    assert raw_kite.quote.called
+
 
 
