@@ -18,7 +18,7 @@ logger = logging.getLogger("stock_swing.desk")
 
 
 class StockSwingDesk:
-    """Manages FP-ALL stock swing positions, 1.5% risk sizing, CNC execution, and Telegram alerts."""
+    """Manages FP-ALL stock swing positions, 2.0% risk sizing, CNC execution, and Telegram alerts."""
 
     def __init__(
         self,
@@ -81,10 +81,17 @@ class StockSwingDesk:
         return float(self.state["cash"]) + mtm
 
     def compute_position_qty(self, total_equity: float, cash: float, entry_price: float, sl_price: float) -> int:
-        """Size position at config.risk_pct (1.5%), capped at config.max_alloc_pct (25%) and cash."""
+        """Size position at config.risk_pct (2.0%), capped at config.max_alloc_pct (33%) and cash."""
         risk_per_share = entry_price - sl_price
         if risk_per_share <= 0 or entry_price <= 0:
             return 0
+        # In unlimited-slot PAPER signal mode (max_positions <= 0), size off base capital
+        # so virtual cash depletion never suppresses daily top-N entry/exit alerts.
+        if self.config.mode == "PAPER" and self.config.max_positions <= 0:
+            base_cap = float(self.config.total_capital)
+            qty_by_risk = int((base_cap * self.config.risk_pct) / risk_per_share)
+            qty_by_cap = int((base_cap * self.config.max_alloc_pct) / entry_price)
+            return max(1, min(qty_by_risk, qty_by_cap))
         qty_by_risk = int((total_equity * self.config.risk_pct) / risk_per_share)
         qty_by_cap = int((total_equity * self.config.max_alloc_pct) / entry_price)
         qty_by_cash = int((cash * 0.98) / entry_price)
@@ -257,11 +264,13 @@ class StockSwingDesk:
                 ledger_path=self.state_file.parent / "trade_ledger.csv",
             )
 
-        # Update days_held for continuing positions
+        # Update days_held and peak_price for continuing positions
         for h in scan_res["holds"]:
             sym = h["symbol"]
             if sym in self.state["positions"] and not h.get("stale", False):
                 self.state["positions"][sym]["days_held"] = h["days_held"]
+                if "peak_price" in h:
+                    self.state["positions"][sym]["peak_price"] = h["peak_price"]
 
         # 2. Process new entries
         self._sync_live_cash()
@@ -269,8 +278,12 @@ class StockSwingDesk:
         for c in scan_res["candidates"]:
             ltp_map[c["symbol"]] = float(c["ltp"])
 
+        max_pos = int(self.config.max_positions)
+        max_daily = int(getattr(self.config, "max_daily_entries", 0) or 0)
         for cand in scan_res["candidates"]:
-            if len(self.state["positions"]) >= self.config.max_positions:
+            if max_pos > 0 and len(self.state["positions"]) >= max_pos:
+                break
+            if max_daily > 0 and len(executed_entries) >= max_daily:
                 break
             sym = cand["symbol"]
             if sym in self.state["positions"]:
@@ -302,6 +315,7 @@ class StockSwingDesk:
                 "entry_date": today_str,
                 "entry_time": now_time,
                 "entry_price": fill_px,
+                "peak_price": fill_px,
                 "quantity": filled_qty,
                 "sl_price": float(cand["sl_price"]),
                 "risk_per_share": float(cand["risk_per_share"]),
@@ -357,8 +371,9 @@ class StockSwingDesk:
             for err in order_errors:
                 lines.append(f"• {err}")
 
+        pos_cap_label = "unlimited" if self.config.max_positions <= 0 else str(self.config.max_positions)
         lines.append(
-            f"\nOpen Positions: {len(self.state['positions'])}/{self.config.max_positions} | "
+            f"\nOpen Positions: {len(self.state['positions'])}/{pos_cap_label} | "
             f"Cash: ₹{float(self.state['cash']):,.0f}"
         )
         self.notifier.send_message("\n".join(lines))

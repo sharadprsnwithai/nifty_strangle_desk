@@ -53,7 +53,8 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--capital", type=float, default=1_000_000.0, help="Total capital (default: 10,00,000)")
     parser.add_argument("--risk", type=float, default=0.02, help="Risk per trade fraction (default: 0.02 = 2.0%%)")
-    parser.add_argument("--slots", type=int, default=3, help="Max concurrent positions (default: 3)")
+    parser.add_argument("--slots", type=int, default=3, help="Max concurrent positions (0 = unlimited, default: 3)")
+    parser.add_argument("--max-daily-entries", type=int, default=0, help="Max new entries per day (0 = unlimited, e.g. 2)")
     parser.add_argument("--scan-only", "--scan", action="store_true", help="Scan only without placing orders")
     parser.add_argument("--execute", "--rebalance", action="store_true", help="Run daily scan and execute exits/entries now")
     parser.add_argument("--loop", action="store_true", help="Run daily daemon executing at 15:20 IST on trading days")
@@ -79,24 +80,24 @@ def main() -> int:
     mode = "LIVE" if args.live else "PAPER"
 
     kite_client = None
-    if mode == "LIVE":
-        logger.info("Connecting to Zerodha Kite Connect for LIVE CNC execution...")
-        try:
-            kite_client = get_kite_client()
+    logger.info("Connecting to Zerodha Kite Connect for %s market data...", mode)
+    try:
+        kite_client = get_kite_client(check_market_hours=True)
+        if mode == "LIVE":
             profile = kite_client.profile()
             logger.info("Connected to Kite as: %s (%s)", profile.get("user_name"), profile.get("user_id"))
-        except Exception as e:
-            if args.loop:
-                logger.warning("Kite auth deferred until 15:20 IST (.env will be re-read): %s", e)
-            else:
-                logger.error("Kite authentication failed: %s", e)
-                return 1
+    except Exception as e:
+        if mode == "LIVE" and not args.loop:
+            logger.error("Kite authentication failed: %s", e)
+            return 1
+        logger.warning("Kite auth deferred/unavailable (%s); %s.", e, "will retry at 15:20 IST" if args.loop else "using fallback feed")
 
     notifier = build_notifier(args.no_telegram)
     config = StockSwingConfig(
         total_capital=args.capital,
         risk_pct=args.risk,
         max_positions=args.slots,
+        max_daily_entries=args.max_daily_entries,
         mode=mode,
         state_file=args.state_file,
     )

@@ -148,9 +148,15 @@ def run_backtest_simulation(
 
     # Pre-calculate daily ATR if ATR strike selection enabled
     daily_atr = calculate_daily_atr(df, period=14) if use_atr_strikes else None
+    default_iv = iv
 
     for t_date in trade_dates:
         day_df = df[df["trade_date"] == t_date].sort_values("dt")
+        if "vix" in day_df.columns and not day_df.empty:
+            v_val = day_df["vix"].iloc[0]
+            iv = float(v_val) / 100.0 if pd.notna(v_val) and float(v_val) > 0 else default_iv
+        else:
+            iv = default_iv
 
         # Evaluate Morning Range Trend Filter strictly before entry_time (e.g. 09:15 to 09:59)
         if morning_filter:

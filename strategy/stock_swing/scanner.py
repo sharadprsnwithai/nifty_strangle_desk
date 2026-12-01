@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import logging
+import os
+import time
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -96,7 +99,78 @@ class StockSwingScanner:
         self.kite = kite_client
 
     @staticmethod
-    def fetch_nifty_data(period: str = "1y") -> pd.DataFrame:
+    def _normalize_kite_df(records: List[dict]) -> pd.DataFrame:
+        df = pd.DataFrame(records)
+        if df.empty:
+            return df
+        dt = pd.to_datetime(df["date"])
+        if dt.dt.tz is not None:
+            dt = dt.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
+        df["date"] = dt.dt.normalize()
+        df = df.drop_duplicates(subset=["date"]).sort_values("date").set_index("date")
+        return df[["open", "high", "low", "close", "volume"]].dropna()
+
+    def fetch_nifty_data(self, period: str = "1y") -> pd.DataFrame:
+        """Fetch Nifty 50 daily OHLCV from Kite API (+ local cache), falling back to yfinance."""
+        if self.kite and hasattr(self.kite, "historical_data"):
+            try:
+                cache_path = Path(getattr(self.config, "nifty_cache_file", "data/nifty_kite_daily.parquet"))
+                cached = pd.DataFrame()
+                if cache_path.exists():
+                    try:
+                        cached = pd.read_parquet(cache_path)
+                        cached.index = pd.to_datetime(cached.index).tz_localize(None)
+                    except Exception:
+                        cached = pd.DataFrame()
+
+                end_dt = datetime.now()
+                if not cached.empty and len(cached) >= 200:
+                    last_d = pd.Timestamp(cached.index.max()).date()
+                    start_dt = datetime.combine(last_d - timedelta(days=5), datetime.min.time())
+                else:
+                    start_dt = end_dt - timedelta(days=400)
+
+                recs = self.kite.historical_data(
+                    256265, start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d"), "day"
+                )
+                fresh = self._normalize_kite_df(recs or [])
+                merged = pd.concat([cached, fresh]) if not cached.empty else fresh
+                merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+
+                # Overlay live NIFTY 50 quote for today's bar when available
+                if hasattr(self.kite, "quote"):
+                    try:
+                        q = (self.kite.quote(["NSE:NIFTY 50"]) or {}).get("NSE:NIFTY 50") or {}
+                        ltp = q.get("last_price")
+                        if ltp and float(ltp) > 0:
+                            ohlc = q.get("ohlc") or {}
+                            today_ts = pd.Timestamp(_latest_trading_session(end_dt.date())).normalize()
+                            merged.loc[today_ts] = {
+                                "open": float(ohlc.get("open") or ltp),
+                                "high": float(ohlc.get("high") or ltp),
+                                "low": float(ohlc.get("low") or ltp),
+                                "close": float(ltp),
+                                "volume": float(q.get("volume") or 0.0),
+                            }
+                            merged = merged.sort_index()
+                    except Exception as qe:
+                        logger.debug("Nifty live quote overlay skipped: %s", qe)
+
+                if not merged.empty and len(merged) >= 160:
+                    try:
+                        cache_path.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = cache_path.with_suffix(".parquet.tmp")
+                        merged.to_parquet(tmp)
+                        os.replace(tmp, cache_path)
+                    except Exception as ce:
+                        logger.debug("Could not persist nifty cache: %s", ce)
+                    out = merged.rename(
+                        columns={"open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"}
+                    )
+                    return out[["Open", "High", "Low", "Close", "Volume"]].dropna()
+            except Exception as e:
+                logger.warning("Kite Nifty fetch failed (falling back to yfinance): %s", e)
+
         df = yf.download("^NSEI", period=period, auto_adjust=True, progress=False)
         if df is None or df.empty:
             raise RuntimeError("Failed to fetch Nifty 50 (^NSEI) data from Yahoo Finance.")
@@ -106,9 +180,84 @@ class StockSwingScanner:
         return df[["Open", "High", "Low", "Close", "Volume"]].dropna()
 
     def fetch_universe_data(self, symbols: List[str], period: str = "1y") -> Dict[str, pd.DataFrame]:
-        """Batch-download daily OHLCV data for NSE symbols (.NS)."""
+        """Fetch daily OHLCV via Kite API (+ local cache) first, falling back to yfinance."""
         if not symbols:
             return {}
+
+        if self.kite and hasattr(self.kite, "historical_data") and hasattr(self.kite, "instruments"):
+            try:
+                cache_path = Path(getattr(self.config, "daily_cache_file", "data/stock_swing_kite_daily.parquet"))
+                out: Dict[str, pd.DataFrame] = {}
+                if cache_path.exists():
+                    try:
+                        cdf = pd.read_parquet(cache_path)
+                        cdf["date"] = pd.to_datetime(cdf["date"]).dt.tz_localize(None)
+                        for sym, grp in cdf.groupby("symbol"):
+                            if sym in symbols:
+                                g = grp.sort_values("date").drop_duplicates(subset=["date"]).set_index("date")
+                                out[sym] = g[["open", "high", "low", "close", "volume"]].dropna()
+                    except Exception as e:
+                        logger.warning("Failed reading stock cache %s: %s", cache_path, e)
+                        out = {}
+
+                today_d = _latest_trading_session(datetime.now().date())
+                prev_d = _latest_trading_session(today_d - timedelta(days=1))
+                need_full = [s for s in symbols if s not in out or len(out[s]) < 160]
+                need_delta = [
+                    s for s in symbols
+                    if s not in need_full and pd.Timestamp(out[s].index.max()).date() < prev_d
+                ]
+                to_fetch = need_full + need_delta
+                if to_fetch:
+                    insts = self.kite.instruments("NSE")
+                    if isinstance(insts, list) and insts:
+                        tok_map = {
+                            i["tradingsymbol"]: int(i["instrument_token"])
+                            for i in insts
+                            if isinstance(i, dict) and i.get("segment") == "NSE" and i.get("tradingsymbol") in set(to_fetch)
+                        }
+                        end_dt = datetime.now()
+                        for sym in to_fetch:
+                            tok = tok_map.get(sym)
+                            if not tok:
+                                continue
+                            if sym in need_full:
+                                start_dt = end_dt - timedelta(days=400)
+                            else:
+                                last_d = pd.Timestamp(out[sym].index.max()).date()
+                                start_dt = datetime.combine(last_d - timedelta(days=3), datetime.min.time())
+                            try:
+                                recs = self.kite.historical_data(
+                                    tok, start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d"), "day"
+                                )
+                                fresh = self._normalize_kite_df(recs or [])
+                                if not fresh.empty:
+                                    merged = pd.concat([out[sym], fresh]) if sym in out else fresh
+                                    merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+                                    out[sym] = merged
+                            except Exception as fe:
+                                logger.debug("Kite historical fetch failed for %s: %s", sym, fe)
+                            time.sleep(0.35)
+
+                valid_out = {s: g for s, g in out.items() if len(g) >= 160}
+                if valid_out:
+                    if to_fetch:
+                        try:
+                            frames = []
+                            for s, g in valid_out.items():
+                                f = g.tail(450).reset_index()
+                                f["symbol"] = s
+                                frames.append(f)
+                            cache_path.parent.mkdir(parents=True, exist_ok=True)
+                            tmp = cache_path.with_suffix(".parquet.tmp")
+                            pd.concat(frames, ignore_index=True).to_parquet(tmp)
+                            os.replace(tmp, cache_path)
+                        except Exception as ce:
+                            logger.debug("Could not persist stock cache: %s", ce)
+                    return valid_out
+            except Exception as e:
+                logger.warning("Kite universe fetch failed (falling back to yfinance): %s", e)
+
         yf_tickers = [f"{s}.NS" for s in symbols]
         raw = yf.download(
             yf_tickers,
@@ -254,13 +403,18 @@ class StockSwingScanner:
                 entry_px = float(pos["entry_price"])
                 risk_ps = float(pos["risk_per_share"])
                 days_held = int(pos.get("days_held", 0)) + 1
+                prev_peak = float(pos.get("peak_price") or entry_px)
+                peak_px = max(prev_peak, float(t_row["high"]), ltp)
+                trail_arm_r = float(getattr(self.config, "trail_arm_r", 2.0))
+                trail_armed = (risk_ps > 0 and ((peak_px - entry_px) / risk_ps) >= trail_arm_r)
+                time_stop_days = int(getattr(self.config, "time_stop_days", 15))
 
                 reason: Optional[str] = None
                 if float(t_row["low"]) <= sl_px or ltp <= sl_px:
                     reason = "STOP_LOSS"
-                elif ltp < float(t_row["ema20"]):
+                elif trail_armed and ltp < float(t_row["ema20"]):
                     reason = "EMA20_TRAIL"
-                elif days_held >= 10 and risk_ps > 0 and ((ltp - entry_px) / risk_ps) < 0.5:
+                elif days_held >= time_stop_days and risk_ps > 0 and ((ltp - entry_px) / risk_ps) < 0.5:
                     reason = "TIME_STOP"
 
                 if reason:
@@ -281,6 +435,7 @@ class StockSwingScanner:
                             "sl_price": sl_px,
                             "ema20": round(float(t_row["ema20"]), 2),
                             "days_held": days_held,
+                            "peak_price": round(peak_px, 2),
                         }
                     )
                 continue
@@ -298,9 +453,9 @@ class StockSwingScanner:
             if ltp > trigger_high and ltp > float(t_row["open"]) and float(t_row["volume"]) >= 1.5 * avg_vol:
                 atr = float(y_row["atr14"])
                 swing_low = float(y_row["swing_low_5"])
-                sl_px = round(max(swing_low, ltp - 1.5 * atr, ltp * 0.94), 2)
+                sl_px = round(min(ltp * 0.97, max(min(swing_low, ltp - 2.0 * atr), ltp * 0.92)), 2)
                 risk_ps = ltp - sl_px
-                if risk_ps <= 0.01 * ltp:
+                if risk_ps <= 0.02 * ltp:
                     continue
                 candidates.append(
                     {

@@ -5,7 +5,7 @@ import os
 import time as py_time
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -14,7 +14,7 @@ from kite.client import ensure_kite_session, is_token_error
 from notifications.telegram import TelegramNotifier
 from strategy.holidays import is_market_open
 from strategy.ledger import append_trade_ledger, observe_premium, record_exit_diagnostic
-from strategy.option_chain import NIFTY_INDEX_TOKEN, resolve_target_expiry
+from strategy.option_chain import NIFTY_INDEX_TOKEN, resolve_target_expiry, get_active_strangle_symbols
 from strategy.order_manager import OrderManager
 
 logger = logging.getLogger("strategy.directional_orb")
@@ -376,25 +376,43 @@ class DirectionalOrbDesk:
         opt_type: str,
         otm_offset: int = 100,
         today_date: Optional[date] = None,
+        exclude_symbols: Optional[Set[str]] = None,
     ) -> Tuple[str, float, date, int]:
         """Resolve exact NFO NIFTY option tradingsymbol, strike, expiry, and lot_size."""
         target_expiry = resolve_target_expiry(instruments, today_date=today_date, underlying="NIFTY")
         atm = round(spot / 50.0) * 50.0
-        target_strike = atm - otm_offset if opt_type.upper() == "PE" else atm + otm_offset
+        base_strike = atm - otm_offset if opt_type.upper() == "PE" else atm + otm_offset
+        step_dir = -50.0 if opt_type.upper() == "PE" else 50.0
+        excluded = {str(s).split(":")[-1].strip() for s in (exclude_symbols or set())}
 
-        for inst in instruments:
-            if (
-                inst.get("name") == "NIFTY"
-                and inst.get("instrument_type") == opt_type.upper()
-                and float(inst.get("strike", 0)) == float(target_strike)
-                and str(inst.get("expiry"))[:10] == str(target_expiry)
-            ):
-                symbol = f"NFO:{inst['tradingsymbol']}"
-                lot_size = int(inst.get("lot_size") or DEFAULT_LOT_SIZE)
-                return symbol, float(target_strike), target_expiry, lot_size
+        fallback_match = None
+        for step in range(6):
+            target_strike = base_strike + step * step_dir
+            for inst in instruments:
+                if (
+                    inst.get("name") == "NIFTY"
+                    and inst.get("instrument_type") == opt_type.upper()
+                    and float(inst.get("strike", 0)) == float(target_strike)
+                    and str(inst.get("expiry"))[:10] == str(target_expiry)
+                ):
+                    tsym = str(inst["tradingsymbol"])
+                    symbol = f"NFO:{tsym}"
+                    lot_size = int(inst.get("lot_size") or DEFAULT_LOT_SIZE)
+                    if fallback_match is None:
+                        fallback_match = (symbol, float(target_strike), target_expiry, lot_size)
+                    if tsym not in excluded:
+                        if step > 0:
+                            logger.info(
+                                "[ORB] Strike collision avoided with Strangle desk: shifted %s from %.0f to %.0f (%s)",
+                                opt_type.upper(), base_strike, target_strike, symbol,
+                            )
+                        return symbol, float(target_strike), target_expiry, lot_size
+
+        if fallback_match is not None:
+            return fallback_match
 
         raise ValueError(
-            f"Could not find NIFTY {int(target_strike)} {opt_type} for expiry {target_expiry}"
+            f"Could not find NIFTY {int(base_strike)} {opt_type} for expiry {target_expiry}"
         )
 
     def _fetch_recent_5m_bars(self, kite: Any, now_dt: datetime) -> pd.DataFrame:
@@ -582,12 +600,18 @@ class DirectionalOrbDesk:
         max_loss_rs: float = 0.0,
     ) -> bool:
         """Sell the directional 100 OTM option leg and persist state."""
+        resolve_kwargs: Dict[str, Any] = {
+            "spot": signal["spot"],
+            "opt_type": signal["opt_type"],
+            "otm_offset": otm_offset,
+            "today_date": datetime.now().date(),
+        }
+        peer_str_syms = get_active_strangle_symbols(self.state_file.parent, today_str=datetime.now().strftime("%Y-%m-%d"))
+        if peer_str_syms:
+            resolve_kwargs["exclude_symbols"] = peer_str_syms
         symbol, strike, expiry, inst_lot_size = self.resolve_option_contract(
             instruments,
-            spot=signal["spot"],
-            opt_type=signal["opt_type"],
-            otm_offset=otm_offset,
-            today_date=datetime.now().date(),
+            **resolve_kwargs,
         )
         qty = lots * inst_lot_size
         ltp = self._fetch_ltp(kite, symbol)

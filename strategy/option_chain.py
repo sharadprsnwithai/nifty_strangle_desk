@@ -1,11 +1,69 @@
+import json
 import logging
 from datetime import date, datetime, timedelta
-from typing import List, Dict, Any, Optional
+from pathlib import Path
+from typing import List, Dict, Any, Optional, Set
 from kiteconnect import KiteConnect
 
 logger = logging.getLogger("strategy.chain")
 
 NIFTY_INDEX_TOKEN = 256265  # NSE:NIFTY 50 instrument token
+
+
+def _strip_exchange_prefix(sym: str) -> str:
+    return str(sym).split(":")[-1].strip()
+
+
+def get_active_orb_symbols(
+    state_dir: Optional[Path] = None,
+    today_str: Optional[str] = None,
+) -> Set[str]:
+    """Return active/pending NIFTY option tradingsymbols currently held by DirectionalOrbDesk."""
+    base = Path(state_dir) if state_dir is not None else Path("data")
+    orb_file = base / "directional_orb_state.json"
+    if not orb_file.exists():
+        return set()
+    ref_day = today_str or datetime.now().strftime("%Y-%m-%d")
+    try:
+        data = json.loads(orb_file.read_text(encoding="utf-8"))
+        if data.get("date") != ref_day:
+            return set()
+        if data.get("status") not in ("OPEN", "ENTRY_PENDING"):
+            return set()
+        sym = data.get("symbol")
+        return {_strip_exchange_prefix(sym)} if sym else set()
+    except Exception as e:
+        logger.debug("Could not read ORB peer state %s: %s", orb_file, e)
+        return set()
+
+
+def get_active_strangle_symbols(
+    state_dir: Optional[Path] = None,
+    today_str: Optional[str] = None,
+) -> Set[str]:
+    """Return active/pending NIFTY option tradingsymbols currently held by StrangleDesk."""
+    base = Path(state_dir) if state_dir is not None else Path("data")
+    str_file = base / "trades_today.json"
+    if not str_file.exists():
+        return set()
+    ref_day = today_str or datetime.now().strftime("%Y-%m-%d")
+    try:
+        data = json.loads(str_file.read_text(encoding="utf-8"))
+        if data.get("date") != ref_day:
+            return set()
+        status = str(data.get("status") or "").upper()
+        if status in ("COMPLETED", "ABORTED") or status.startswith("SKIPPED_"):
+            return set()
+        syms: Set[str] = set()
+        for leg_key in ("ce", "pe"):
+            leg = data.get(leg_key)
+            if isinstance(leg, dict) and leg.get("symbol"):
+                if str(leg.get("status") or "OPEN").upper() != "CLOSED":
+                    syms.add(_strip_exchange_prefix(leg["symbol"]))
+        return syms
+    except Exception as e:
+        logger.debug("Could not read Strangle peer state %s: %s", str_file, e)
+        return set()
 
 
 def fetch_daily_atr(
@@ -154,7 +212,8 @@ def find_strangle_strikes(
     strike_mode: str = "ATR",
     atr_multiplier: float = 1.25,
     target_date: Optional[date] = None,
-    lots: int = 10
+    lots: int = 10,
+    exclude_symbols: Optional[Set[str]] = None,
 ) -> Dict[str, Any]:
     """
     Discovers 1 CE and 1 PE contract:
@@ -171,6 +230,8 @@ def find_strangle_strikes(
 
     target_expiry = resolve_target_expiry(instruments, today_date=target_date, underlying=underlying)
 
+    excluded = {_strip_exchange_prefix(s) for s in (exclude_symbols or set())}
+
     # Filter contracts matching underlying and expiry
     ce_contracts = [
         i for i in instruments
@@ -184,6 +245,14 @@ def find_strangle_strikes(
         and i.get("instrument_type") == "PE"
         and _normalize_date(i.get("expiry")) == target_expiry
     ]
+
+    if excluded:
+        ce_filtered = [c for c in ce_contracts if _strip_exchange_prefix(c.get("tradingsymbol", "")) not in excluded]
+        pe_filtered = [p for p in pe_contracts if _strip_exchange_prefix(p.get("tradingsymbol", "")) not in excluded]
+        if ce_filtered:
+            ce_contracts = ce_filtered
+        if pe_filtered:
+            pe_contracts = pe_filtered
 
     if not ce_contracts or not pe_contracts:
         raise ValueError(f"No CE/PE option contracts found for {underlying} on {target_expiry}")
@@ -227,9 +296,21 @@ def find_strangle_strikes(
                 target_ce_strike = round((spot + target_distance) / strike_step) * strike_step
                 target_pe_strike = round((spot - target_distance) / strike_step) * strike_step
 
-                # Prefer OTM strikes with non-zero LTP closest to the ATR target strike
-                ce_sorted = sorted(ce_contracts, key=lambda c: abs(float(c["strike"]) - target_ce_strike))
-                pe_sorted = sorted(pe_contracts, key=lambda p: abs(float(p["strike"]) - target_pe_strike))
+                # Prefer OTM strikes with non-zero LTP closest to (or further OTM than) the ATR target strike
+                ce_sorted = sorted(
+                    ce_contracts,
+                    key=lambda c: (
+                        0 if float(c["strike"]) >= target_ce_strike else 1,
+                        abs(float(c["strike"]) - target_ce_strike),
+                    ),
+                )
+                pe_sorted = sorted(
+                    pe_contracts,
+                    key=lambda p: (
+                        0 if float(p["strike"]) <= target_pe_strike else 1,
+                        abs(float(p["strike"]) - target_pe_strike),
+                    ),
+                )
                 liquid_ce = [c for c in ce_sorted if float(quotes.get(f"NFO:{c['tradingsymbol']}", {}).get("last_price") or 0.0) > 0.0]
                 liquid_pe = [p for p in pe_sorted if float(quotes.get(f"NFO:{p['tradingsymbol']}", {}).get("last_price") or 0.0) > 0.0]
                 chosen_ce = liquid_ce[0] if liquid_ce else ce_sorted[0]

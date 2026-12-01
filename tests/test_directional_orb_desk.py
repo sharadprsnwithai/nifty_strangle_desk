@@ -593,4 +593,86 @@ def test_directional_regime_bull_allows_bull_orb_breakout(tmp_path):
     assert mock_clf.evaluate_0945.call_count == 1
 
 
+def test_orb_avoids_strangle_active_strike(tmp_path):
+    """When StrangleDesk holds 25750PE today, ORB steps 50 pts OTM to 25700PE."""
+    import json
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    (tmp_path / "trades_today.json").write_text(json.dumps({
+        "date": today_str,
+        "status": "OPEN",
+        "ce": {"symbol": "NIFTY26DEC0125950CE", "status": "OPEN"},
+        "pe": {"symbol": "NIFTY26DEC0125750PE", "status": "OPEN"},
+    }), encoding="utf-8")
+
+    instruments = _mock_instruments() + [
+        {
+            "name": "NIFTY",
+            "instrument_type": "PE",
+            "strike": 25700.0,
+            "expiry": date(2026, 12, 1),
+            "tradingsymbol": "NIFTY26DEC0125700PE",
+            "lot_size": 65,
+        }
+    ]
+    om = OrderManager(mode="PAPER")
+    desk = DirectionalOrbDesk(order_manager=om, state_file=tmp_path / "directional_orb_state.json")
+    kite = MagicMock()
+    kite.ltp.return_value = {"NFO:NIFTY26DEC0125700PE": {"last_price": 85.0}}
+
+    ok = desk.enter_position(
+        kite=kite,
+        instruments=instruments,
+        signal={"direction": "BULL", "opt_type": "PE", "spot": 25850.0, "orb_low": 25780.0, "orb_high": 25840.0, "twap": 25810.0},
+        lots=2,
+        otm_offset=100,
+    )
+    assert ok is True
+    assert desk.state["symbol"] == "NFO:NIFTY26DEC0125700PE"
+    assert desk.state["strike"] == 25700.0
+
+
+def test_strangle_avoids_orb_active_strike_and_reconcile_ignores_orb(tmp_path):
+    """Strangle strike discovery skips ORB's active strike, and reconcile ignores ORB legs."""
+    import json
+    from strategy.option_chain import find_strangle_strikes, get_active_orb_symbols
+    from strategy.strangle_desk import StrangleDesk
+
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    (tmp_path / "directional_orb_state.json").write_text(json.dumps({
+        "date": today_str,
+        "status": "OPEN",
+        "symbol": "NFO:NIFTY26DEC0125650PE",
+    }), encoding="utf-8")
+
+    orb_syms = get_active_orb_symbols(tmp_path, today_str=today_str)
+    assert orb_syms == {"NIFTY26DEC0125650PE"}
+
+    instruments = [
+        {"name": "NIFTY", "instrument_type": "CE", "strike": 25950.0, "expiry": date(2026, 12, 1), "tradingsymbol": "NIFTY26DEC0125950CE", "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "PE", "strike": 25650.0, "expiry": date(2026, 12, 1), "tradingsymbol": "NIFTY26DEC0125650PE", "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "PE", "strike": 25600.0, "expiry": date(2026, 12, 1), "tradingsymbol": "NIFTY26DEC0125600PE", "lot_size": 65},
+    ]
+    kite = MagicMock()
+    kite.instruments.return_value = instruments
+    kite.historical_data.return_value = [{"high": 25900, "low": 25750, "close": 25800}] * 20
+    kite.ltp.return_value = {
+        "NSE:NIFTY 50": {"last_price": 25800.0},
+        "NFO:NIFTY26DEC0125950CE": {"last_price": 40.0},
+        "NFO:NIFTY26DEC0125650PE": {"last_price": 42.0},
+        "NFO:NIFTY26DEC0125600PE": {"last_price": 32.0},
+    }
+
+    res = find_strangle_strikes(kite, underlying="NIFTY", strike_mode="ATR", atr_multiplier=1.0, lots=2, exclude_symbols=orb_syms)
+    assert res["pe"]["symbol"] == "NIFTY26DEC0125600PE"
+
+    # Also verify reconcile_with_broker ignores ORB's short leg
+    kite.positions.return_value = {"net": [
+        {"exchange": "NFO", "tradingsymbol": "NIFTY26DEC0125650PE", "quantity": -130, "product": "MIS", "average_price": 42.0},
+    ]}
+    strangle_desk = StrangleDesk(order_manager=OrderManager(mode="LIVE", kite=kite), state_file=tmp_path / "trades_today.json")
+    reconciled = strangle_desk.reconcile_with_broker(kite, state=None, underlying="NIFTY")
+    assert reconciled is None
+
+
+
 

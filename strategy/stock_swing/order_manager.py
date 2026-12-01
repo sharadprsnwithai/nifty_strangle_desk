@@ -237,7 +237,8 @@ class StockOrderManager:
         if quantity < 1 or sl_price <= 0 or not hasattr(self.kite, "place_gtt"):
             return None
         try:
-            limit_px = self._round_tick(sl_price * (1.0 - self.config.limit_buffer_pct))
+            gtt_buf = float(getattr(self.config, "gtt_limit_buffer_pct", 0.025))
+            limit_px = self._round_tick(sl_price * (1.0 - gtt_buf))
             trigger_px = self._round_tick(sl_price)
             res = self.kite.place_gtt(
                 trigger_type=getattr(self.kite, "GTT_TYPE_SINGLE", "single"),

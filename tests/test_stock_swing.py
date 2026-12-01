@@ -310,22 +310,29 @@ def test_intraday_gtt_exit_reconciled_on_rebalance(tmp_path):
     assert res["exits"][0]["exit_price"] == 480.0
 
 
-def test_time_stop_after_10_days_below_half_r(tmp_path):
+def test_time_stop_after_15_days_below_half_r(tmp_path):
     cfg = StockSwingConfig(state_file=str(tmp_path / "state.json"))
     desk = StockSwingDesk(config=cfg)
     nifty_df = _make_nifty_df(bullish=True)
     stock_df = _make_fp_all_breakout_stock()
 
-    # Held 12 days, flat (+0.09R) at 515 vs entry 513, still above EMA20 and SL 490
+    # Held 11 -> 12 days (< 15), flat (+0.09R): should HOLD, not TIME_STOP
     desk.state["positions"]["TESTSTOCK"] = {
         "symbol": "TESTSTOCK",
         "entry_date": "2025-10-01",
         "entry_price": 513.0,
+        "peak_price": 518.0,
         "quantity": 100,
         "sl_price": 490.0,
         "risk_per_share": 23.0,
-        "days_held": 12,
+        "days_held": 11,
     }
+    scan_early = desk.scanner.scan(desk.state["positions"], nifty_df=nifty_df, stock_data={"TESTSTOCK": stock_df})
+    assert len(scan_early["exits"]) == 0
+    assert len(scan_early["holds"]) == 1
+
+    # Held 14 -> 15 days (>= 15), flat (+0.09R): should trigger TIME_STOP
+    desk.state["positions"]["TESTSTOCK"]["days_held"] = 14
     scan = desk.scanner.scan(desk.state["positions"], nifty_df=nifty_df, stock_data={"TESTSTOCK": stock_df})
     assert len(scan["exits"]) == 1
     assert scan["exits"][0]["exit_reason"] == "TIME_STOP"
@@ -336,8 +343,154 @@ def test_default_3_slots_2pct_risk_33pct_cap(tmp_path):
     assert cfg.max_positions == 3
     assert cfg.risk_pct == 0.02
     assert cfg.max_alloc_pct == 0.33
+    assert cfg.trail_arm_r == 2.0
+    assert cfg.time_stop_days == 15
+    assert cfg.gtt_limit_buffer_pct == 0.025
     desk = StockSwingDesk(config=cfg)
     # 2.0% risk (20,000) / 50 = 400 shares (200,000 < 330,000 cap)
     assert desk.compute_position_qty(1_000_000.0, 1_000_000.0, 500.0, 450.0) == 400
     # Tight SL (3%): 2.0% risk (20,000) / 15 = 1333 shares, capped at 33% (330,000 / 500 = 660)
     assert desk.compute_position_qty(1_000_000.0, 1_000_000.0, 500.0, 485.0) == 660
+
+
+def test_wider_sl_and_2r_gated_ema20_trail(tmp_path):
+    cfg = StockSwingConfig(state_file=str(tmp_path / "state.json"))
+    desk = StockSwingDesk(config=cfg)
+    nifty_df = _make_nifty_df(bullish=True)
+    stock_df = _make_fp_all_breakout_stock()
+
+    # Check candidate SL has at least 3% room (<= 0.97 * 515 = 499.55)
+    scan_entry = desk.scanner.scan({}, nifty_df=nifty_df, stock_data={"TESTSTOCK": stock_df})
+    assert len(scan_entry["candidates"]) == 1
+    cand = scan_entry["candidates"][0]
+    assert cand["sl_price"] <= round(cand["ltp"] * 0.97, 2)
+
+    # Below EMA20 at close, but peak only +0.5R (< 2.0R) -> should HOLD (no premature EMA20 exit)
+    dip_df = stock_df.copy()
+    dip_df.iloc[-1, dip_df.columns.get_loc("high")] = 505.0
+    dip_df.iloc[-1, dip_df.columns.get_loc("low")] = 487.0
+    dip_df.iloc[-1, dip_df.columns.get_loc("close")] = 488.0  # clearly below EMA20 (~498), above SL 485
+    pos = {
+        "TESTSTOCK": {
+            "symbol": "TESTSTOCK",
+            "entry_date": "2025-10-01",
+            "entry_price": 500.0,
+            "peak_price": 510.0,  # +0.67R (< 2.0R)
+            "quantity": 100,
+            "sl_price": 485.0,
+            "risk_per_share": 15.0,
+            "days_held": 3,
+        }
+    }
+    scan_hold = desk.scanner.scan(pos, nifty_df=nifty_df, stock_data={"TESTSTOCK": dip_df})
+    assert len(scan_hold["exits"]) == 0
+    assert len(scan_hold["holds"]) == 1
+
+    # Same close below EMA20, now after peak reached +2.0R (530.0) -> should exit EMA20_TRAIL
+    pos["TESTSTOCK"]["peak_price"] = 530.0
+    scan_exit = desk.scanner.scan(pos, nifty_df=nifty_df, stock_data={"TESTSTOCK": dip_df})
+    assert len(scan_exit["exits"]) == 1
+    assert scan_exit["exits"][0]["exit_reason"] == "EMA20_TRAIL"
+
+
+def test_gtt_sl_uses_2_5_pct_gap_buffer(tmp_path):
+    cfg = StockSwingConfig(mode="LIVE", use_gtt_sl=True, state_file=str(tmp_path / "state.json"))
+    kite = MagicMock()
+    kite.place_gtt.return_value = {"trigger_id": 555}
+    om = StockOrderManager(cfg, kite_client=kite)
+    gid = om.place_gtt_sl("TESTSTOCK", 100, 500.0, 520.0)
+    assert gid == "555"
+    # 500 * (1 - 0.025) = 487.50
+    assert kite.place_gtt.call_args.kwargs["orders"][0]["price"] == 487.5
+
+
+def test_kite_primary_historical_feed_caches_without_yfinance(tmp_path, monkeypatch):
+    cfg = StockSwingConfig(
+        state_file=str(tmp_path / "state.json"),
+        daily_cache_file=str(tmp_path / "stocks.parquet"),
+        nifty_cache_file=str(tmp_path / "nifty.parquet"),
+    )
+    nifty_df = _make_nifty_df(bullish=True, n=210)
+    stock_df = _make_fp_all_breakout_stock(n=210)
+
+    kite = MagicMock()
+    kite.instruments.return_value = [{"segment": "NSE", "tradingsymbol": "TESTSTOCK", "instrument_token": 111}]
+    def mock_hist(tok, *args, **kwargs):
+        src = nifty_df.rename(columns=str.lower) if tok == 256265 else stock_df
+        return [{"date": d, "open": r["open"], "high": r["high"], "low": r["low"], "close": r["close"], "volume": r["volume"]} for d, r in src.iterrows()]
+    kite.historical_data.side_effect = mock_hist
+    kite.quote.return_value = {}
+
+    monkeypatch.setattr("strategy.stock_swing.scanner.yf.download", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("yfinance should not be called")))
+    desk = StockSwingDesk(config=cfg, kite_client=kite)
+    ndf = desk.scanner.fetch_nifty_data()
+    smap = desk.scanner.fetch_universe_data(["TESTSTOCK"])
+    assert len(ndf) == 210
+    assert "TESTSTOCK" in smap and len(smap["TESTSTOCK"]) == 210
+    assert (tmp_path / "nifty.parquet").exists()
+    assert (tmp_path / "stocks.parquet").exists()
+
+
+def test_unlimited_slots_daily_top_2_persisted_and_telegram_enter_exit(tmp_path):
+    """With max_positions=0 and max_daily_entries=2, top 2 signals enter beyond 3 stocks and exit alerts fire."""
+    import json
+    state_file = tmp_path / "stock_swing_paper_state.json"
+    cfg = StockSwingConfig(
+        total_capital=1_000_000.0,
+        risk_pct=0.02,
+        max_positions=0,
+        max_daily_entries=2,
+        mode="PAPER",
+        state_file=str(state_file),
+    )
+    notifier = MagicMock()
+    desk = StockSwingDesk(config=cfg, notifier=notifier)
+
+    # Pre-seed 4 already-open positions (> old 3-stock limit) and depleted cash
+    for idx in range(1, 5):
+        desk.state["positions"][f"HELD{idx}"] = {
+            "symbol": f"HELD{idx}",
+            "entry_date": "2025-10-01",
+            "entry_price": 500.0,
+            "peak_price": 505.0,
+            "quantity": 600,
+            "sl_price": 470.0,
+            "risk_per_share": 30.0,
+            "days_held": 2,
+        }
+    desk.state["cash"] = 0.0
+
+    # Create 3 eligible candidates with different breakout volumes (CAND_C > CAND_B > CAND_A)
+    nifty_df = _make_nifty_df(bullish=True)
+    stock_data = {}
+    for idx in range(1, 5):
+        df = _make_fp_all_breakout_stock()
+        # Keep held positions safely above SL and not triggering breakout/exit
+        df.iloc[-1, df.columns.get_loc("close")] = 505.0
+        df.iloc[-1, df.columns.get_loc("low")] = 495.0
+        stock_data[f"HELD{idx}"] = df
+
+    for sym, vol in [("CAND_A", 2_000_000.0), ("CAND_B", 3_000_000.0), ("CAND_C", 4_000_000.0)]:
+        df = _make_fp_all_breakout_stock()
+        df.iloc[-1, df.columns.get_loc("volume")] = vol
+        stock_data[sym] = df
+
+    res = desk.execute_daily_rebalance(nifty_df=nifty_df, stock_data=stock_data)
+    entered_syms = [e["symbol"] for e in res["entries"]]
+    assert entered_syms == ["CAND_C", "CAND_B"]
+    assert len(desk.state["positions"]) == 6
+    assert "CAND_A" not in desk.state["positions"]
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert "CAND_C" in saved["positions"] and "CAND_B" in saved["positions"]
+    assert "Open Positions: 6/unlimited" in notifier.send_message.call_args[0][0]
+    assert "CAND_C" in notifier.send_message.call_args[0][0]
+
+    # Now trigger STOP_LOSS on CAND_C and verify JSON removal + Telegram exit message
+    stock_data["CAND_C"].iloc[-1, stock_data["CAND_C"].columns.get_loc("low")] = 450.0
+    stock_data["CAND_C"].iloc[-1, stock_data["CAND_C"].columns.get_loc("close")] = 450.0
+    notifier.reset_mock()
+    res2 = desk.execute_daily_rebalance(nifty_df=nifty_df, stock_data={"CAND_C": stock_data["CAND_C"]})
+    assert any(ex["symbol"] == "CAND_C" and ex["exit_reason"] == "STOP_LOSS" for ex in res2["exits"])
+    assert "CAND_C" not in desk.state["positions"]
+    assert "Exits Executed" in notifier.send_message.call_args[0][0]
+    assert "CAND_C" in notifier.send_message.call_args[0][0]

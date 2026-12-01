@@ -9,7 +9,13 @@ from typing import Dict, Any, Optional, List, Tuple
 from kiteconnect import KiteConnect
 from kite.client import is_token_error
 from strategy.order_manager import OrderManager
-from strategy.option_chain import find_strangle_strikes, resolve_target_expiry, _normalize_date, fetch_daily_adr
+from strategy.option_chain import (
+    find_strangle_strikes,
+    resolve_target_expiry,
+    _normalize_date,
+    fetch_daily_adr,
+    get_active_orb_symbols,
+)
 from strategy.holidays import is_trading_holiday
 from strategy.ledger import append_trade_ledger, observe_premium, record_exit_diagnostic
 from notifications.telegram import TelegramNotifier
@@ -449,16 +455,31 @@ class StrangleDesk:
             atm_strike = round(spot_ltp / 50.0) * 50.0
             target_expiry = state.get("expiry")
             instruments = kite.instruments("NFO")
-            candidates = [
-                inst for inst in instruments
-                if inst.get("name") == "NIFTY"
-                and inst.get("instrument_type") == opt_type.upper()
-                and float(inst.get("strike") or 0) == float(atm_strike)
-                and (not target_expiry or _normalize_date(inst.get("expiry")) == str(target_expiry))
-            ]
+            peer_orb_syms = get_active_orb_symbols(self.state_file.parent, today_str=state.get("date"))
+            step_dir = 50.0 if opt_type.upper() == "CE" else -50.0
+            candidates = []
+            chosen_strike = atm_strike
+            for step in range(6):
+                try_strike = atm_strike + step * step_dir
+                step_candidates = [
+                    inst for inst in instruments
+                    if inst.get("name") == "NIFTY"
+                    and inst.get("instrument_type") == opt_type.upper()
+                    and float(inst.get("strike") or 0) == float(try_strike)
+                    and (not target_expiry or _normalize_date(inst.get("expiry")) == str(target_expiry))
+                    and inst.get("tradingsymbol") not in peer_orb_syms
+                ]
+                if step_candidates:
+                    candidates = step_candidates
+                    chosen_strike = try_strike
+                    if step > 0:
+                        logger.info("Roll strike collision avoided with ORB desk: shifted %s roll from %.0f to %.0f.", opt_type.upper(), atm_strike, chosen_strike)
+                    break
             if not candidates:
                 logger.warning("Cannot roll %s leg: no NFO instrument found for NIFTY %s %.0f (%s).", leg_name.upper(), opt_type, atm_strike, target_expiry)
                 return False
+
+            atm_strike = chosen_strike
 
             new_sym = candidates[0]["tradingsymbol"]
             new_quotes = kite.ltp([f"NFO:{new_sym}"])
@@ -830,9 +851,12 @@ class StrangleDesk:
                     open_ce = []
                     open_pe = []
 
+                    peer_orb_syms = get_active_orb_symbols(self.state_file.parent, today_str=today_str)
                     for p in net_positions:
                         sym = p.get("tradingsymbol", "")
                         qty = p.get("quantity", 0)
+                        if sym in peer_orb_syms:
+                            continue
                         if p.get("exchange") == "NFO" and sym in inst_map and qty < 0:
                             inst = inst_map[sym]
                             itype = inst.get("instrument_type")
@@ -1245,27 +1269,24 @@ class StrangleDesk:
                     return skipped_state
 
             logger.info("Discovering strikes (Mode: %s, ATR Mult: %.2fx, Target Price: Rs %.1f)...", strike_mode, atr_multiplier, target_price)
+            strike_kwargs: Dict[str, Any] = {
+                "underlying": underlying,
+                "target_price": target_price,
+                "strike_mode": strike_mode,
+                "atr_multiplier": atr_multiplier,
+                "lots": lots,
+            }
+            peer_orb_syms = get_active_orb_symbols(self.state_file.parent, today_str=today_str) if underlying == "NIFTY" else set()
+            if peer_orb_syms:
+                logger.info("Excluding active ORB desk symbol(s) from strangle selection: %s", sorted(peer_orb_syms))
+                strike_kwargs["exclude_symbols"] = peer_orb_syms
             try:
-                strikes = find_strangle_strikes(
-                    kite,
-                    underlying=underlying,
-                    target_price=target_price,
-                    strike_mode=strike_mode,
-                    atr_multiplier=atr_multiplier,
-                    lots=lots
-                )
+                strikes = find_strangle_strikes(kite, **strike_kwargs)
             except Exception as e:
                 if is_token_error(e):
                     logger.warning("Token error during strike discovery (%s). Refreshing token and retrying...", e)
                     kite = self._ensure_kite_session(kite, force_login=True)
-                    strikes = find_strangle_strikes(
-                        kite,
-                        underlying=underlying,
-                        target_price=target_price,
-                        strike_mode=strike_mode,
-                        atr_multiplier=atr_multiplier,
-                        lots=lots
-                    )
+                    strikes = find_strangle_strikes(kite, **strike_kwargs)
                 else:
                     raise
 
