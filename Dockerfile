@@ -17,11 +17,15 @@ COPY pyproject.toml uv.lock ./
 
 
 FROM builder-base AS builder-runtime
-RUN uv sync --frozen --no-dev --no-install-project --no-cache
+RUN uv sync --frozen --no-dev --no-install-project --no-cache && \
+    find /app/.venv -type d \( -name "tests" -o -name "test" -o -name "__pycache__" \) -prune -exec rm -rf {} + && \
+    find /app/.venv \( -name "*.pyi" -o -name "*.pyc" -o -name "*.pyo" \) -delete
 
 
 FROM builder-base AS builder-etf
-RUN uv sync --frozen --no-dev --no-install-project --no-cache --extra etf
+RUN uv sync --frozen --no-dev --no-install-project --no-cache --extra etf && \
+    find /app/.venv -type d \( -name "tests" -o -name "test" -o -name "__pycache__" \) -prune -exec rm -rf {} + && \
+    find /app/.venv \( -name "*.pyi" -o -name "*.pyc" -o -name "*.pyo" \) -delete
 
 
 FROM python:3.12-slim-bookworm AS runtime-base
@@ -44,7 +48,7 @@ COPY config.py main.py run_strategy.py ./
 COPY kite/ ./kite/
 COPY notifications/ ./notifications/
 COPY strategy/ ./strategy/
-COPY scripts/run_stock_swing_desk.py scripts/run_directional_orb_desk.py scripts/run_mcx_desk.py ./scripts/
+COPY scripts/run_stock_swing_desk.py scripts/run_directional_orb_desk.py ./scripts/
 
 RUN mkdir -p /app/data /app/logs
 
@@ -60,7 +64,6 @@ FROM runtime-base AS runtime
 COPY --from=builder-runtime /app/.venv /app/.venv
 
 
-FROM runtime-base AS directional-orb
-COPY --from=builder-etf /app/.venv /app/.venv
+FROM runtime AS directional-orb
 ENTRYPOINT ["python", "scripts/run_directional_orb_desk.py"]
 CMD ["--paper", "--lots", "5", "--orb-end", "09:45", "--poll", "5", "--otm-offset", "100", "--leg-sl-pct", "0.50", "--max-loss", "15000", "--min-adx", "20", "--max-orb-width-pct", "0.65", "--exit-time", "15:15"]

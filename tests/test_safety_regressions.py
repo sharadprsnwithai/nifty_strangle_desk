@@ -15,8 +15,6 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from strategy.mcx_desk.session import session_for
-from strategy.mcx_desk.watchdog import run_watchdog_once
 from strategy.order_manager import OrderManager
 from strategy.stock_swing.config import StockSwingConfig
 from strategy.stock_swing.desk import StockSwingDesk
@@ -24,150 +22,10 @@ from strategy.stock_swing.order_manager import StockOrderManager
 from strategy.strangle_desk import StrangleDesk
 
 IST = ZoneInfo("Asia/Kolkata")
-SESSION_NOW = datetime(2026, 11, 30, 19, 0, tzinfo=IST)  # Monday 19:00 IST, MCX session open
 
 
 def _today() -> str:
     return datetime.now().strftime("%Y-%m-%d")
-
-
-# --------------------------------------------------------------------------- MCX watchdog
-
-
-def test_watchdog_corrupt_state_is_unreadable_not_no_positions(tmp_path):
-    """A corrupt state file must not be read as 'nothing to protect'."""
-    hb = tmp_path / "hb.json"
-    state = tmp_path / "state.json"
-    state.write_text("{ this is not json", encoding="utf-8")
-    flattened, alerts = [], []
-
-    res = run_watchdog_once(
-        hb, state, tmp_path / "latch", tmp_path / "ks", 60,
-        lambda p: flattened.append(p), alerts.append, SESSION_NOW, session_for(SESSION_NOW.date()),
-    )
-
-    assert res == "STATE_UNREADABLE"
-    assert flattened == []
-    assert any("UNSUPERVISED" in a for a in alerts)
-
-
-def test_watchdog_flatten_failure_retries_instead_of_latching(tmp_path):
-    """A failed flatten must leave the watchdog able to retry, not latch itself out."""
-    hb = tmp_path / "hb.json"
-    state = tmp_path / "state.json"
-    latch = tmp_path / "latch"
-    state.write_text(json.dumps({"positions": [{"position_id": "P1", "status": "OPEN"}]}), encoding="utf-8")
-    calls = []
-
-    def failing_flatten(positions):
-        calls.append(positions)
-        raise RuntimeError("no bid/ask depth")
-
-    res1 = run_watchdog_once(hb, state, latch, tmp_path / "ks", 60, failing_flatten, lambda m: None, SESSION_NOW, session_for(SESSION_NOW.date()))
-    assert res1 == "FLATTEN_FAILED"
-    assert not latch.exists(), "latch must not be written before a verified flatten"
-
-    res2 = run_watchdog_once(hb, state, latch, tmp_path / "ks", 60, failing_flatten, lambda m: None, SESSION_NOW + timedelta(seconds=10), session_for(SESSION_NOW.date()))
-    assert res2 == "FLATTEN_FAILED"
-    assert len(calls) == 2, "the watchdog must retry the flatten"
-
-    res3 = run_watchdog_once(hb, state, latch, tmp_path / "ks", 60, lambda p: None, lambda m: None, SESSION_NOW + timedelta(seconds=20), session_for(SESSION_NOW.date()))
-    assert res3 == "FLATTENED"
-    assert latch.exists(), "latch is written only after a successful flatten"
-
-
-def test_watchdog_alert_uses_env_credentials(monkeypatch):
-    """The watchdog must actually construct an enabled Telegram notifier."""
-    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tok")
-    monkeypatch.setenv("TELEGRAM_CHAT_ID", "cid")
-    from scripts.run_mcx_desk import _make_watchdog_alert_fn
-
-    with patch("notifications.telegram.TelegramNotifier") as notifier_cls:
-        notifier_cls.return_value.send_message.return_value = True
-        _make_watchdog_alert_fn()("boom")
-        notifier_cls.assert_called_once_with(bot_token="tok", chat_id="cid")
-        notifier_cls.return_value.send_message.assert_called_once()
-
-
-# --------------------------------------------------------------------------- MCX desk exits
-
-
-def _mcx_position(status: str = "OPEN") -> SimpleNamespace:
-    return SimpleNamespace(
-        position_id="P1",
-        symbol="CRUDEOILM",
-        direction="BULLISH",
-        horizon="INTRADAY",
-        status=status,
-        short_leg=SimpleNamespace(
-            tradingsymbol="CRUDEOILM26DEC6000CE",
-            entry_price_pts=60.0,
-            instrument_token=123456,
-            quantity=100,
-        ),
-        hedge_leg=None,
-        expiry_date="2026-12-15",
-        realized_pnl_inr=0.0,
-        gross_pnl_inr=0.0,
-        net_credit_pts=60.0,
-        product="MIS",
-    )
-
-
-def _bare_mcx_desk(position: SimpleNamespace) -> "object":
-    from strategy.mcx_desk.desk import McxDirectionalDesk
-
-    desk = object.__new__(McxDirectionalDesk)
-    desk.positions = [position]
-    desk.paper_mode = True
-    desk.kite = None
-    desk.candle_builder = MagicMock()
-    desk.candle_builder.bars.return_value = pd.DataFrame()
-    desk.blackout = MagicMock()
-    desk.blackout.should_flatten_before_event.return_value = (False, "")
-    desk.risk = MagicMock()
-    desk.risk.evaluate_exit.return_value = SimpleNamespace(reason="LEG_SL")
-    desk.executor = MagicMock()
-    desk.risk_state = MagicMock()
-    desk._save_state = MagicMock()
-    desk.notifier = MagicMock()
-    desk._alert_missing_quote = MagicMock()
-    return desk
-
-
-def test_mcx_failed_exit_is_not_booked_as_closed():
-    """An EXIT_FAILED position must stay live and must not be recorded as a closed trade."""
-    pos = _mcx_position()
-
-    def failing_exit(p, quotes, reason, now):
-        p.status = "EXIT_FAILED"
-        p.exit_reason = f"{reason}:SHORT_EXIT_FAILED"
-        return p
-
-    desk = _bare_mcx_desk(pos)
-    desk.executor.exit_position.side_effect = failing_exit
-
-    desk._monitor_open_positions(SESSION_NOW, session_for(SESSION_NOW.date()))
-
-    desk.risk_state.record_trade_exit.assert_not_called()
-    assert pos.status == "EXIT_FAILED", "the position must remain in a retryable state"
-    desk._save_state.assert_called()
-
-
-def test_mcx_successful_exit_is_booked():
-    pos = _mcx_position()
-
-    def ok_exit(p, quotes, reason, now):
-        p.status = "CLOSED"
-        p.realized_pnl_inr = 1234.0
-        return p
-
-    desk = _bare_mcx_desk(pos)
-    desk.executor.exit_position.side_effect = ok_exit
-
-    desk._monitor_open_positions(SESSION_NOW, session_for(SESSION_NOW.date()))
-
-    desk.risk_state.record_trade_exit.assert_called_once_with(1234.0)
 
 
 # --------------------------------------------------------------------------- strangle desk
@@ -253,6 +111,7 @@ def test_strangle_scheduler_accepts_cli_flags():
     params = inspect.signature(StrangleDesk.run_scheduler).parameters
     assert "enforce_regime" in params
     assert "check_market_hours" in params
+    assert "skip_event_days" in params
     assert "regime" not in inspect.signature(StrangleDesk.run_scheduler).parameters
 
 
@@ -428,65 +287,6 @@ def test_orb_pending_entry_reverts_to_idle_when_broker_confirms_flat():
     assert desk.state["status"] == "IDLE"
 
 
-# --------------------------------------------------------------------------- MCX market data
-
-
-def _mcx_desk_for_bars(rows):
-    from strategy.mcx_desk.desk import McxDirectionalDesk
-
-    desk = object.__new__(McxDirectionalDesk)
-    desk.kite = MagicMock()
-    desk.kite.historical_data.return_value = rows
-    desk.candle_builder = MagicMock()
-    desk.candle_builder.bars.return_value = pd.DataFrame()
-    return desk
-
-
-def test_mcx_historical_bars_excludes_forming_bar():
-    from strategy.mcx_desk.desk import McxDirectionalDesk
-
-    now = datetime(2026, 11, 30, 19, 0, tzinfo=IST)
-    rows = [
-        {"date": datetime(2026, 11, 30, 18, 30, tzinfo=IST), "open": 1, "high": 2, "low": 0.5, "close": 1.5, "volume": 10},
-        {"date": datetime(2026, 11, 30, 18, 45, tzinfo=IST), "open": 1.5, "high": 3, "low": 1, "close": 2.5, "volume": 12},
-        {"date": datetime(2026, 11, 30, 19, 0, tzinfo=IST), "open": 2.5, "high": 3, "low": 2, "close": 2.8, "volume": 5},
-    ]
-    desk = _mcx_desk_for_bars(rows)
-
-    df = desk._historical_bars(123, "15m", now, 5)
-
-    assert len(df) == 2, "the 19:00 bar is still forming at 19:00 and must be dropped"
-    assert df["bar_end"].iloc[-1] == now
-    assert McxDirectionalDesk._realized_vol(pd.DataFrame({"close": [1.0, 2.0, 3.0]})) == 0.0
-
-
-def test_mcx_completed_bars_falls_back_to_historical_when_builder_empty():
-    now = datetime(2026, 11, 30, 19, 0, tzinfo=IST)
-    rows = [
-        {"date": datetime(2026, 11, 30, 18, 30, tzinfo=IST), "open": 1, "high": 2, "low": 0.5, "close": 1.5, "volume": 10},
-        {"date": datetime(2026, 11, 30, 18, 45, tzinfo=IST), "open": 1.5, "high": 3, "low": 1, "close": 2.5, "volume": 12},
-    ]
-    desk = _mcx_desk_for_bars(rows)
-
-    out = desk._completed_bars(123, "15m", now)
-
-    assert len(out) == 2
-    desk.kite.historical_data.assert_called_once()
-
-
-def test_mcx_atm_iv_returns_zero_without_chain():
-    from datetime import date
-
-    from strategy.mcx_desk.desk import McxDirectionalDesk
-
-    desk = object.__new__(McxDirectionalDesk)
-    desk.kite = MagicMock()
-    desk.instruments = MagicMock()
-    desk.instruments.options_for_expiry.return_value = []
-
-    assert desk._atm_iv("X", date(2026, 12, 15), 6000.0, 15) == 0.0
-
-
 def test_swing_zero_fill_complete_is_not_treated_as_filled(tmp_path):
     """A COMPLETE row with 0 filled qty must not be turned into a phantom position."""
     cfg = StockSwingConfig(state_file=str(tmp_path / "s.json"), universe_file=str(tmp_path / "u.json"), mode="LIVE")
@@ -498,74 +298,3 @@ def test_swing_zero_fill_complete_is_not_treated_as_filled(tmp_path):
     res = om.execute_sell("AAA", 100, 50.0)
 
     assert res["status"] == "FAILED"
-
-
-# --------------------------------------------------------------------------- LLM model wiring
-
-
-def _llm_response(text: str):
-    resp = MagicMock()
-    resp.text = text
-    return resp
-
-
-def _llm_client(mapping, error=ValueError):
-    """Client stub that answers only for the models in `mapping`, else raises."""
-    client = MagicMock()
-
-    def _generate(model=None, contents=None, config=None, **kwargs):
-        if model in mapping:
-            return mapping[model]
-        raise error(f"400 INVALID_ARGUMENT: unexpected model name format: {model}")
-
-    client.models.generate_content.side_effect = _generate
-    return client
-
-
-def test_llm_health_check_fails_when_configured_model_is_invalid():
-    """health_check must verify the configured model, not silently accept the fallback."""
-    from strategy.mcx_desk.llm_gateway import LlmGateway
-
-    gw = LlmGateway(api_key="k", model="Gemma-4-31B", client=_llm_client({}))
-
-    assert gw.health_check() is False
-
-
-def test_llm_health_check_passes_for_configured_model():
-    from strategy.mcx_desk.llm_gateway import LlmGateway
-
-    gw = LlmGateway(
-        api_key="k",
-        model="gemini-2.5-flash",
-        client=_llm_client({"gemini-2.5-flash": _llm_response("OK")}),
-    )
-
-    assert gw.health_check() is True
-    assert gw.last_served_model == "gemini-2.5-flash"
-
-
-def test_llm_fallback_is_recorded_and_logged(caplog):
-    """A fallback-served answer hides a misconfigured GEMINI_MODEL; it must be visible."""
-    import logging as _logging
-
-    from strategy.mcx_desk.llm_gateway import FALLBACK_MODEL, LlmGateway
-
-    good = (
-        '{"direction":"BULLISH","conviction":"HIGH","veto":false,"veto_reason":null,'
-        '"horizon_view":"INTRADAY","rationale":"ok"}'
-    )
-    gw = LlmGateway(
-        api_key="k",
-        model="Gemma-4-31B",
-        client=_llm_client({FALLBACK_MODEL: _llm_response(good)}),
-    )
-
-    with caplog.at_level(_logging.WARNING, logger="strategy.mcx_desk.llm_gateway"):
-        verdict = gw.evaluate(
-            "CRUDEOILM", "BULLISH", {"ltp": 6100.0, "atr_15m": 20.0}, ["news"], datetime.now(IST)
-        )
-
-    assert verdict.direction == "BULLISH"
-    assert verdict.error_code is None
-    assert gw.last_served_model == FALLBACK_MODEL
-    assert any("fallback" in r.getMessage().lower() for r in caplog.records)

@@ -86,63 +86,6 @@ services:
     # Live Production (2 Lots Starter, 09:45 ORB, 5m/15m RSI>50 Entry Only, 100 OTM, 50% SL, ADX>=18, No Width Cap, No Regime Lock; concurrent with Strangle):
     command: ["--live", "--lots", "2", "--orb-end", "09:45", "--poll", "5", "--otm-offset", "100", "--leg-sl-pct", "0.50", "--no-max-loss", "--min-adx", "18", "--max-orb-width-pct", "0", "--no-regime-filter", "--exit-time", "15:15"]
 
-  mcx-directional-desk:
-    build:
-      context: .
-      dockerfile: Dockerfile
-      target: stock-swing
-    container_name: mcx_directional_desk
-    image: ${DOCKER_USER:-sharadprsn}/mcx_directional_desk:latest
-    restart: unless-stopped
-    env_file:
-      - .env
-    environment:
-      - TZ=Asia/Kolkata
-      - PYTHONUNBUFFERED=1
-      - LOG_LEVEL=${LOG_LEVEL:-INFO}
-      - LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-5}
-      - MCX_MAX_LOTS=2
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "5"
-    volumes:
-      - ./data:/app/data
-      - ./logs:/app/logs
-      - ./.env:/app/.env
-    entrypoint: ["python", "scripts/run_mcx_desk.py"]
-    # PAPER mode by default (no --live): the desk still fetches real market data and records
-    # paper fills. Add --live only after MCX_LIVE_ENABLED=true AND check_live_gates() passes.
-    command: ["--loop", "--poll-interval", "10"]
-
-  mcx-watchdog:
-    build:
-      context: .
-      dockerfile: Dockerfile
-      target: stock-swing
-    container_name: mcx_watchdog
-    image: ${DOCKER_USER:-sharadprsn}/mcx_directional_desk:latest
-    restart: unless-stopped
-    env_file:
-      - .env
-    environment:
-      - TZ=Asia/Kolkata
-      - PYTHONUNBUFFERED=1
-      - LOG_LEVEL=${LOG_LEVEL:-INFO}
-      - LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-5}
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "10m"
-        max-file: "5"
-    volumes:
-      - ./data:/app/data
-      - ./logs:/app/logs
-      - ./.env:/app/.env
-    entrypoint: ["python", "scripts/run_mcx_desk.py"]
-    command: ["--watchdog", "--poll-interval", "10"]
-
 
 
 

@@ -54,7 +54,7 @@ def interprocess_auth_lock(
 ):
     """
     Acquires an atomic inter-process file lock across Windows and Linux.
-    Ensures that concurrent strategy processes (e.g. Strangle Desk, ORB Desk, MCX Desk, Stock Swing)
+    Ensures that concurrent strategy processes (e.g. Strangle Desk, ORB Desk, Stock Swing)
     do not fight over TOTP login or overwrite tokens.
     """
     lock_path = lock_path or LOCK_FILE

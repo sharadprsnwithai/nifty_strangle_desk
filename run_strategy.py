@@ -72,6 +72,8 @@ def run_strategy_cli(args=None) -> int:
     parser.add_argument("--regime-filter", dest="regime_filter", action="store_true", default=True, help="Enable 09:45 AM opening-range/ADX regime Filter (default: True)")
     parser.add_argument("--no-regime-filter", dest="regime_filter", action="store_false", help="Disable 09:45 AM opening-range/ADX regime Filter")
     parser.add_argument("--regime-file", type=str, default=None, help="Path to nifty regime JSON file (default: data/nifty_regime.json)")
+    parser.add_argument("--skip-event-days", dest="skip_event_days", action="store_true", default=True, help="Skip new entries on NIFTY Budget/Election/RBI MPC event days (default: True)")
+    parser.add_argument("--no-skip-event-days", dest="skip_event_days", action="store_false", help="Allow new entries on NIFTY event days")
 
     parsed = parser.parse_args(args)
     if parsed.no_sl:
@@ -184,7 +186,7 @@ def run_strategy_cli(args=None) -> int:
             "atr_multiplier": parsed.atr_multiplier,
             "target_price": parsed.target_price,
             "use_leg_sl": parsed.use_leg_sl,
-            "trail_to_cost": parsed.trail_to_cost
+            "trail_to_cost": parsed.trail_to_cost,
         }
 
         extra_time_kwargs = {"exit_time_str": parsed.exit_time} if parsed.exit_time != "15:15" else {}
@@ -196,6 +198,8 @@ def run_strategy_cli(args=None) -> int:
             extra_time_kwargs["max_adr14"] = parsed.max_adr14
         if not parsed.regime_filter:
             extra_time_kwargs["enforce_regime"] = False
+        if not parsed.skip_event_days:
+            extra_time_kwargs["skip_event_days"] = False
         if mode == "LIVE" and (parsed.dry_run or parsed.once):
             extra_time_kwargs["check_market_hours"] = True
 

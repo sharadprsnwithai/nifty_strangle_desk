@@ -17,6 +17,7 @@ if str(ROOT_DIR) not in sys.path:
 from strategy.backtest import get_weekly_expiry_for_date
 from strategy.costs import calculate_trade_costs
 from strategy.directional_orb_desk import compute_adx14, compute_mtf_rsi
+from strategy.event_calendar import event_day_name
 from strategy.options_model import black_76_price, compute_fractional_dte
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -96,8 +97,18 @@ def run_directional_orb_backtest(
     r: float = 0.065,
     expiry_weekday: int = 1,
     orb_start_time: time = time(9, 15),
+    min_orb_width_pct: float = 0.0,
+    regime_min_adx: float = 0.0,
+    intrabar_exits: bool = False,
+    skip_event_days: bool = False,
 ) -> Dict[str, Any]:
-    """Simulate intraday ORB + TWAP + EMA(9/21) directional option selling."""
+    """Simulate intraday ORB + TWAP + EMA(9/21) directional option selling.
+
+    min_orb_width_pct / regime_min_adx reproduce the live 09:45 regime gate
+    (opening range 0.60-0.65% and ADX(14) on the last opening bar >= 18).
+    intrabar_exits checks the stop with the bar's worst spot and the target with
+    its best spot (stop assumed first) instead of the bar close only.
+    """
     if orb_start_time >= orb_end_time:
         raise ValueError("Opening range start must precede its end")
     df = bars_df.copy()
@@ -116,6 +127,8 @@ def run_directional_orb_backtest(
     trades: List[Dict[str, Any]] = []
 
     for t_date, day_df in df.groupby("trade_date", sort=True):
+        if skip_event_days and event_day_name(t_date):
+            continue
         day_df = day_df.sort_values("dt").copy()
         day_df["twap"] = day_df["tp"].expanding().mean()
 
@@ -126,9 +139,13 @@ def run_directional_orb_backtest(
         orb_high = float(orb_bars["high"].max())
         orb_low = float(orb_bars["low"].min())
         orb_open = float(orb_bars.iloc[0]["open"])
-        if max_orb_width_pct > 0 and orb_open > 0:
-            if ((orb_high - orb_low) / orb_open) * 100.0 > max_orb_width_pct:
-                continue
+        orb_width_pct = ((orb_high - orb_low) / orb_open) * 100.0 if orb_open > 0 else 0.0
+        if max_orb_width_pct > 0 and orb_width_pct > max_orb_width_pct:
+            continue
+        if min_orb_width_pct > 0 and orb_width_pct < min_orb_width_pct:
+            continue
+        if regime_min_adx > 0 and float(orb_bars.iloc[-1]["adx14"]) < regime_min_adx:
+            continue
 
         target_expiry, is_zero_dte = get_weekly_expiry_for_date(t_date, expiry_weekday=expiry_weekday)
 
@@ -204,6 +221,37 @@ def run_directional_orb_backtest(
                 if hedge_width > 0
                 else 0.0
             )
+            sl_trigger_px = short_entry_px if trailed_to_cost else short_entry_px * (1.0 + leg_sl_pct)
+            target_px = short_entry_px * (1.0 - target_decay_pct)
+
+            if intrabar_exits and bar_t < exit_cutoff_time:
+                worst_spot = float(row["low"]) if opt_type == "PE" else float(row["high"])
+                best_spot = float(row["high"]) if opt_type == "PE" else float(row["low"])
+                worst_px = black_76_price(worst_spot, short_strike, dte, bar_iv, r, opt_type)
+                best_px = black_76_price(best_spot, short_strike, dte, bar_iv, r, opt_type)
+                open_px = black_76_price(float(row["open"]), short_strike, dte, bar_iv, r, opt_type)
+                intrabar_reason = ""
+                if worst_px >= sl_trigger_px:  # stop assumed before target inside one bar
+                    intrabar_reason = "COST_TRAIL_SL" if trailed_to_cost else "LEG_SL"
+                    fill_px = max(open_px, sl_trigger_px)  # a gap through the stop fills at the open
+                elif best_px <= target_px:
+                    intrabar_reason = "TARGET_DECAY"
+                    fill_px = min(open_px, target_px)
+                if intrabar_reason:
+                    exit_reason, exit_dt = intrabar_reason, bar_dt
+                    short_exit_px = fill_px
+                    hedge_exit_px = cur_hedge_px
+                    break
+                if not trailed_to_cost and best_px <= short_entry_px * (1.0 - trail_to_cost_decay_pct):
+                    trailed_to_cost = True
+                if max_loss_rs > 0 and ((short_entry_px - cur_short_px) * qty <= -abs(max_loss_rs)):
+                    exit_reason = "MAX_LOSS_CAP"
+                elif use_ema_exit and ((direction == "BULL" and close < ema21) or (direction == "BEAR" and close > ema21)):
+                    exit_reason = "EMA21_REVERSAL"
+                if exit_reason:
+                    exit_dt, short_exit_px, hedge_exit_px = bar_dt, cur_short_px, cur_hedge_px
+                    break
+                continue
 
             # Trail SL to cost once short leg decays by trail_to_cost_decay_pct
             if not trailed_to_cost and cur_short_px <= short_entry_px * (1.0 - trail_to_cost_decay_pct):

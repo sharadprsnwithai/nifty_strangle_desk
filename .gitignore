@@ -21,4 +21,5 @@ data/*.txt
 *.lock
 data/*.lock
 data/nifty_paper_study/
+data/orb_research/
 data/stop_diagnostics.jsonl

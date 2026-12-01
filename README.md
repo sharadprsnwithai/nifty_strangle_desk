@@ -3,37 +3,37 @@ A production-grade algorithmic trading platform connected to the Zerodha Kite Co
 ---
 ## Architecture Overview
 ```
-                                      +---------------------------------------------+
-                                      |        Zerodha Kite Connect API Gateway     |
-                                      +---------------------------------------------+
-                                                             ^
-                                                             | (Zero-Hit Off-Market Guard)
-     +--------------------------------------------+--------------------------------------------+
-     |                                            |                                            |
-+---------------------+ +---------------------+ +---------------------+ +---------------------+ +---------------------+
-|        DESK 1       | |        DESK 2       | |        DESK 3       | |        DESK 4       | |     MCX WATCHDOG    |
-|    NIFTY Strangle   | |   NSE Stock Swing   | |    NIFTY 30m ORB    | |   MCX Commodities   | |    Dedicated Risk   |
-|   (Option Selling)  | |      (Cash CNC)     | | (Directional Sell)  | |  (Credit Spreads)   | |    (Auto-Flatten)   |
-+---------------------+ +---------------------+ +---------------------+ +---------------------+ +---------------------+
-| • Dynamic ATR OTM   | | • Footprint Vol Acc | | • 30m ORB (09:45)   | | • SILVERMIC / CRUDE | | • 10s Loop Poll     |
-| • Morning Filter    | | • 2.0% Risk / Slot  | | • 100 OTM Naked     | | • Breakout & Regimes| | • Hard Max-Loss Cap |
-| • Single-Leg Exit   | | • 3 Concurrent Slots| | • 50% SL / Trailing | | • 50% SL + BE Trail | | • Panic Cancel Orders|
-| • 10k Portfolio Cap | | • 15:20 Daily Rebal | | • ADX & Width Filter| | • Bounded-Limit Ret | | • Closes Live & St  |
-| • 15:15 EOD Exit    | | • Zero Margin Risk  | | • 15:15 EOD Exit    | | • Isolated State    | | • Instant TG Alert  |
-+---------------------+ +---------------------+ +---------------------+ +---------------------+ +---------------------+
-     |                                            |                                            |
-     +--------------------------------------------+--------------------------------------------+
-                                                  |
-                           +---------------------------------------------+
-                           |         Shared Core Infrastructure          |
-                           +---------------------------------------------+
-                           | • Headless RFC 6238 TOTP 2FA Authentication |
-                           | • Atomic Inter-Process Lock (.env Sync)     |
-                           | • NSE & MCX Calendars + Cutoff Guards       |
-                           | • Real-Time Rich HTML Telegram Notifier     |
-                           | • Atomic Crash-Resilient State Persistence  |
-                           | • Full Pytest Unit & Regression Suite       |
-                           +---------------------------------------------+
+              +---------------------------------------------+
+              |        Zerodha Kite Connect API Gateway     |
+              +---------------------------------------------+
+                                     ^
+                                     | (Zero-Hit Off-Market Guard)
+           +-------------------------+-------------------------+
+           |                         |                         |
++---------------------+   +---------------------+   +---------------------+
+|        DESK 1       |   |        DESK 2       |   |        DESK 3       |
+|    NIFTY Strangle   |   |   NSE Stock Swing   |   |    NIFTY 30m ORB    |
+|   (Option Selling)  |   |      (Cash CNC)     |   | (Directional Sell)  |
++---------------------+   +---------------------+   +---------------------+
+| • Dynamic ATR OTM   |   | • Footprint Vol Acc |   | • 30m ORB (09:45)   |
+| • Morning Filter    | | • 2.0% Risk / Slot  |   | • 100 OTM Naked     |
+| • Single-Leg Exit   |   | • 3 Concurrent Slots|   | • 50% SL / Trailing |
+| • 10k Portfolio Cap |   | • 15:20 Daily Rebal |   | • ADX & Width Filter|
+| • 15:15 EOD Exit    |   | • Zero Margin Risk  |   | • 15:15 EOD Exit    |
++---------------------+   +---------------------+   +---------------------+
+           |                         |                         |
+           +-------------------------+-------------------------+
+                                     |
+              +---------------------------------------------+
+              |         Shared Core Infrastructure          |
+              +---------------------------------------------+
+              | • Headless RFC 6238 TOTP 2FA Authentication |
+              | • Atomic Inter-Process Lock (.env Sync)     |
+              | • NSE Calendar & Market Cutoff Guards       |
+              | • Real-Time Rich HTML Telegram Notifier     |
+              | • Atomic Crash-Resilient State Persistence  |
+              | • Full Pytest Unit & Regression Suite       |
+              +---------------------------------------------+
 ```
 ---
 ## Features
@@ -52,13 +52,7 @@ A production-grade algorithmic trading platform connected to the Zerodha Kite Co
 - **Directional Breakout + Trend Filters**: Evaluates completed 5-minute NIFTY 50 bars after the `09:15–09:44` 30-minute ORB (`ORB High`/`ORB Low`) aligned with intraday `TWAP`, `EMA(9/21)`, `5m ADX(14) >= 20`, and `ORB Width <= 0.65%`.
 - **100 OTM Naked Execution**: Sells `ATM - 100 PE` on bullish breakouts or `ATM + 100 CE` on bearish breakdowns (auto-rolling 0-DTE to next week), sized at 5 lots (`₹10L` capital).
 - **Risk Management & Verification**: `50%` SL with `30%` decay cost-trailing, `75%` target decay, `15:15 IST` EOD exit, `OrderManager` fill verification with `MARKET` escalation, 60s `LIVE` broker reconciliation, and isolated `PAPER`/`LIVE` state files.
-### 4. Desk 4: MCX Commodities Directional Option Selling Desk & Watchdog
-- **Commodity Credit Spreads**: Sells directional Bear-Call or Bull-Put credit spreads on MCX SILVERMIC and CRUDEOIL options.
-- **Trend & Regime Analysis**: Trades 15m/30m directional breakouts filtered by regime detection (Rule-based ADX/EMA alignment & optional Gemini LLM regime scoring).
-- **Hardened Execution**: Uses McxOrderManager with bounded-limit retry ladders to safely navigate commodity option illiquidity and bid-ask slippage.
-- **Independent Risk Watchdog (mcx_watchdog)**: Standalone daemon monitoring open positions every 10s. If portfolio loss breaches the threshold, it cancels working orders, flattens open broker positions via Kite, updates local state, and fires high-priority Telegram alerts.
-- CLI runner: python scripts/run_mcx_desk.py --loop and python scripts/run_mcx_desk.py --watchdog.
-### 5. Zero-Hit Off-Market Safety & Auth Core
+### 4. Zero-Hit Off-Market Safety & Auth Core
 - **Zero Kite API Hits Off-Market**: NSE desks verify `is_market_open()` (`09:15–15:30 IST` + `NSE_HOLIDAYS_2026` + fixed national closures) before hitting broker endpoints on holidays/weekends.
 - **Automated Headless TOTP & Cross-Container Sync**: Daily login via `pyotp` RFC 6238 with proactive token validation (`08:00 AM` NSE) that adopts already-fresh `.env` tokens from peer containers before forcing a new login.
 - **Atomic Inter-Process Lock**: File-locking (`data/.kite_auth.lock`) and per-desk `RLock` retries ensure concurrent containers (`strangle-desk`, `etf-swing-desk`, `directional-orb-desk`) never invalidate each other's active sessions.
@@ -145,36 +139,12 @@ uv run python scripts/backtest_directional_orb.py --fetch-kite --use-vix --days 
 
 ---
 
-### 5. Desk 4: MCX Commodities Directional Option Selling Desk & Watchdog
-```bash
-# Run MCX Desk continuous loop (Paper mode)
-uv run python scripts/run_mcx_desk.py --loop --poll-interval 10
-
-# Run MCX Risk Watchdog daemon
-uv run python scripts/run_mcx_desk.py --watchdog --poll-interval 10
-
-# Probe MCX commodity option chains and spreads
-uv run python scripts/mcx_probe.py
-
-# Run MCX historical backtests
-uv run python scripts/mcx_backtest.py
-```
-
----
-
 ## Docker & Container Deployment
 The platform is fully containerized using Docker and Docker Compose with `Asia/Kolkata` timezone pre-configured.
 ### Multi-Desk `docker-compose.yml` Services:
 - `strangle-desk`: NIFTY Adaptive Short Strangle Desk (2 Lots Live, ₹10k max loss cap, 15:15 EOD).
 - `stock-swing-desk`: NSE Stock Swing Desk (Live ₹10 Lakhs, 3 slots, 15:20 daily loop).
 - `directional-orb-desk`: NIFTY 30m ORB Directional Option Selling Desk (2 Lots Live, 100 OTM, 50% SL).
-- `mcx-directional-desk`: MCX Commodities Directional Option Desk (SILVERMIC/CRUDEOIL loop).
-- `mcx-watchdog`: Standalone MCX Risk Watchdog (10s polling, auto-flattening on max-loss breach).
-
-> **MCX mode note:** both MCX services run in **PAPER** mode by default (the compose
-> command has no `--live`). To go live you must pass `--live`, set `MCX_LIVE_ENABLED=true`,
-> and satisfy `check_live_gates()` (preflight, static-IP/test-order, IV warm-up, ≥50 paper
-> trades with positive expectancy). The desk fetches real market data in both modes.
 
 ```bash
 # Start all desks in the background
@@ -187,8 +157,6 @@ docker compose build
 docker compose logs -f strangle-desk
 docker compose logs -f stock-swing-desk
 docker compose logs -f directional-orb-desk
-docker compose logs -f mcx-directional-desk
-docker compose logs -f mcx-watchdog
 
 # Stop all desks
 docker compose down
@@ -206,11 +174,10 @@ uv run pytest
 
 ### Coverage Highlights:
 - **Authentication & Concurrency**: Headless TOTP generation, token validation, atomic `.env.tmp` updates, `interprocess_auth_lock`, and thread-safe `RLock` retries.
-- **Market Hours & Holidays**: NSE/MCX exchange calendars, fixed cross-year national holidays, weekends, and zero-hit off-market guards.
+- **Market Hours & Holidays**: NSE exchange calendar, fixed cross-year national holidays, weekends, and zero-hit off-market guards.
 - **NIFTY Adaptive Strangle**: Shifted prior-day ATR strike selection, freeze-limit slicing & partial rollback cancellation, partial-fill exit escalation, `SINGLE_LEG_10K_EXIT` anti-cascade, and broker reconciliation.
 - **NIFTY 30m ORB Directional**: Completed-5m-bar guard, `ADX(14) >= 20` & `ORB <= 0.65%` filters, fill verification, and 60s `LIVE` broker reconciliation.
 - **NSE Stock Swing Desk**: FP-ALL footprint momentum scoring, trailing stops, and daily 15:20 CNC rebalance.
-- **MCX Commodities Desk & Watchdog**: Credit spread entry/exit, `McxOrderManager` bounded-limit retry ladder, corrupt state protection, and standalone watchdog emergency liquidation.
 
 ---
 
@@ -229,35 +196,24 @@ uv run pytest
 │   ├── backtest.py                # NIFTY 5-minute Strangle simulator
 │   ├── costs.py                   # NSE F&O statutory taxes & slippage
 │   ├── directional_orb_desk.py    # NIFTY 30m ORB Directional Option Desk
-│   ├── holidays.py                # NSE & MCX calendars & market hours guard
+│   ├── holidays.py                # NSE calendar & market hours guard
 │   ├── nifty_regime.py            # LLM & rule-based market regime detector
 │   ├── logger.py                  # Rotating file loggers
 │   ├── option_chain.py            # NIFTY ATR/PRICE OTM strike discovery
 │   ├── options_model.py           # Black-76 & fractional DTE pricing
 │   ├── order_manager.py           # NSE execution & freeze-limit slicing
 │   ├── strangle_desk.py           # NIFTY lifecycle, trailing & reconcile
-│   ├── stock_swing/               # NSE Stock Swing Trading Desk (Cash CNC)
-│   │   ├── config.py
-│   │   ├── desk.py
-│   │   ├── order_manager.py
-│   │   └── scanner.py
-│   └── mcx_desk/                  # MCX Commodities Directional Option Desk
-│       ├── desk.py                # Commodity desk lifecycle & state machine
-│       ├── executor.py            # Entry/exit spread execution engine
-│       ├── order_manager.py       # McxOrderManager with limit retry ladder
-│       ├── signal.py              # Commodity directional signal generators
-│       ├── types.py               # Signal, position, and order models
-│       └── watchdog.py            # Standalone risk and max-loss watchdog
+│   └── stock_swing/               # NSE Stock Swing Trading Desk (Cash CNC)
+│       ├── config.py
+│       ├── desk.py
+│       ├── order_manager.py
+│       └── scanner.py
 ├── scripts/                       # Runners, backtesters, and utilities
 │   ├── run_directional_orb_desk.py
 │   ├── run_stock_swing_desk.py
-│   ├── run_mcx_desk.py
 │   ├── run_nifty_regime.py
-│   ├── mcx_probe.py
-│   ├── mcx_backtest.py
 │   └── backtest_nifty_3y.py
 ├── tests/                         # Pytest test suite
-│   ├── mcx_desk/                  # Full MCX desk & watchdog unit tests
 │   ├── test_directional_orb_desk.py
 │   ├── test_stock_swing.py
 │   └── ...

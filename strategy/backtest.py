@@ -4,6 +4,7 @@ from typing import Dict, Any, List, Tuple, Optional
 import pandas as pd
 from strategy.options_model import compute_fractional_dte, black_76_price
 from strategy.costs import calculate_trade_costs
+from strategy.event_calendar import event_day_name
 
 logger = logging.getLogger("strategy.backtest")
 
@@ -107,11 +108,17 @@ def run_backtest_simulation(
     morning_filter_threshold_pct: float = 0.60,
     use_atr_strikes: bool = False,
     atr_multiplier: float = 1.25,
-    target_price: float = 30.0
+    target_price: float = 30.0,
+    per_bar_iv: bool = False,
+    skip_event_days: bool = False,
 ) -> Dict[str, Any]:
     """
     Runs day-by-day historical simulation of the 10:00 AM short strangle.
     Defaults to Adaptive model (1.25x ATR Strikes + Morning Range Trend Filter).
+
+    per_bar_iv=True reprices every 5m bar with that bar's India VIX (the "vix"
+    column) instead of holding the day's opening VIX constant, so intraday IV
+    spikes show up in stop-losses and exits.
     """
     df = bars_df.copy()
     if df.empty:
@@ -150,7 +157,15 @@ def run_backtest_simulation(
     daily_atr = calculate_daily_atr(df, period=14) if use_atr_strikes else None
     default_iv = iv
 
+    def bar_iv(bar: Any, fallback: float) -> float:
+        if not per_bar_iv or "vix" not in bar:
+            return fallback
+        v = bar["vix"]
+        return float(v) / 100.0 if pd.notna(v) and float(v) > 0 else fallback
+
     for t_date in trade_dates:
+        if skip_event_days and event_day_name(t_date):
+            continue
         day_df = df[df["trade_date"] == t_date].sort_values("dt")
         if "vix" in day_df.columns and not day_df.empty:
             v_val = day_df["vix"].iloc[0]
@@ -182,6 +197,7 @@ def run_backtest_simulation(
         entry_bar = entry_bars.iloc[0]
         entry_dt = entry_bar["dt"]
         spot_10am = float(entry_bar["open"])
+        iv = bar_iv(entry_bar, iv)
 
         target_expiry, is_0dte = get_weekly_expiry_for_date(t_date, expiry_weekday=expiry_weekday)
         entry_dte = compute_fractional_dte(target_expiry, entry_dt)
@@ -228,6 +244,7 @@ def run_backtest_simulation(
         for _, bar in intraday_bars.iterrows():
             curr_dt = bar["dt"]
             curr_dte = compute_fractional_dte(target_expiry, curr_dt)
+            iv = bar_iv(bar, iv)
             bar_high_spot = float(bar["high"])
             bar_low_spot = float(bar["low"])
             bar_close_spot = float(bar["close"])
@@ -425,6 +442,8 @@ def run_backtest_simulation(
                 break
 
         # If still active at cutoff time (14:45), exit at market price
+        if ce_active or pe_active:
+            iv = bar_iv(intraday_bars.iloc[-1] if not intraday_bars.empty else entry_bar, iv)
         if ce_active:
             exit_bar = intraday_bars.iloc[-1] if not intraday_bars.empty else entry_bar
             curr_dte = compute_fractional_dte(target_expiry, exit_bar["dt"])

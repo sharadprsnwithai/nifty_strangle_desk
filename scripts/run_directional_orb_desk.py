@@ -32,7 +32,7 @@ def _parse_hhmm(val: str) -> time:
     return time(h, m)
 
 
-def main(args=None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="NIFTY 30m ORB Directional Option Selling Desk (100 OTM Naked, 50% SL)")
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--live", action="store_true", help="Execute real LIVE orders via Kite Connect")
@@ -53,9 +53,18 @@ def main(args=None) -> int:
     parser.add_argument("--no-rsi-filter", dest="rsi_filter", action="store_false")
     parser.add_argument("--rsi-exit", dest="rsi_exit", action="store_true", default=False, help="Exit when 5m RSI crosses against 15m RSI (default: False)")
     parser.add_argument("--no-rsi-exit", dest="rsi_exit", action="store_false")
-    parser.add_argument("--regime-filter", dest="regime_filter", action="store_true", default=True, help="Enforce 09:45 opening-range/ADX regime filter (default: True)")
-    parser.add_argument("--no-regime-filter", dest="regime_filter", action="store_false")
+    # The 09:45 regime gate only allowed trades when the opening range was 0.60-0.65% wide
+    # (with the desk's own 0.65% cap). A 3y walk-forward backtest showed it cut the desk to
+    # ~10 trades a year with a worse return/drawdown, so it is now opt-in.
+    parser.add_argument("--regime-filter", dest="regime_filter", action="store_true", default=False,
+                        help="Enforce the 09:45 opening-range/ADX regime gate (default: off)")
+    parser.add_argument("--no-regime-filter", dest="regime_filter", action="store_false",
+                        help="Do not enforce the 09:45 regime gate (default)")
     parser.add_argument("--regime-file", type=str, default="data/nifty_regime.json", help="Path to nifty regime JSON file")
+    parser.add_argument("--skip-event-days", dest="skip_event_days", action="store_true", default=True,
+                        help="Skip new entries on NIFTY Budget/Election/RBI MPC event days (default: True)")
+    parser.add_argument("--no-skip-event-days", dest="skip_event_days", action="store_false",
+                        help="Allow new entries on NIFTY event days")
     parser.add_argument("--candle-buffer", type=int, default=5, help="Seconds buffer after 5m candle close (default: 5)")
     parser.add_argument("--orb-buffer", type=int, default=5, help="Seconds buffer after ORB window ends (default: 5)")
     parser.add_argument("--order-type", choices=["LIMIT", "MARKET"], default="LIMIT")
@@ -67,8 +76,11 @@ def main(args=None) -> int:
     parser.add_argument("--log-level", choices=["DEBUG", "INFO", "WARNING", "ERROR"], default=os.getenv("LOG_LEVEL", "INFO"))
     parser.add_argument("--log-dir", type=str, default=os.getenv("LOG_DIR", "logs"))
     parser.add_argument("--state-file", type=str, default=None)
+    return parser
 
-    parsed = parser.parse_args(args)
+
+def main(args=None) -> int:
+    parsed = build_parser().parse_args(args)
     setup_logging(log_dir=parsed.log_dir, log_level=parsed.log_level, log_filename="orb_desk.log")
 
     mode = "LIVE" if parsed.live else "PAPER"
@@ -123,6 +135,7 @@ def main(args=None) -> int:
         enforce_regime=parsed.regime_filter,
         candle_buffer_sec=parsed.candle_buffer,
         orb_buffer_sec=parsed.orb_buffer,
+        skip_event_days=parsed.skip_event_days,
     )
 
     logger.info(

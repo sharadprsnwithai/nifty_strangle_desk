@@ -12,6 +12,7 @@ import pandas as pd
 
 from kite.client import ensure_kite_session, is_token_error
 from notifications.telegram import TelegramNotifier
+from strategy.event_calendar import DEFAULT_EVENT_FILE, event_day_name
 from strategy.holidays import is_market_open
 from strategy.ledger import append_trade_ledger, observe_premium, record_exit_diagnostic
 from strategy.option_chain import NIFTY_INDEX_TOKEN, resolve_target_expiry, get_active_strangle_symbols
@@ -114,6 +115,7 @@ class DirectionalOrbDesk:
         lot_size: int = DEFAULT_LOT_SIZE,
         regime_classifier: Optional[Any] = None,
         regime_file: Optional[Path | str] = None,
+        event_file: Optional[Path | str] = None,
     ):
         self.order_manager = order_manager
         self.mode = order_manager.mode
@@ -133,6 +135,7 @@ class DirectionalOrbDesk:
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
         self.regime_file = Path(regime_file) if regime_file is not None else (self.state_file.parent / "nifty_regime.json")
         self.regime_classifier = regime_classifier
+        self.event_file = Path(event_file) if event_file is not None else DEFAULT_EVENT_FILE
         self.state: Dict[str, Any] = self._load_or_init_state()
 
     def _empty_state(self, today_str: str) -> Dict[str, Any]:
@@ -845,6 +848,7 @@ class DirectionalOrbDesk:
         enforce_regime: bool = True,
         orb_buffer_sec: int = 0,
         candle_buffer_sec: int = 0,
+        skip_event_days: bool = True,
     ) -> str:
         """Run one monitoring/execution cycle. Returns current state status."""
         now_dt = now_dt or datetime.now()
@@ -870,10 +874,27 @@ class DirectionalOrbDesk:
                 self.save_state()
                 return "IDLE"
 
-        if status == "CLOSED":
-            return "CLOSED"
+        if status in ("CLOSED", "SKIPPED_EVENT_DAY"):
+            return status
 
         if status == "IDLE":
+            if skip_event_days:
+                event_name = event_day_name(now_dt.date(), extra_file=self.event_file)
+                if event_name:
+                    import html
+                    logger.warning("[ORB] NIFTY event day (%s). Skipping new entries today.", event_name)
+                    self._notify(
+                        f"🛡️ <b>[ORB Skipped - Event Day]</b>\n"
+                        f"Event: <b>{html.escape(event_name)}</b>\n"
+                        f"Standing aside from new NIFTY ORB entries today."
+                    )
+                    self.state.update({
+                        "status": "SKIPPED_EVENT_DAY",
+                        "exit_reason": f"EVENT_DAY: {event_name}",
+                    })
+                    self.save_state()
+                    return "SKIPPED_EVENT_DAY"
+
             if orb_buffer_sec > 0:
                 orb_effective_dt = datetime.combine(now_dt.date(), orb_end_time) + timedelta(seconds=orb_buffer_sec)
                 if now_dt < orb_effective_dt:
@@ -1042,7 +1063,7 @@ class DirectionalOrbDesk:
 
             try:
                 status = self.step(kite=kite, instruments=instruments, now_dt=now_dt, **step_kwargs)
-                if status == "CLOSED":
+                if status in ("CLOSED", "SKIPPED_EVENT_DAY"):
                     py_time.sleep(60)
                     continue
             except Exception as e:

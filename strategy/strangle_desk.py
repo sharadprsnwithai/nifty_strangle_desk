@@ -17,6 +17,7 @@ from strategy.option_chain import (
     get_active_orb_symbols,
 )
 from strategy.holidays import is_trading_holiday
+from strategy.event_calendar import DEFAULT_EVENT_FILE, event_day_name
 from strategy.ledger import append_trade_ledger, observe_premium, record_exit_diagnostic
 from notifications.telegram import TelegramNotifier
 
@@ -47,6 +48,7 @@ class StrangleDesk:
         notifier: Optional[TelegramNotifier] = None,
         regime_file: Optional[Path | str] = None,
         regime_classifier: Optional[Any] = None,
+        event_file: Optional[Path | str] = None,
     ):
         self.order_manager = order_manager
         om_mode = getattr(order_manager, "mode", "LIVE") if order_manager is not None else "LIVE"
@@ -54,6 +56,7 @@ class StrangleDesk:
         self.notifier = notifier
         self.regime_file = Path(regime_file) if regime_file is not None else (self.state_file.parent / "nifty_regime.json")
         self.regime_classifier = regime_classifier
+        self.event_file = Path(event_file) if event_file is not None else DEFAULT_EVENT_FILE
         self.state: Optional[Dict[str, Any]] = None
 
     def get_regime(self, kite: Any = None, now_dt: Optional[datetime] = None) -> Optional[str]:
@@ -821,7 +824,10 @@ class StrangleDesk:
                 return state
 
             # 2. No active trade locally: check if broker has open short strangle positions
-            if state is None or state.get("date") != today_str or state.get("status") not in ("OPEN", "COMPLETED", "ABORTED", "SKIPPED_TREND_DAY"):
+            if state is None or state.get("date") != today_str or (
+                state.get("status") not in ("OPEN", "COMPLETED", "ABORTED")
+                and not str(state.get("status", "")).startswith("SKIPPED_")
+            ):
                 # Short-circuit: If broker has no short NFO positions at all, avoid fetching instruments
                 has_candidate_positions = any(
                     p.get("exchange") == "NFO" and int(p.get("quantity", 0)) < 0
@@ -1111,6 +1117,7 @@ class StrangleDesk:
         exit_time_str: str = "15:15",
         max_adr14: float = 0.0,
         enforce_regime: bool = True,
+        skip_event_days: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """
         Executes and monitors the 10:00 AM Short Strangle intraday session.
@@ -1154,7 +1161,7 @@ class StrangleDesk:
                 logger.info("Existing state from prior date (%s != %s). Initializing fresh session.", state.get("date"), today_str)
                 self.clear_state()
                 state = None
-            elif state.get("status") in ("COMPLETED", "SKIPPED_TREND_DAY"):
+            elif state.get("status") == "COMPLETED" or str(state.get("status", "")).startswith("SKIPPED_"):
                 logger.info("Session for today (%s) is already %s.", today_str, state.get("status"))
                 return state
             # NOTE: an ABORTED session is deliberately NOT short-circuited here. An aborted
@@ -1180,6 +1187,28 @@ class StrangleDesk:
             return state
 
         if state is None:
+            if skip_event_days and not dry_run and underlying == "NIFTY":
+                event_name = event_day_name(datetime.now().date(), extra_file=self.event_file)
+                if event_name:
+                    err_msg = f"NIFTY event day ({event_name}). Skipping Strangle Desk new entry today."
+                    logger.warning(err_msg)
+                    if self.notifier:
+                        import html
+                        self.notifier.send_message(
+                            f"🛡️ <b>[Strangle Skipped - Event Day]</b>\n"
+                            f"Event: <b>{html.escape(event_name)}</b>\n"
+                            f"Standing aside from new NIFTY strangle entries today."
+                        )
+                    skipped_state = {
+                        "status": "SKIPPED_EVENT_DAY",
+                        "reason": err_msg,
+                        "date": today_str,
+                        "underlying": underlying,
+                        "event_name": event_name,
+                    }
+                    self.save_state(skipped_state)
+                    return skipped_state
+
             if kite is None:
                 raise ValueError("KiteConnect instance required to discover strikes and fetch live quotes.")
 
@@ -2047,6 +2076,7 @@ class StrangleDesk:
         max_adr14: float = 0.0,
         check_market_hours: bool = False,
         enforce_regime: bool = True,
+        skip_event_days: bool = True,
     ) -> None:
         """
         Runs the automated daily daemon scheduler for the 10:00 AM Short Strangle Desk.
@@ -2183,18 +2213,22 @@ class StrangleDesk:
                         max_adr14=max_adr14,
                         check_market_hours=check_market_hours,
                         enforce_regime=enforce_regime,
+                        skip_event_days=skip_event_days,
                     )
                 except Exception as e:
                     logger.exception("Error during active strangle session: %s", e)
                 time.sleep(idle_sleep_seconds)
                 continue
 
-            # 2. If today's session is already completed or skipped by the morning filter,
+            # 2. If today's session is already completed or skipped by a pre-entry gate,
             #    wait for the next trading day.
             #    NOTE: ABORTED is deliberately excluded. An aborted entry can still hold a
             #    filled leg, so it must reach the broker reconciliation in step 4, which
             #    re-adopts any residual short for management instead of abandoning it.
-            if state is not None and state.get("date") == today_str and state.get("status") in ("COMPLETED", "SKIPPED_TREND_DAY"):
+            if state is not None and state.get("date") == today_str and (
+                state.get("status") == "COMPLETED"
+                or str(state.get("status", "")).startswith("SKIPPED_")
+            ):
                 phase_key = f"DONE:{today_str}:{state.get('status')}"
                 if last_phase_logged != phase_key:
                     logger.info("Today's session (%s) is %s. Waiting for next trading day.", today_str, state.get("status"))
@@ -2269,8 +2303,12 @@ class StrangleDesk:
                         max_adr14=max_adr14,
                         check_market_hours=check_market_hours,
                         enforce_regime=enforce_regime,
+                        skip_event_days=skip_event_days,
                     )
-                    if isinstance(session_res, dict) and session_res.get("status") in ("ABORTED", "COMPLETED", "SKIPPED_TREND_DAY"):
+                    if isinstance(session_res, dict) and (
+                        session_res.get("status") in ("ABORTED", "COMPLETED")
+                        or str(session_res.get("status", "")).startswith("SKIPPED_")
+                    ):
                         logger.info("Strangle session returned %s. Pausing before next scheduler cycle.", session_res.get("status"))
                 except Exception as e:
                     logger.exception("Error during 10:00 AM strangle session: %s", e)
