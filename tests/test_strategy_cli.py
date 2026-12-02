@@ -42,11 +42,15 @@ def test_run_backtest_cli_handles_error():
         assert exit_code == 1
 
 
-def test_load_historical_nifty_data_filter_days():
+def test_load_historical_nifty_data_filter_days(tmp_path, monkeypatch):
     # Create 30 days of dummy data
     base = datetime(2026, 11, 2, 10, 0)
     dates = [base - timedelta(days=i) for i in range(30)]
     df = pd.DataFrame([{"timestamps": d, "open": 24000.0, "high": 24010.0, "low": 23990.0, "close": 24000.0} for d in dates])
+
+    dummy_cache = tmp_path / "nifty_5m_cache.parquet"
+    dummy_cache.touch()
+    monkeypatch.setenv("HISTORICAL_CACHE_PATH", str(dummy_cache))
 
     with patch("run_backtest.pd.read_parquet", return_value=df):
         loaded_df = load_historical_nifty_data(days=5)
