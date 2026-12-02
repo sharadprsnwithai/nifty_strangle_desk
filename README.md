@@ -52,7 +52,11 @@ A production-grade algorithmic trading platform connected to the Zerodha Kite Co
 - **Directional Breakout + Trend Filters**: Evaluates completed 5-minute NIFTY 50 bars after the `09:15–09:44` 30-minute ORB (`ORB High`/`ORB Low`) aligned with intraday `TWAP`, `EMA(9/21)`, `5m ADX(14) >= 20`, and `ORB Width <= 0.65%`.
 - **100 OTM Naked Execution**: Sells `ATM - 100 PE` on bullish breakouts or `ATM + 100 CE` on bearish breakdowns (auto-rolling 0-DTE to next week), sized at 5 lots (`₹10L` capital).
 - **Risk Management & Verification**: `50%` SL with `30%` decay cost-trailing, `75%` target decay, `15:15 IST` EOD exit, `OrderManager` fill verification with `MARKET` escalation, 60s `LIVE` broker reconciliation, and isolated `PAPER`/`LIVE` state files.
-### 4. Zero-Hit Off-Market Safety & Auth Core
+### 4. Desk 4: MCX Gold Mini (`GOLDM`) Trend Credit Spread Desk
+- **Trend-Aligned Credit Spreads (`NRML`)**: Uses daily `GOLDM` futures `Close / EMA(20) / EMA(50)` + `ATR(14)` to sell `1.25 × ATR` OTM Bull Put or Bear Call spreads (`₹1,500` protective wing) during `18:30–22:30 IST` on `10–25 DTE` options.
+- **Defined-Risk & Devolvement Guards**: Buys protective wing first, closes short leg first (`MARKET` escalation on partial/timeout), enforces `50%` TP / `1.00×` SL, `22:15 IST` `EMA20_TREND_BREAK` exit, `10` trading days max hold, and unconditional exit at `<= 3 DTE` to prevent MCX futures devolvement.
+- **Profiles Documented**: Defaults to the low-drawdown profile (`1.25 ATR`, `1.00×` SL, `--ema-exit`); see [docs/gold_trend_desk.md](docs/gold_trend_desk.md) for **Option A** (`1.0 ATR`, `1.00×` SL, `--no-ema-exit`) switch commands.
+### 5. Zero-Hit Off-Market Safety & Auth Core
 - **Zero Kite API Hits Off-Market**: NSE desks verify `is_market_open()` (`09:15–15:30 IST` + `NSE_HOLIDAYS_2026` + fixed national closures) before hitting broker endpoints on holidays/weekends.
 - **Automated Headless TOTP & Cross-Container Sync**: Daily login via `pyotp` RFC 6238 with proactive token validation (`08:00 AM` NSE) that adopts already-fresh `.env` tokens from peer containers before forcing a new login.
 - **Atomic Inter-Process Lock**: File-locking (`data/.kite_auth.lock`) and per-desk `RLock` retries ensure concurrent containers (`strangle-desk`, `etf-swing-desk`, `directional-orb-desk`) never invalidate each other's active sessions.
@@ -139,12 +143,27 @@ uv run python scripts/backtest_directional_orb.py --fetch-kite --use-vix --days 
 
 ---
 
+### 5. Desk 4: MCX Gold Mini (`GOLDM`) Trend Credit Spread Desk
+```bash
+# Paper simulation — New Default (1.25 ATR, 1.00x SL, EMA20 trend-break exit)
+uv run python scripts/run_gold_trend_desk.py --paper --lots 1
+
+# Option A (Higher P&L / Win Rate: 1.0 ATR, 1.00x SL, no EMA20 exit) — see docs/gold_trend_desk.md
+uv run python scripts/run_gold_trend_desk.py --paper --lots 1 --otm-atr-mult 1.0 --sl-multiple 1.00 --no-ema-exit
+
+# Live Production Execution (after verifying paper runs)
+uv run python scripts/run_gold_trend_desk.py --live --lots 1 --product NRML
+```
+
+---
+
 ## Docker & Container Deployment
 The platform is fully containerized using Docker and Docker Compose with `Asia/Kolkata` timezone pre-configured.
 ### Multi-Desk `docker-compose.yml` Services:
 - `strangle-desk`: NIFTY Adaptive Short Strangle Desk (2 Lots Live, ₹10k max loss cap, 15:15 EOD).
 - `stock-swing-desk`: NSE Stock Swing Desk (Live ₹10 Lakhs, 3 slots, 15:20 daily loop).
 - `directional-orb-desk`: NIFTY 30m ORB Directional Option Selling Desk (2 Lots Live, 100 OTM, 50% SL).
+- `gold-trend-desk`: MCX Gold Mini (`GOLDM`) Trend Credit Spread Desk (1 Lot Paper default, `NRML` swing, `1.25 ATR`, `1.00x` SL, `--ema-exit`).
 
 ```bash
 # Start all desks in the background
@@ -157,6 +176,7 @@ docker compose build
 docker compose logs -f strangle-desk
 docker compose logs -f stock-swing-desk
 docker compose logs -f directional-orb-desk
+docker compose logs -f gold-trend-desk
 
 # Stop all desks
 docker compose down
@@ -196,7 +216,8 @@ uv run pytest
 │   ├── backtest.py                # NIFTY 5-minute Strangle simulator
 │   ├── costs.py                   # NSE F&O statutory taxes & slippage
 │   ├── directional_orb_desk.py    # NIFTY 30m ORB Directional Option Desk
-│   ├── holidays.py                # NSE calendar & market hours guard
+│   ├── gold_trend_desk.py         # MCX GOLDM Trend Credit Spread Swing Desk
+│   ├── holidays.py                # NSE & MCX calendar / market hours guards
 │   ├── nifty_regime.py            # LLM & rule-based market regime detector
 │   ├── logger.py                  # Rotating file loggers
 │   ├── option_chain.py            # NIFTY ATR/PRICE OTM strike discovery
@@ -210,6 +231,7 @@ uv run pytest
 │       └── scanner.py
 ├── scripts/                       # Runners, backtesters, and utilities
 │   ├── run_directional_orb_desk.py
+│   ├── run_gold_trend_desk.py
 │   ├── run_stock_swing_desk.py
 │   ├── run_nifty_regime.py
 │   └── backtest_nifty_3y.py

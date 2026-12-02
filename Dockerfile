@@ -48,7 +48,7 @@ COPY config.py main.py run_strategy.py ./
 COPY kite/ ./kite/
 COPY notifications/ ./notifications/
 COPY strategy/ ./strategy/
-COPY scripts/run_stock_swing_desk.py scripts/run_directional_orb_desk.py ./scripts/
+COPY scripts/run_stock_swing_desk.py scripts/run_directional_orb_desk.py scripts/run_gold_trend_desk.py ./scripts/
 
 RUN mkdir -p /app/data /app/logs
 
@@ -67,3 +67,8 @@ COPY --from=builder-runtime /app/.venv /app/.venv
 FROM runtime AS directional-orb
 ENTRYPOINT ["python", "scripts/run_directional_orb_desk.py"]
 CMD ["--paper", "--lots", "5", "--orb-end", "09:45", "--poll", "5", "--otm-offset", "100", "--leg-sl-pct", "0.50", "--max-loss", "15000", "--min-adx", "20", "--max-orb-width-pct", "0.65", "--exit-time", "15:15"]
+
+
+FROM runtime AS gold-trend
+ENTRYPOINT ["python", "scripts/run_gold_trend_desk.py"]
+CMD ["--paper", "--lots", "1", "--product", "NRML", "--otm-atr-mult", "1.25", "--wing-width", "1500", "--tp-fraction", "0.50", "--sl-multiple", "1.00", "--ema-exit", "--min-dte", "10", "--max-dte", "25", "--force-exit-dte", "3", "--max-hold-days", "10", "--poll", "15"]

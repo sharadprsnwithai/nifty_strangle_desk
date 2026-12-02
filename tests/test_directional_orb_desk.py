@@ -30,7 +30,7 @@ def _mock_instruments():
             "name": "NIFTY",
             "instrument_type": "PE",
             "strike": 25750.0,
-            "expiry": date(2026, 12, 1),
+            "expiry": date(2099, 12, 1),
             "tradingsymbol": "NIFTY26DEC0125750PE",
             "lot_size": 65,
         },
@@ -38,7 +38,7 @@ def _mock_instruments():
             "name": "NIFTY",
             "instrument_type": "CE",
             "strike": 25850.0,
-            "expiry": date(2026, 12, 1),
+            "expiry": date(2099, 12, 1),
             "tradingsymbol": "NIFTY26DEC0125850CE",
             "lot_size": 65,
         },
@@ -609,7 +609,7 @@ def test_orb_avoids_strangle_active_strike(tmp_path):
             "name": "NIFTY",
             "instrument_type": "PE",
             "strike": 25700.0,
-            "expiry": date(2026, 12, 1),
+            "expiry": date(2099, 12, 1),
             "tradingsymbol": "NIFTY26DEC0125700PE",
             "lot_size": 65,
         }
@@ -648,9 +648,9 @@ def test_strangle_avoids_orb_active_strike_and_reconcile_ignores_orb(tmp_path):
     assert orb_syms == {"NIFTY26DEC0125650PE"}
 
     instruments = [
-        {"name": "NIFTY", "instrument_type": "CE", "strike": 25950.0, "expiry": date(2026, 12, 1), "tradingsymbol": "NIFTY26DEC0125950CE", "lot_size": 65},
-        {"name": "NIFTY", "instrument_type": "PE", "strike": 25650.0, "expiry": date(2026, 12, 1), "tradingsymbol": "NIFTY26DEC0125650PE", "lot_size": 65},
-        {"name": "NIFTY", "instrument_type": "PE", "strike": 25600.0, "expiry": date(2026, 12, 1), "tradingsymbol": "NIFTY26DEC0125600PE", "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "CE", "strike": 25950.0, "expiry": date(2099, 12, 1), "tradingsymbol": "NIFTY26DEC0125950CE", "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "PE", "strike": 25650.0, "expiry": date(2099, 12, 1), "tradingsymbol": "NIFTY26DEC0125650PE", "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "PE", "strike": 25600.0, "expiry": date(2099, 12, 1), "tradingsymbol": "NIFTY26DEC0125600PE", "lot_size": 65},
     ]
     kite = MagicMock()
     kite.instruments.return_value = instruments

@@ -31,9 +31,55 @@ class OrderManager:
         self._kite_lock = threading.RLock()
 
     @staticmethod
+    def _strip_exchange_prefix(symbol: str) -> str:
+        """Strips an optional 'EXCH:' prefix (e.g. 'NFO:NIFTY...') and returns bare tradingsymbol."""
+        return str(symbol).split(":", 1)[-1].strip()
+
+    def _split_exchange_and_tradingsymbol(self, symbol: str) -> tuple:
+        """Resolves Kite exchange constant and bare tradingsymbol from 'EXCH:SYMBOL' or 'SYMBOL'."""
+        raw = str(symbol).strip()
+        if ":" in raw:
+            exch_name, tsym = raw.split(":", 1)
+            exch_upper = exch_name.strip().upper()
+            exchange_val = getattr(self.kite, f"EXCHANGE_{exch_upper}", exch_upper)
+            return exchange_val, tsym.strip()
+        return self.kite.EXCHANGE_NFO, raw
+
+    def _build_live_order_params(
+        self,
+        symbol: str,
+        transaction_type: Any,
+        quantity: int,
+        order_type_norm: str,
+        limit_price: Optional[float],
+        product: Optional[str],
+    ) -> Dict[str, Any]:
+        """Builds Kite place_order parameters with exchange separated from tradingsymbol."""
+        prod = (product or self.product).upper()
+        prod_val = getattr(self.kite, f"PRODUCT_{prod}", prod)
+        validity_val = getattr(self.kite, "VALIDITY_DAY", "DAY")
+        exchange_val, tradingsymbol = self._split_exchange_and_tradingsymbol(symbol)
+        params: Dict[str, Any] = {
+            "variety": self.kite.VARIETY_REGULAR,
+            "exchange": exchange_val,
+            "tradingsymbol": tradingsymbol,
+            "transaction_type": transaction_type,
+            "quantity": quantity,
+            "product": prod_val,
+            "validity": validity_val,
+        }
+        if order_type_norm == "LIMIT":
+            params["order_type"] = self.kite.ORDER_TYPE_LIMIT
+            params["price"] = limit_price
+        else:
+            params["order_type"] = self.kite.ORDER_TYPE_MARKET
+        return params
+
+    @staticmethod
     def _split_freeze_quantities(quantity: int, symbol: str, lot_size: int = 65) -> list:
         """Splits NIFTY orders exceeding NSE_NIFTY_FREEZE_QTY into exchange-valid slices."""
-        if quantity <= NSE_NIFTY_FREEZE_QTY or not symbol.upper().startswith("NIFTY"):
+        tsym = OrderManager._strip_exchange_prefix(symbol)
+        if quantity <= NSE_NIFTY_FREEZE_QTY or not tsym.upper().startswith("NIFTY"):
             return [quantity]
         max_slice = (NSE_NIFTY_FREEZE_QTY // max(1, lot_size)) * max(1, lot_size)
         if max_slice <= 0:
@@ -67,16 +113,18 @@ class OrderManager:
         order_type: str = "LIMIT",
         buffer_pct: float = 0.05,
         min_buffer_rs: float = 0.0,
-        product: Optional[str] = None
+        product: Optional[str] = None,
+        tick_size: float = 0.05,
     ) -> Dict[str, Any]:
         """
         Sells an option leg (entry).
         If order_type is LIMIT, places a marketable limit order below LTP (by buffer_pct / min_buffer_rs)
         to prevent freak-trade execution while guaranteeing immediate fill against the bid.
         """
+        eff_tick = tick_size if tick_size and tick_size > 0 else 0.05
         order_type_norm = order_type.upper()
         buffer = max(price * buffer_pct, min_buffer_rs)
-        limit_price = max(0.05, _round_to_nse_tick(price - buffer)) if order_type_norm == "LIMIT" else None
+        limit_price = max(eff_tick, _round_to_nse_tick(price - buffer, tick=eff_tick)) if order_type_norm == "LIMIT" else None
 
         logger.info(
             "[%s] Executing SELL (%s): %s x %d @ Rs %.2f%s",
@@ -107,24 +155,14 @@ class OrderManager:
             return order
         
         # LIVE Mode
-        prod = (product or self.product).upper()
-        prod_val = getattr(self.kite, f"PRODUCT_{prod}", prod)
-        validity_val = getattr(self.kite, "VALIDITY_DAY", "DAY")
-        params: Dict[str, Any] = {
-            "variety": self.kite.VARIETY_REGULAR,
-            "exchange": self.kite.EXCHANGE_NFO,
-            "tradingsymbol": symbol,
-            "transaction_type": self.kite.TRANSACTION_TYPE_SELL,
-            "quantity": quantity,
-            "product": prod_val,
-            "validity": validity_val,
-        }
-
-        if order_type_norm == "LIMIT":
-            params["order_type"] = self.kite.ORDER_TYPE_LIMIT
-            params["price"] = limit_price
-        else:
-            params["order_type"] = self.kite.ORDER_TYPE_MARKET
+        params = self._build_live_order_params(
+            symbol=symbol,
+            transaction_type=self.kite.TRANSACTION_TYPE_SELL,
+            quantity=quantity,
+            order_type_norm=order_type_norm,
+            limit_price=limit_price,
+            product=product,
+        )
 
         slices = self._split_freeze_quantities(quantity, symbol)
         order_ids = []
@@ -170,11 +208,36 @@ class OrderManager:
                         filled = int(st.get("filled_quantity") or 0)
                         if filled > 0:
                             logger.warning("[LIVE] Slice %s filled %d qty before slice failure. Squaring off via MARKET...", placed_oid, filled)
-                            self.buy_to_cover(symbol, filled, price, reason="ABORT_SLICE_ROLLBACK", order_type="MARKET", product=prod)
+                            self.buy_to_cover(symbol, filled, price, reason="ABORT_SLICE_ROLLBACK", order_type="MARKET", product=product or self.product)
                     except Exception as rb_err:
                         logger.error("[LIVE] Rollback failed for slice %s: %s", placed_oid, rb_err)
             logger.exception("[LIVE] Failed to place SELL order for %s (qty: %d, type: %s): %s", symbol, quantity, order_type_norm, e)
             raise
+
+    def buy(
+        self,
+        symbol: str,
+        quantity: int,
+        price: float,
+        reason: str = "ENTRY",
+        order_type: str = "LIMIT",
+        buffer_pct: float = 0.05,
+        min_buffer_rs: float = 0.0,
+        product: Optional[str] = None,
+        tick_size: float = 0.05,
+    ) -> Dict[str, Any]:
+        """Buys an option leg (e.g. protective spread wing)."""
+        return self.buy_to_cover(
+            symbol=symbol,
+            quantity=quantity,
+            price=price,
+            reason=reason,
+            order_type=order_type,
+            buffer_pct=buffer_pct,
+            min_buffer_rs=min_buffer_rs,
+            product=product,
+            tick_size=tick_size,
+        )
 
     def buy_to_cover(
         self,
@@ -185,16 +248,18 @@ class OrderManager:
         order_type: str = "LIMIT",
         buffer_pct: float = 0.05,
         min_buffer_rs: float = 0.0,
-        product: Optional[str] = None
+        product: Optional[str] = None,
+        tick_size: float = 0.05,
     ) -> Dict[str, Any]:
         """
-        Buys back an open short option leg (exit on SL, target, or 3PM).
+        Buys back an open short option leg (exit on SL, target, or cutoff).
         If order_type is LIMIT, places a marketable limit order above LTP (by buffer_pct / min_buffer_rs)
         to guarantee execution against the ask while preventing execution at extreme freak prices.
         """
+        eff_tick = tick_size if tick_size and tick_size > 0 else 0.05
         order_type_norm = order_type.upper()
         buffer = max(price * buffer_pct, min_buffer_rs)
-        limit_price = max(0.05, _round_to_nse_tick(price + buffer)) if order_type_norm == "LIMIT" else None
+        limit_price = max(eff_tick, _round_to_nse_tick(price + buffer, tick=eff_tick)) if order_type_norm == "LIMIT" else None
 
         logger.info(
             "[%s] Executing BUY TO COVER (%s / %s): %s x %d @ Rs %.2f%s",
@@ -226,24 +291,14 @@ class OrderManager:
             self._paper_orders[order["order_id"]] = order.copy()
             return order
 
-        prod = (product or self.product).upper()
-        prod_val = getattr(self.kite, f"PRODUCT_{prod}", prod)
-        validity_val = getattr(self.kite, "VALIDITY_DAY", "DAY")
-        params: Dict[str, Any] = {
-            "variety": self.kite.VARIETY_REGULAR,
-            "exchange": self.kite.EXCHANGE_NFO,
-            "tradingsymbol": symbol,
-            "transaction_type": self.kite.TRANSACTION_TYPE_BUY,
-            "quantity": quantity,
-            "product": prod_val,
-            "validity": validity_val,
-        }
-
-        if order_type_norm == "LIMIT":
-            params["order_type"] = self.kite.ORDER_TYPE_LIMIT
-            params["price"] = limit_price
-        else:
-            params["order_type"] = self.kite.ORDER_TYPE_MARKET
+        params = self._build_live_order_params(
+            symbol=symbol,
+            transaction_type=self.kite.TRANSACTION_TYPE_BUY,
+            quantity=quantity,
+            order_type_norm=order_type_norm,
+            limit_price=limit_price,
+            product=product,
+        )
 
         slices = self._split_freeze_quantities(quantity, symbol)
         order_ids = []
