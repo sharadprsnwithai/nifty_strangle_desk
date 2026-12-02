@@ -83,8 +83,8 @@ services:
       - ./logs:/app/logs
       - ./.env:/app/.env
     entrypoint: ["python", "scripts/run_directional_orb_desk.py"]
-    # Live Production (10 Lots, 09:45 ORB, 5m/15m RSI>50 Entry Only, 100 OTM, 50% SL, ADX>=18, No Width Cap, No Regime Lock; concurrent with Strangle):
-    command: ["--live", "--lots", "10", "--orb-end", "09:45", "--poll", "5", "--otm-offset", "100", "--leg-sl-pct", "0.50", "--no-max-loss", "--min-adx", "18", "--max-orb-width-pct", "0", "--no-regime-filter", "--exit-time", "15:10"]
+    # Paper Mode (10 Lots, 09:45 ORB, 5m/15m RSI>50 Entry Only, 100 OTM, 50% SL, ADX>=18, No Width Cap, No Regime Lock):
+    command: ["--paper", "--lots", "10", "--orb-end", "09:45", "--poll", "5", "--otm-offset", "100", "--leg-sl-pct", "0.50", "--no-max-loss", "--min-adx", "18", "--max-orb-width-pct", "0", "--no-regime-filter", "--exit-time", "15:10"]
 
   gold-trend-desk:
     build:
@@ -111,8 +111,36 @@ services:
       - ./logs:/app/logs
       - ./.env:/app/.env
     entrypoint: ["python", "scripts/run_gold_trend_desk.py"]
-    # Paper Mode default (flip --paper -> --live when ready; 1 GOLDM lot = 100g, NRML swing):
-    command: ["--paper", "--lots", "1", "--product", "NRML", "--otm-atr-mult", "1.25", "--wing-width", "1500", "--tp-fraction", "0.50", "--sl-multiple", "1.00", "--ema-exit", "--min-dte", "10", "--max-dte", "25", "--force-exit-dte", "3", "--max-hold-days", "10", "--poll", "15"]
+    # Live Production (2 GOLDM lots = 200g, NRML swing):
+    command: ["--live", "--lots", "2", "--product", "NRML", "--otm-atr-mult", "1.25", "--wing-width", "1500", "--tp-fraction", "0.50", "--sl-multiple", "1.00", "--ema-exit", "--min-dte", "10", "--max-dte", "25", "--force-exit-dte", "3", "--max-hold-days", "10", "--poll", "15"]
+
+  itm-buying-desk:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: itm-buying
+    container_name: nifty_itm_buying_desk
+    image: ${DOCKER_USER:-sharadprsn}/nifty_itm_buying_desk:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Kolkata
+      - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-5}
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./.env:/app/.env
+    entrypoint: ["python", "scripts/run_itm_option_buying_desk.py"]
+    # Live Production (10 lots, 200 ITM, max 2 trades/day, all trading days, 15:10 exit):
+    command: ["--live", "--lots", "10", "--itm-offset", "200", "--max-trades", "2", "--order-type", "LIMIT", "--limit-buffer-pct", "0.05", "--entry-cutoff", "15:00", "--exit-time", "15:10", "--poll", "5"]
 
 
 
