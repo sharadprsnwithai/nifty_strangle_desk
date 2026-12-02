@@ -738,6 +738,67 @@ class DirectionalOrbDesk:
             # for the order price and fill verification.
             cur_ltp = float(self.state.get("current_ltp") or entry_px)
 
+        if self.mode == "LIVE" and kite is not None and hasattr(kite, "positions"):
+            tsym = str(symbol).split(":")[-1]
+            try:
+                net_positions = kite.positions().get("net", [])
+                if isinstance(net_positions, list):
+                    broker_qty = sum(
+                        int(p.get("quantity") or 0)
+                        for p in net_positions
+                        if p.get("tradingsymbol") == tsym
+                    )
+                    if broker_qty >= 0:
+                        now_dt = datetime.now()
+                        reconciled_pnl = round((entry_px - cur_ltp) * qty, 2)
+                        logger.warning(
+                            "[LIVE] Pre-exit check: %s is already flat at broker (qty=%d); skipping %s exit order.",
+                            symbol, broker_qty, reason,
+                        )
+                        self.state.update({
+                            "status": "CLOSED",
+                            "quantity": 0,
+                            "exit_price": cur_ltp,
+                            "exit_time": now_dt.strftime("%H:%M:%S"),
+                            "exit_reason": "BROKER_RECONCILED",
+                            "realized_pnl": round(float(self.state.get("realized_pnl", 0.0)) + reconciled_pnl, 2),
+                        })
+                        self.save_state()
+                        append_trade_ledger(
+                            {
+                                "date": self.state.get("date", ""),
+                                "desk": "DESK4_ORB",
+                                "mode": self.mode,
+                                "direction": self.state.get("direction", ""),
+                                "instrument": symbol,
+                                "lots": self.state.get("lots", ""),
+                                "quantity": qty,
+                                "entry_time": self.state.get("entry_time", ""),
+                                "exit_time": self.state.get("exit_time", ""),
+                                "entry_price": entry_px,
+                                "exit_price": cur_ltp,
+                                "why_taken": self.state.get("why_taken", ""),
+                                "exit_reason": "BROKER_RECONCILED",
+                                "realized_pnl": reconciled_pnl,
+                            },
+                            ledger_path=self.state_file.parent / "trade_ledger.csv",
+                        )
+                        self._notify(
+                            f"<b>[ORB-LIVE] ALREADY FLAT AT BROKER</b>\n<code>{symbol}</code> has {broker_qty} qty in Kite. "
+                            f"Skipped {reason} exit order; marked CLOSED (estimated P&amp;L ₹{reconciled_pnl:+,.2f})."
+                        )
+                        return reconciled_pnl
+                    if abs(broker_qty) < qty:
+                        logger.warning(
+                            "[LIVE] Pre-exit check: %s broker short qty (%d) < state qty (%d); capping exit.",
+                            symbol, abs(broker_qty), qty,
+                        )
+                        qty = abs(broker_qty)
+            except Exception as e:
+                if is_token_error(e):
+                    raise
+                logger.warning("[LIVE] Pre-exit broker check failed for %s (%s); proceeding with exit.", symbol, e)
+
         buy_res = self.order_manager.buy_to_cover(
             symbol=symbol,
             quantity=qty,

@@ -240,10 +240,49 @@ class StrangleDesk:
             if min_buffer_rs > 0.0:
                 btc_kwargs["min_buffer_rs"] = min_buffer_rs
 
+            mode = getattr(self.order_manager, "mode", "PAPER")
+            kite_client = getattr(self.order_manager, "kite", None)
+            if mode == "LIVE" and kite_client is not None and hasattr(kite_client, "positions"):
+                tsym = str(symbol).split(":")[-1]
+                try:
+                    net_positions = kite_client.positions().get("net", [])
+                    if isinstance(net_positions, list):
+                        broker_qty = sum(
+                            int(p.get("quantity") or 0)
+                            for p in net_positions
+                            if p.get("tradingsymbol") == tsym
+                        )
+                        if broker_qty >= 0:
+                            logger.warning(
+                                "[LIVE] Pre-exit check: %s (%s) is already flat at broker (qty=%d); skipping %s exit order.",
+                                leg_name.upper(), symbol, broker_qty, reason,
+                            )
+                            leg_state["status"] = "CLOSED"
+                            leg_state["exit_reason"] = "BROKER_RECONCILED"
+                            leg_state["exit_price"] = exit_price
+                            leg_state["exit_time"] = datetime.now().strftime("%H:%M:%S")
+                            self.save_state(state)
+                            if getattr(self, "notifier", None) is not None:
+                                self.notifier.send_message(
+                                    f"ℹ️ <b>[STRANGLE-LIVE] ALREADY FLAT AT BROKER</b>: {leg_name.upper()} <code>{symbol}</code> "
+                                    f"has {broker_qty} qty in Kite. Skipped {reason} exit order."
+                                )
+                            return True
+                        if abs(broker_qty) < remaining_qty:
+                            logger.warning(
+                                "[LIVE] Pre-exit check: %s (%s) broker short qty (%d) < remaining qty (%d); capping exit.",
+                                leg_name.upper(), symbol, abs(broker_qty), remaining_qty,
+                            )
+                            remaining_qty = abs(broker_qty)
+                except Exception as pos_err:
+                    from kite.client import is_token_error
+                    if is_token_error(pos_err):
+                        raise
+                    logger.warning("[LIVE] Pre-exit broker check failed for %s (%s); proceeding with exit.", symbol, pos_err)
+
             order_res = self.order_manager.buy_to_cover(
                 symbol, remaining_qty, exit_price, **btc_kwargs
             )
-            mode = getattr(self.order_manager, "mode", "PAPER")
             order_id = order_res.get("order_id") if isinstance(order_res, dict) else None
 
             actual_exit_price = exit_price

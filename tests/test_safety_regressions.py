@@ -253,6 +253,65 @@ def test_swing_sell_refuses_when_symbol_absent_from_holdings(tmp_path):
     res = om.execute_sell("AAA", 100, 50.0)
 
     assert res["status"] == "FAILED"
+
+
+def test_orb_exit_skips_order_when_broker_already_flat(tmp_path):
+    """ORB LIVE exit must check broker positions first and skip buy_to_cover if already flat."""
+    from strategy.directional_orb_desk import DirectionalOrbDesk
+
+    kite = MagicMock()
+    kite.ltp.return_value = {"NFO:NIFTY26DEC0825750CE": {"last_price": 120.0}}
+    kite.positions.return_value = {"net": []}
+
+    om = OrderManager(mode="LIVE", kite=kite)
+    desk = DirectionalOrbDesk(order_manager=om, state_file=tmp_path / "orb.json")
+    desk.state.update({
+        "date": "2026-12-02",
+        "status": "OPEN",
+        "symbol": "NFO:NIFTY26DEC0825750CE",
+        "direction": "BEAR",
+        "opt_type": "CE",
+        "lots": 2,
+        "quantity": 130,
+        "entry_price": 160.0,
+        "current_ltp": 120.0,
+    })
+
+    pnl = desk.exit_position(kite=kite, reason="EOD_CUTOFF", order_type="MARKET")
+    assert pnl == 5200.0
+    assert desk.state["status"] == "CLOSED"
+    assert desk.state["exit_reason"] == "BROKER_RECONCILED"
+    kite.place_order.assert_not_called()
+
+
+def test_strangle_exit_skips_order_when_broker_already_flat(tmp_path):
+    """Strangle LIVE exit must check broker positions first and skip buy_to_cover if already flat."""
+    kite = MagicMock()
+    kite.positions.return_value = {"net": []}
+
+    om = OrderManager(mode="LIVE", kite=kite)
+    desk = StrangleDesk(order_manager=om, state_file=tmp_path / "strangle.json")
+    state = {
+        "date": "2026-12-02",
+        "status": "OPEN",
+        "ce": {"symbol": "NIFTY26DEC0826000CE", "status": "OPEN", "entry_price": 50.0},
+        "pe": {"symbol": "NIFTY26DEC0825500PE", "status": "OPEN", "entry_price": 50.0},
+    }
+
+    ok = desk._safe_exit_leg(
+        leg_name="ce",
+        symbol="NIFTY26DEC0826000CE",
+        qty=130,
+        exit_price=40.0,
+        reason="EOD_CUTOFF",
+        order_type="MARKET",
+        limit_buffer_pct=0.05,
+        state=state,
+    )
+    assert ok is True
+    assert state["ce"]["status"] == "CLOSED"
+    assert state["ce"]["exit_reason"] == "BROKER_RECONCILED"
+    kite.place_order.assert_not_called()
     kite.place_order.assert_not_called()
 
 
@@ -298,3 +357,62 @@ def test_swing_zero_fill_complete_is_not_treated_as_filled(tmp_path):
     res = om.execute_sell("AAA", 100, 50.0)
 
     assert res["status"] == "FAILED"
+
+
+def test_orb_exit_skips_order_when_broker_already_flat(tmp_path):
+    """ORB LIVE exit must check broker positions first and skip buy_to_cover if already flat."""
+    from strategy.directional_orb_desk import DirectionalOrbDesk
+
+    kite = MagicMock()
+    kite.ltp.return_value = {"NFO:NIFTY26DEC0825750CE": {"last_price": 120.0}}
+    kite.positions.return_value = {"net": []}
+
+    om = OrderManager(mode="LIVE", kite=kite)
+    desk = DirectionalOrbDesk(order_manager=om, state_file=tmp_path / "orb.json")
+    desk.state.update({
+        "date": "2026-12-02",
+        "status": "OPEN",
+        "symbol": "NFO:NIFTY26DEC0825750CE",
+        "direction": "BEAR",
+        "opt_type": "CE",
+        "lots": 2,
+        "quantity": 130,
+        "entry_price": 160.0,
+        "current_ltp": 120.0,
+    })
+
+    pnl = desk.exit_position(kite=kite, reason="EOD_CUTOFF", order_type="MARKET")
+    assert pnl == 5200.0
+    assert desk.state["status"] == "CLOSED"
+    assert desk.state["exit_reason"] == "BROKER_RECONCILED"
+    kite.place_order.assert_not_called()
+
+
+def test_strangle_exit_skips_order_when_broker_already_flat(tmp_path):
+    """Strangle LIVE exit must check broker positions first and skip buy_to_cover if already flat."""
+    kite = MagicMock()
+    kite.positions.return_value = {"net": []}
+
+    om = OrderManager(mode="LIVE", kite=kite)
+    desk = StrangleDesk(order_manager=om, state_file=tmp_path / "strangle.json")
+    state = {
+        "date": "2026-12-02",
+        "status": "OPEN",
+        "ce": {"symbol": "NIFTY26DEC0826000CE", "status": "OPEN", "entry_price": 50.0},
+        "pe": {"symbol": "NIFTY26DEC0825500PE", "status": "OPEN", "entry_price": 50.0},
+    }
+
+    ok = desk._safe_exit_leg(
+        leg_name="ce",
+        symbol="NIFTY26DEC0826000CE",
+        qty=130,
+        exit_price=40.0,
+        reason="EOD_CUTOFF",
+        order_type="MARKET",
+        limit_buffer_pct=0.05,
+        state=state,
+    )
+    assert ok is True
+    assert state["ce"]["status"] == "CLOSED"
+    assert state["ce"]["exit_reason"] == "BROKER_RECONCILED"
+    kite.place_order.assert_not_called()
