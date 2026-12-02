@@ -9,7 +9,7 @@ logs/*.log*
 !logs/.gitkeep
 .superpowers/
 data/*.json
-!data/positional_condor_state.json
+!data/momentum_30_universe.json
 data/*.parquet
 data/*.csv
 data/cache_15m/
@@ -20,3 +20,6 @@ data/cache_*/
 data/*.txt
 *.lock
 data/*.lock
+data/nifty_paper_study/
+data/orb_research/
+data/stop_diagnostics.jsonl

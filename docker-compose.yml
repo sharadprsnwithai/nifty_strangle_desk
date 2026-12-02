@@ -3,6 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: runtime
     container_name: nifty_strangle_desk
     image: ${DOCKER_USER:-sharadprsn}/nifty_strangle_desk:latest
     restart: unless-stopped
@@ -12,12 +13,12 @@ services:
       - TZ=Asia/Kolkata
       - PYTHONUNBUFFERED=1
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
-      - LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-10}
+      - LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-5}
     logging:
       driver: "json-file"
       options:
         max-size: "10m"
-        max-file: "10"
+        max-file: "5"
     volumes:
       # Mount data directory so trades_today.json state persists across container restarts
       - ./data:/app/data
@@ -26,17 +27,93 @@ services:
       # Mount .env so generated Kite access tokens stay synchronized between host and container
       - ./.env:/app/.env
       # Code is baked into the image; rebuild to apply code changes: docker compose up -d --build
-    # -----------------------------------------------------------------------------------
-    # Command Options:
-    # 1. Live Production (10 Lots, Single-Leg Exit + Cost Trailing, Morning Trend Filter, ATR Strikes):
-    command: ["--live", "--lots", "10", "--order-type", "LIMIT", "--limit-buffer-pct", "0.05", "--max-loss", "10000", "--single-leg-exit", "--trail-cost", "--morning-filter", "--morning-filter-pct", "0.60", "--strike-mode", "ATR", "--atr-multiplier", "1.25"]
-    #
-    # 2. Live Conservative / Re-entry (5 Lots, Rs 5k Risk Cap, Single-Leg Exit + Cost Trailing):
-    # command: ["--live", "--lots", "5", "--order-type", "LIMIT", "--limit-buffer-pct", "0.05", "--max-loss", "5000", "--single-leg-exit", "--trail-cost", "--morning-filter", "--morning-filter-pct", "0.60", "--strike-mode", "ATR", "--atr-multiplier", "1.25"]
-    #
-    # 3. Live Incubation (1 Lot, Rs 1k Portfolio Max Loss, Marketable Limit Orders):
-    # command: ["--live", "--lots", "1", "--order-type", "LIMIT", "--limit-buffer-pct", "0.05", "--max-loss", "1000", "--single-leg-exit", "--trail-cost", "--morning-filter", "--morning-filter-pct", "0.60", "--strike-mode", "ATR", "--atr-multiplier", "1.25"]
-    #
-    # 4. Paper Trading (Simulation):
-    # command: ["--paper", "--lots", "10", "--poll", "5", "--single-leg-exit", "--trail-cost", "--morning-filter", "--morning-filter-pct", "0.60", "--strike-mode", "ATR", "--atr-multiplier", "1.25"]
-    # -----------------------------------------------------------------------------------
+    # Live Production (10 Lots, 10:00 -> 15:10 IST, 70% Single-Leg SL, No Portfolio Max-Loss Cap, Roll Untested Leg, ATR Strikes; concurrent with ORB):
+    command: ["--live", "--lots", "10", "--order-type", "LIMIT", "--limit-buffer-pct", "0.05", "--no-max-loss", "--single-leg-exit", "--leg-sl-pct", "0.70", "--no-trail-cost", "--roll-untested", "--entry-time", "10:00", "--exit-time", "15:10", "--no-morning-filter", "--max-adr14", "0", "--no-regime-filter", "--strike-mode", "ATR", "--atr-multiplier", "1.25"]
+
+  stock-swing-desk:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: stock-swing
+    container_name: nse_stock_swing_desk
+    image: ${DOCKER_USER:-sharadprsn}/nse_stock_swing_desk:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Kolkata
+      - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-5}
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./.env:/app/.env
+    entrypoint: ["python", "scripts/run_stock_swing_desk.py"]
+    # Paper Signal Mode (FP-ALL: No 3-stock cap, Top 2 eligible/day, JSON persisted + Telegram entry/exit alerts at 15:20 IST):
+    command: ["--paper", "--capital", "1000000", "--risk", "0.02", "--slots", "0", "--max-daily-entries", "2", "--state-file", "data/stock_swing_paper_state.json", "--loop"]
+
+  directional-orb-desk:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: directional-orb
+    container_name: nifty_directional_orb_desk
+    image: ${DOCKER_USER:-sharadprsn}/nifty_directional_orb_desk:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Kolkata
+      - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-5}
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./.env:/app/.env
+    entrypoint: ["python", "scripts/run_directional_orb_desk.py"]
+    # Live Production (10 Lots, 09:45 ORB, 5m/15m RSI>50 Entry Only, 100 OTM, 50% SL, ADX>=18, No Width Cap, No Regime Lock; concurrent with Strangle):
+    command: ["--live", "--lots", "10", "--orb-end", "09:45", "--poll", "5", "--otm-offset", "100", "--leg-sl-pct", "0.50", "--no-max-loss", "--min-adx", "18", "--max-orb-width-pct", "0", "--no-regime-filter", "--exit-time", "15:10"]
+
+  gold-trend-desk:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: gold-trend
+    container_name: mcx_gold_trend_desk
+    image: ${DOCKER_USER:-sharadprsn}/mcx_gold_trend_desk:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Kolkata
+      - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-5}
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./.env:/app/.env
+    entrypoint: ["python", "scripts/run_gold_trend_desk.py"]
+    # Paper Mode default (flip --paper -> --live when ready; 1 GOLDM lot = 100g, NRML swing):
+    command: ["--paper", "--lots", "1", "--product", "NRML", "--otm-atr-mult", "1.25", "--wing-width", "1500", "--tp-fraction", "0.50", "--sl-multiple", "1.00", "--ema-exit", "--min-dte", "10", "--max-dte", "25", "--force-exit-dte", "3", "--max-hold-days", "10", "--poll", "15"]
+
+
+
+

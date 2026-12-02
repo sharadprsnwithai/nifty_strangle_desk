@@ -1,154 +1,264 @@
-# Sharad's Intraday NIFTY Option Selling Desk
-
-A modular algorithmic trading desk connected to Zerodha Kite Connect API using automated headless TOTP 2FA.
-
+# Sharad's Quantitative Trading Desk
+A production-grade algorithmic trading platform connected to the Zerodha Kite Connect API with automated headless TOTP 2FA authentication, multi-strategy execution desks, off-market zero-hit safety guards, Telegram alert dispatching, and Docker containerization.
+---
+## Architecture Overview
+```
+              +---------------------------------------------+
+              |        Zerodha Kite Connect API Gateway     |
+              +---------------------------------------------+
+                                     ^
+                                     | (Zero-Hit Off-Market Guard)
+           +-------------------------+-------------------------+
+           |                         |                         |
++---------------------+   +---------------------+   +---------------------+
+|        DESK 1       |   |        DESK 2       |   |        DESK 3       |
+|    NIFTY Strangle   |   |   NSE Stock Swing   |   |    NIFTY 30m ORB    |
+|   (Option Selling)  |   |      (Cash CNC)     |   | (Directional Sell)  |
++---------------------+   +---------------------+   +---------------------+
+| • Dynamic ATR OTM   |   | • Footprint Vol Acc |   | • 30m ORB (09:45)   |
+| • Morning Filter    | | • 2.0% Risk / Slot  |   | • 100 OTM Naked     |
+| • Single-Leg Exit   |   | • 3 Concurrent Slots|   | • 50% SL / Trailing |
+| • 10k Portfolio Cap |   | • 15:20 Daily Rebal |   | • ADX & Width Filter|
+| • 15:15 EOD Exit    |   | • Zero Margin Risk  |   | • 15:15 EOD Exit    |
++---------------------+   +---------------------+   +---------------------+
+           |                         |                         |
+           +-------------------------+-------------------------+
+                                     |
+              +---------------------------------------------+
+              |         Shared Core Infrastructure          |
+              +---------------------------------------------+
+              | • Headless RFC 6238 TOTP 2FA Authentication |
+              | • Atomic Inter-Process Lock (.env Sync)     |
+              | • NSE Calendar & Market Cutoff Guards       |
+              | • Real-Time Rich HTML Telegram Notifier     |
+              | • Atomic Crash-Resilient State Persistence  |
+              | • Full Pytest Unit & Regression Suite       |
+              +---------------------------------------------+
+```
+---
 ## Features
-- **Headless TOTP 2FA**: Automated daily login via `pyotp` RFC 6238 without manual browser interaction.
-- **Smart Token Caching**: Caches and validates daily `access_token` in `.env` to avoid unnecessary logins.
-- **10:00 AM NIFTY Adaptive Short Strangle Strategy**: Dynamic ATR strike selection ($1.25\times\text{ATR}$ offset), 09:15–10:00 AM morning range trend filter (skips violent opening trend days $\ge 0.60\%$), 0 DTE $\to$ next week shift, combined portfolio stop-loss exit (₹10,000 max loss across both legs), single-leg exit with breakeven cost trailing on the winning leg, 80% decay target, mandatory 14:45 IST cutoff time exit, and dual Paper/Live execution.
-- **Crash-Resilient State Machine**: Persists active legs and trade state to handle restarts gracefully.
-- **Realistic Backtesting Engine**: Day-by-day continuous fractional-DTE option simulation accounting for exact NSE transaction taxes, STT, SEBI fees, GST, brokerage, and execution slippage.
-- **Comprehensive Positions Viewer**: Displays both Net and Day positions with quantity, entry averages, LTP, MTM, and P&L metrics.
-- **Dual Output**: Formatted terminal tables or raw structured `--json` output.
-
+### 1. Desk 1: 10:00 AM NIFTY Adaptive Short Strangle Desk
+- **Dynamic ATR & OTM Strike Selection**: Uses prior-day 14-day Daily ATR to position OTM strikes at $\max(1.25\times\text{ATR}, 150)$ points (nearest 50 step), preferring non-zero LTP strikes and falling back cleanly to `PRICE` mode (`>= ₹30` OTM strikes) when needed. Automatically rolls 0-DTE expiries to next week.
+- **Morning Range Trend Filter (09:15–09:59 IST)**: Skips sessions where pre-10:00 AM range is $\ge 0.60\%$ of open, with `TokenException` propagation so auth failures are never masked.
+- **Single-Leg Exit & Pending Cost Trailing**: When one leg hits its leg stop-loss (`--leg-sl-pct`, default `0.70` = +70%) or `SINGLE_LEG_10K_EXIT` closes the losing leg on a ₹10,000 portfolio breach, only the losing leg is exited (without same-tick cascading on the surviving leg). The surviving leg trails to entry cost immediately if profitable or arms `cost_trail_pending` to lock breakeven once it drops below entry.
+- **Execution Hardening**: Concurrent `ThreadPoolExecutor` CE/PE entry protected by `threading.RLock`, automatic NIFTY freeze-limit (`1755` qty) order slicing with partial-slice rollback protection, partial-fill exit tracking (`exit_filled_qty`) with `MARKET` escalation, atomic `.tmp` state persistence with `PAPER` (`paper_trades_today.json`) vs `LIVE` (`trades_today.json`) isolation, and periodic 60s LIVE broker reconciliation.
+- **Circuit Breakers & Cutoff**: Portfolio max loss cap (`--max-loss`; **disabled unless you pass a value** — production uses `10000`), 80% decay target, and configurable intraday cutoff exit (`--exit-time`, default `15:15 IST`) with market-hours and post-cutoff entry guards. The desk logs a startup warning when the portfolio cap is disabled.
+### 2. Desk 2: NSE Stock Swing Trading Desk (Cash CNC)
+- **High-Momentum Universe**: Scans liquid large and mid-cap stocks via Footprint Volume Acceleration (FP-ALL) and multi-factor technical criteria.
+- **Strict Risk Sizing**: ₹10,00,000 allocated across 3 concurrent equity slots with a fixed 2.0% capital risk per trade and trailing stop-losses.
+- **Daily Rebalance**: Daily scan and CNC rebalance scheduled at 15:20 IST before the cash close. Zero margin calls and zero overnight leverage risk.
+- CLI runner: python scripts/run_stock_swing_desk.py --scan or --rebalance or --loop.
+### 3. Desk 3: NIFTY 30m ORB Directional Option Selling Desk
+- **Directional Breakout + Trend Filters**: Evaluates completed 5-minute NIFTY 50 bars after the `09:15–09:44` 30-minute ORB (`ORB High`/`ORB Low`) aligned with intraday `TWAP`, `EMA(9/21)`, `5m ADX(14) >= 20`, and `ORB Width <= 0.65%`.
+- **100 OTM Naked Execution**: Sells `ATM - 100 PE` on bullish breakouts or `ATM + 100 CE` on bearish breakdowns (auto-rolling 0-DTE to next week), sized at 5 lots (`₹10L` capital).
+- **Risk Management & Verification**: `50%` SL with `30%` decay cost-trailing, `75%` target decay, `15:15 IST` EOD exit, `OrderManager` fill verification with `MARKET` escalation, 60s `LIVE` broker reconciliation, and isolated `PAPER`/`LIVE` state files.
+### 4. Desk 4: MCX Gold Mini (`GOLDM`) Trend Credit Spread Desk
+- **Trend-Aligned Credit Spreads (`NRML`)**: Uses daily `GOLDM` futures `Close / EMA(20) / EMA(50)` + `ATR(14)` to sell `1.25 × ATR` OTM Bull Put or Bear Call spreads (`₹1,500` protective wing) during `18:30–22:30 IST` on `10–25 DTE` options.
+- **Defined-Risk & Devolvement Guards**: Buys protective wing first, closes short leg first (`MARKET` escalation on partial/timeout), enforces `50%` TP / `1.00×` SL, `22:15 IST` `EMA20_TREND_BREAK` exit, `10` trading days max hold, and unconditional exit at `<= 3 DTE` to prevent MCX futures devolvement.
+- **Profiles Documented**: Defaults to the low-drawdown profile (`1.25 ATR`, `1.00×` SL, `--ema-exit`); see [docs/gold_trend_desk.md](docs/gold_trend_desk.md) for **Option A** (`1.0 ATR`, `1.00×` SL, `--no-ema-exit`) switch commands.
+### 5. Zero-Hit Off-Market Safety & Auth Core
+- **Zero Kite API Hits Off-Market**: NSE desks verify `is_market_open()` (`09:15–15:30 IST` + `NSE_HOLIDAYS_2026` + fixed national closures) before hitting broker endpoints on holidays/weekends.
+- **Automated Headless TOTP & Cross-Container Sync**: Daily login via `pyotp` RFC 6238 with proactive token validation (`08:00 AM` NSE) that adopts already-fresh `.env` tokens from peer containers before forcing a new login.
+- **Atomic Inter-Process Lock**: File-locking (`data/.kite_auth.lock`) and per-desk `RLock` retries ensure concurrent containers (`strangle-desk`, `etf-swing-desk`, `directional-orb-desk`) never invalidate each other's active sessions.
+---
 ## Setup & Installation
-
-1. Make sure Python `>= 3.10` and `uv` are available.
-2. Open or navigate to this repository:
-   ```bash
-   cd d:\code\sharads_intraday_option_selling_desk
-   ```
-3. Create virtual environment and install dependencies:
-   ```bash
-   uv venv
-   uv pip install -r requirements.txt
-   ```
-4. Copy `.env.example` to `.env` and fill in your Zerodha credentials:
-   ```bash
-   cp .env.example .env
-   ```
-   Required keys:
-   - `KITE_API_KEY`: Zerodha developer app API key
-   - `KITE_API_SECRET`: Zerodha developer app API secret
-   - `KITE_USER_ID`: Zerodha trading account user ID
-   - `KITE_PASSWORD`: Zerodha trading account password
-   - `KITE_TOTP_KEY`: Base32 2FA secret key from Zerodha TOTP setup
-
-## Usage
-
-### 1. View Current Account Positions
+### Prerequisites
+- Python $\ge 3.10$
+- [uv](https://github.com/astral-sh/uv) package manager
+- Zerodha Kite Connect developer account
 ```bash
-# Tabular positions view
+# 1. Clone the repository
+git clone https://github.com/sharadprsnwithai/nifty_strangle_desk.git
+cd nifty_strangle_desk
+# 2. Set up virtual environment and install dependencies
+uv venv
+uv sync   # or: uv pip install -r requirements.txt
+# 3. Configure credentials
+cp .env.example .env
+```
+### Required `.env` Variables:
+```ini
+KITE_API_KEY=your_api_key
+KITE_API_SECRET=your_api_secret
+KITE_USER_ID=your_user_id
+KITE_PASSWORD=your_password
+KITE_TOTP_KEY=your_base32_totp_secret
+# Telegram Notifications
+TELEGRAM_BOT_TOKEN=your_bot_token
+TELEGRAM_CHAT_ID=your_chat_id
+```
+---
+## CLI Usage Guide
+### 1. Account Positions Viewer
+```bash
+# Display formatted positions table
 uv run python main.py
-
-# Open positions only
+# Filter for open positions only
 uv run python main.py --open-only
-
-# Intraday day positions view
+# View intraday day positions
 uv run python main.py --day
-
-# Structured JSON output
-uv run python main.py --json
-
-# Force fresh login (regenerate access token)
+# Force fresh Kite login and token renewal
 uv run python main.py --force-login
 ```
-
-### 2. Run Historical Backtester
-Simulates the 10:00 AM Short Strangle across historical 5-minute NIFTY candles with continuous fractional DTE option pricing, exact NSE statutory taxes & charges, and execution slippage:
-
+---
+### 2. Desk 1: NIFTY Adaptive Short Strangle Desk
 ```bash
-# Standard 3-year adaptive backtest (1.25x ATR strikes + Morning Filter, default: Rs 10,000 portfolio max loss)
-uv run python scripts/backtest_nifty_3y.py
-
-# CLI backtest with custom options
-uv run python run_backtest.py --days 180 --lots 10 --strategy-max-loss 10000 --strike-mode ATR --atr-multiplier 1.25 --morning-filter --morning-filter-pct 0.60
-
-# Custom slippage, portfolio stop-loss, and output CSV file
-uv run python run_backtest.py --days 90 --slippage 0.75 --lots 5 --strategy-max-loss 5000 --output data/custom_log.csv
-```
-
-> **Data Caching**: Historical bars can be loaded from `HISTORICAL_CACHE_PATH` (if set), `data/nifty_5m_cache.parquet`, or fetched via Kite Connect in 60-day slices.
-
-### 3. Run 10:00 AM Adaptive Strangle Strategy Desk
-Executes or simulates the 10:00 AM Short Strangle desk:
-- **0 DTE Rule**: When today is expiry day, automatically selects next week's expiry.
-- **Dynamic ATR Strike Selection**: Automatically calculates 14-day Daily ATR and places OTM Call and Put strikes at $1.25\times\text{Daily ATR}$ distance from spot (rounded to nearest 50 points). Dynamically expands strike distance in high-volatility regimes and tightens in low-volatility regimes. (Falls back to target price $\ge ₹30.0$ if `--strike-mode PRICE` is specified).
-- **Morning Range Trend Filter (09:15–10:00 IST)**: Evaluates the opening 45-minute high-low range. If range $\ge 0.60\%$ of spot, the desk skips entry for the day (`SKIPPED_TREND_DAY`), avoiding entry on violent directional opening thrust days. Can be disabled via `--no-morning-filter`.
-- **Risk Management (Single-Leg Exit with Cost Trailing)**: 
-  - **Single-Leg Stop-Loss Exit (+50% SL / ₹10,000 Leg Stop)**: When a leg hits its +50% SL (`entry * 1.50`) or breaches ₹10,000 loss, **only that losing leg is squared off** (`STOP_LOSS`). The winning leg remains **OPEN** to continue decaying towards its 80% decay target or cutoff!
-  - **Breakeven Trailing on Winning Leg**: Upon a stop-out of the losing leg, the winning leg's stop-loss is immediately moved to its entry price (`cost`), eliminating whipsaw reversal risk while letting theta decay cushion the drawdown.
-  - **Portfolio ₹10,000 Circuit Breaker**: If combined portfolio loss ever reaches ₹10,000 while both legs are open, the desk closes **only the losing leg** (`SINGLE_LEG_10K_EXIT`), ensuring the winning leg is never sacrificed prematurely.
-  - **80% Premium Decay Target**: When a leg reaches its 80% decay target (`entry * 0.20`), it is locked in (`DECAY_TARGET`).
-  - **14:45 IST Time Exit**: Mandatory 14:45 IST square-off for any remaining positions, avoiding 3:00 PM expiry gamma spikes and flash gap moves.
-- **Automated 08:00 AM IST Daily TOTP Login Renewal**: Proactively renews the Zerodha Kite access token via headless TOTP authentication every morning at 08:00 AM IST on trading days. Persists the token to `.env` and notifies Telegram.
-- **Order Execution Verification & Timeout**: Monitors entry order status for up to 5 minutes (`--order-timeout 300`). If unfilled, pending orders are automatically cancelled. If partially filled, pending portions are cancelled and filled shares are immediately squared off (`buy_to_cover`) to prevent unhedged or unmatched exposure.
-- **Market Protection**: Uses marketable `LIMIT` orders with customizable price buffer (default: 5% off LTP) rounded to NSE ₹0.05 ticks to prevent Zerodha RMS freak-trade order rejections.
-- **NSE Holiday Protection**: Automatically checks weekend and official NSE trading holiday calendars and skips non-trading sessions.
-- **Telegram Alerts**: Real-time notifications on entry fills, morning trend skips, combined portfolio stop-loss triggers, decay targets, and 14:45 cutoff summary.
-- **State Recovery & Host Event Logging**: Crash-resilient tracking persisted to `data/trades_today.json`, and rotating detailed event logs persisted directly to `logs/strangle_desk.log` on the host machine.
-
-```bash
-# Execute on-demand morning TOTP login renewal immediately (and notify Telegram)
-uv run python run_strategy.py --morning-login
-
-# Dry-run strike lookup and strategy plan (with ATR strikes and morning filter)
-uv run python run_strategy.py --paper --dry-run
-
-# Run Paper Trading simulation (10 lots, ATR 1.25x strikes, 0.60% morning filter, 5% limit order buffer)
-uv run python run_strategy.py --paper --lots 10 --order-type LIMIT --limit-buffer-pct 0.05 --morning-filter --morning-filter-pct 0.60 --strike-mode ATR --atr-multiplier 1.25 --log-level DEBUG
-
-# Single evaluation pass (for tests or one-shot automation)
+# Run Paper Trading simulation (10 Lots, ATR 1.25x strikes, Morning Filter)
+uv run python run_strategy.py --paper --lots 10 --strike-mode ATR --atr-multiplier 1.25 --morning-filter
+# Single evaluation pass
 uv run python run_strategy.py --paper --once
-
-# Execute Live Trading via Kite Connect with marketable limit orders & portfolio stop loss
-uv run python run_strategy.py --live --lots 10 --order-type LIMIT --strategy-max-loss 10000 --morning-filter --morning-filter-pct 0.60 --strike-mode ATR --atr-multiplier 1.25
+# Live Production Trading via Kite Connect (customizable cutoff)
+uv run python run_strategy.py --live --lots 12 --order-type LIMIT --limit-buffer-pct 0.05 --max-loss 12000 --single-leg-exit --trail-cost --morning-filter --strike-mode ATR --atr-multiplier 1.25 --exit-time 14:45
+# Historical NIFTY Backtest CLI & 3-Year Adaptive Backtest
+uv run python run_backtest.py --days 180 --strike-mode ATR --atr-multiplier 1.25 --morning-filter --exit-cutoff 14:45
+uv run python scripts/backtest_nifty_3y.py
 ```
-
-### 4. Docker & Cloud VPS Deployment
-
-The desk is fully containerized with Indian Standard Time (`Asia/Kolkata`) pre-configured, state volume mounts, and host event log streaming.
-
-#### Using Docker Compose (Recommended)
-
-1. **Start the Intraday Strangle Desk**:
-   ```bash
-   docker compose up -d --build
-   ```
-
-2. **Stream Real-Time Strategy Logs**:
-   ```bash
-   # From container stdout
-   docker compose logs -f strangle-desk
-
-   # Or inspect persisted log file on host machine directly
-   tail -f logs/strangle_desk.log
-   ```
-
-3. **Stop or Restart**:
-   ```bash
-   docker compose restart
-   docker compose down
-   ```
-
-#### Using Standalone Docker Run
-
-- **Dry Run Verification**:
-  ```bash
-  docker run --rm --env-file .env -v "${PWD}/data:/app/data" -v "${PWD}/logs:/app/logs" nifty-strangle-desk:test --paper --dry-run
-  ```
-
-- **Live Production Trading**:
-  ```bash
-  docker run -d --name nifty_desk --restart unless-stopped \
-    --env-file .env \
-    -v "${PWD}/data:/app/data" \
-    -v "${PWD}/logs:/app/logs" \
-    nifty-strangle-desk:test \
-    --live --lots 10 --order-type LIMIT --limit-buffer-pct 0.05 --max-loss 10000 --single-leg-exit --trail-cost --morning-filter --morning-filter-pct 0.60 --strike-mode ATR --atr-multiplier 1.25
-  ```
-
-## Running Tests
+---
+### 3. Desk 2: NSE Stock Swing Trading Desk
 ```bash
-uv run pytest -v
+# Execute daily preview scan
+uv run python scripts/run_stock_swing_desk.py --scan
+
+# Run Live Production daemon (continuous 15:20 IST scheduler)
+uv run python scripts/run_stock_swing_desk.py --live --capital 1000000 --risk 0.02 --slots 3 --loop
+
+# Execute immediate rebalance
+uv run python scripts/run_stock_swing_desk.py --live --rebalance
 ```
+
+---
+
+### 4. Desk 3: NIFTY 30m ORB Directional Option Selling Desk
+```bash
+# Paper simulation (5 Lots for Rs 10L, 30m ORB 09:45, 100 OTM Naked, 50% SL, ADX>=20, ORB<=0.65%)
+uv run python scripts/run_directional_orb_desk.py --paper --lots 5
+
+# Live Production Execution
+uv run python scripts/run_directional_orb_desk.py --live --lots 5 --order-type LIMIT --limit-buffer-pct 0.05
+
+# Backtest (124-day cache & 20-day actual Kite VIX)
+uv run python scripts/backtest_directional_orb.py --single --orb-end 09:45 --otm-offset 100 --leg-sl 0.50 --lots 5
+uv run python scripts/backtest_directional_orb.py --fetch-kite --use-vix --days 20 --single --orb-end 09:45 --otm-offset 100 --leg-sl 0.50 --lots 5
+```
+
+---
+
+### 5. Desk 4: MCX Gold Mini (`GOLDM`) Trend Credit Spread Desk
+```bash
+# Paper simulation — New Default (1.25 ATR, 1.00x SL, EMA20 trend-break exit)
+uv run python scripts/run_gold_trend_desk.py --paper --lots 1
+
+# Option A (Higher P&L / Win Rate: 1.0 ATR, 1.00x SL, no EMA20 exit) — see docs/gold_trend_desk.md
+uv run python scripts/run_gold_trend_desk.py --paper --lots 1 --otm-atr-mult 1.0 --sl-multiple 1.00 --no-ema-exit
+
+# Live Production Execution (after verifying paper runs)
+uv run python scripts/run_gold_trend_desk.py --live --lots 1 --product NRML
+```
+
+---
+
+## Docker & Container Deployment
+The platform is fully containerized using Docker and Docker Compose with `Asia/Kolkata` timezone pre-configured.
+### Multi-Desk `docker-compose.yml` Services:
+- `strangle-desk`: NIFTY Adaptive Short Strangle Desk (2 Lots Live, ₹10k max loss cap, 15:15 EOD).
+- `stock-swing-desk`: NSE Stock Swing Desk (Live ₹10 Lakhs, 3 slots, 15:20 daily loop).
+- `directional-orb-desk`: NIFTY 30m ORB Directional Option Selling Desk (2 Lots Live, 100 OTM, 50% SL).
+- `gold-trend-desk`: MCX Gold Mini (`GOLDM`) Trend Credit Spread Desk (1 Lot Paper default, `NRML` swing, `1.25 ATR`, `1.00x` SL, `--ema-exit`).
+
+```bash
+# Start all desks in the background
+docker compose up -d
+
+# Build or update images
+docker compose build
+
+# Stream logs for a specific desk
+docker compose logs -f strangle-desk
+docker compose logs -f stock-swing-desk
+docker compose logs -f directional-orb-desk
+docker compose logs -f gold-trend-desk
+
+# Stop all desks
+docker compose down
+```
+
+---
+
+## Testing & Quality Assurance
+
+The codebase features comprehensive automated unit and regression test coverage across all desks:
+
+```bash
+uv run pytest
+```
+
+### Coverage Highlights:
+- **Authentication & Concurrency**: Headless TOTP generation, token validation, atomic `.env.tmp` updates, `interprocess_auth_lock`, and thread-safe `RLock` retries.
+- **Market Hours & Holidays**: NSE exchange calendar, fixed cross-year national holidays, weekends, and zero-hit off-market guards.
+- **NIFTY Adaptive Strangle**: Shifted prior-day ATR strike selection, freeze-limit slicing & partial rollback cancellation, partial-fill exit escalation, `SINGLE_LEG_10K_EXIT` anti-cascade, and broker reconciliation.
+- **NIFTY 30m ORB Directional**: Completed-5m-bar guard, `ADX(14) >= 20` & `ORB <= 0.65%` filters, fill verification, and 60s `LIVE` broker reconciliation.
+- **NSE Stock Swing Desk**: FP-ALL footprint momentum scoring, trailing stops, and daily 15:20 CNC rebalance.
+
+---
+
+## Project Structure
+```
+├── config.py                      # Core Kite configuration loader
+├── main.py                        # Positions viewer entrypoint
+├── run_strategy.py                # NIFTY Strangle Desk CLI entrypoint
+├── run_backtest.py                # NIFTY Strangle Backtest CLI entrypoint
+├── docker-compose.yml             # Multi-service container definitions
+├── Dockerfile                     # Optimized Python 3.12 + uv container
+├── kite/                          # Zerodha Kite Connect client & auth
+│   ├── auth.py                    # Automated headless TOTP login
+│   └── client.py                  # Token caching & atomic process lock
+├── strategy/                      # Trading strategies & shared modules
+│   ├── backtest.py                # NIFTY 5-minute Strangle simulator
+│   ├── costs.py                   # NSE F&O statutory taxes & slippage
+│   ├── directional_orb_desk.py    # NIFTY 30m ORB Directional Option Desk
+│   ├── gold_trend_desk.py         # MCX GOLDM Trend Credit Spread Swing Desk
+│   ├── holidays.py                # NSE & MCX calendar / market hours guards
+│   ├── nifty_regime.py            # LLM & rule-based market regime detector
+│   ├── logger.py                  # Rotating file loggers
+│   ├── option_chain.py            # NIFTY ATR/PRICE OTM strike discovery
+│   ├── options_model.py           # Black-76 & fractional DTE pricing
+│   ├── order_manager.py           # NSE execution & freeze-limit slicing
+│   ├── strangle_desk.py           # NIFTY lifecycle, trailing & reconcile
+│   └── stock_swing/               # NSE Stock Swing Trading Desk (Cash CNC)
+│       ├── config.py
+│       ├── desk.py
+│       ├── order_manager.py
+│       └── scanner.py
+├── scripts/                       # Runners, backtesters, and utilities
+│   ├── run_directional_orb_desk.py
+│   ├── run_gold_trend_desk.py
+│   ├── run_stock_swing_desk.py
+│   ├── run_nifty_regime.py
+│   └── backtest_nifty_3y.py
+├── tests/                         # Pytest test suite
+│   ├── test_directional_orb_desk.py
+│   ├── test_stock_swing.py
+│   └── ...
+└── data/                          # State JSON files, caches, and universes
+```
+
+## Code quality checks
+
+With uv installed, enable the checks once per clone:
+
+```sh
+uv sync --frozen --group dev --no-install-project
+uv pip install -r requirements-quality.txt
+uv run --no-sync pre-commit install
+```
+
+Each commit checks staged Python files with Ruff and runs the full pytest suite.
+To scan all tracked files after a fix, run `uv run --no-sync pre-commit run --all-files`.
+GitHub Actions runs the same full scan on pushes and pull requests. The job name
+for branch protection is `Trading desk quality`.
+
+### NIFTY paper comparison
+
+Run `python -m scripts.run_nifty_paper_study` from the repository root using the project environment on an IST host. The monitor uses Kite quotes and paper orders, records the 09:45 decision, and follows both desks independently. Its files live under `data/nifty_paper_study/YYYY-MM-DD/`. Keep the process and computer running through the session. Restart the command after a reboot.
+
+Run `python -m scripts.run_nifty_paper_study --report` for the routed result, ORB alone, and strangle alone. The report uses fully observed sessions and deducts the repository's estimated fees and slippage per completed leg. Each desk writes sampled premiums, trigger details, and recorded exits to `stop_diagnostics.jsonl` next to its state file.

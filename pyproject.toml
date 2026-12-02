@@ -10,16 +10,41 @@ dependencies = [
     "requests>=2.31.0",
     "python-dotenv>=1.0.0",
     "tabulate>=0.9.0",
+    "tzdata>=2024.1",
+    # Required at runtime by strategy/nifty_regime.py (imported by the strangle desk's
+    # 09:45 regime gate). They were dev-only, so the gate silently ImportError'd in Docker.
+    "numpy>=1.24.0",
+    "pandas>=2.0.0",
+]
+
+[project.optional-dependencies]
+etf = [
+    "yfinance>=1.8.0",
+]
+llm = [
+    "google-genai>=1.0,<2",
+]
+backtest = [
     "scipy>=1.11.0",
     "numpy>=1.24.0",
     "pandas>=2.0.0",
     "pyarrow>=14.0.0",
+    "yfinance>=1.8.0",
 ]
 
-[project.optional-dependencies]
+[dependency-groups]
 dev = [
     "pytest>=8.0.0",
+    "google-genai>=1.0,<2",
+    "scipy>=1.11.0",
+    "numpy>=1.24.0",
+    "pandas>=2.0.0",
+    "pyarrow>=14.0.0",
+    "yfinance>=1.8.0",
 ]
+
+[tool.ruff.lint]
+select = ["E9", "F63", "F7", "F82"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

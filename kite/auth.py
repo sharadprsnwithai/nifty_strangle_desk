@@ -25,7 +25,18 @@ def save_access_token_to_env(access_token: str, env_path: Optional[Union[str, Pa
 
     if not target_path.exists():
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_text(f"KITE_ACCESS_TOKEN={access_token}\n", encoding="utf-8")
+        content = f"KITE_ACCESS_TOKEN={access_token}\n"
+        tmp_path = target_path.with_suffix(".tmp")
+        try:
+            tmp_path.write_text(content, encoding="utf-8")
+            os.replace(tmp_path, target_path)
+        except OSError:
+            target_path.write_text(content, encoding="utf-8")
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except Exception:
+                    pass
         return True
 
     lines = target_path.read_text(encoding="utf-8").splitlines()
@@ -42,7 +53,22 @@ def save_access_token_to_env(access_token: str, env_path: Optional[Union[str, Pa
     if not updated:
         new_lines.append(f"KITE_ACCESS_TOKEN={access_token}")
 
-    target_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    content = "\n".join(new_lines) + "\n"
+    tmp_path = target_path.with_suffix(".tmp")
+    try:
+        tmp_path.write_text(content, encoding="utf-8")
+        os.replace(tmp_path, target_path)
+    except OSError:
+        # Fallback for Docker single-file bind mounts (- ./.env:/app/.env).
+        # In Linux, renaming a file over an active mount point raises
+        # [Errno 16] Device or resource busy (EBUSY).
+        # Directly writing in-place updates the mounted file without breaking the inode.
+        target_path.write_text(content, encoding="utf-8")
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except Exception:
+                pass
     return True
 
 def login_with_totp(

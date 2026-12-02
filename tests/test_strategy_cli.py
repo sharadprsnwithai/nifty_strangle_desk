@@ -42,11 +42,15 @@ def test_run_backtest_cli_handles_error():
         assert exit_code == 1
 
 
-def test_load_historical_nifty_data_filter_days():
+def test_load_historical_nifty_data_filter_days(tmp_path, monkeypatch):
     # Create 30 days of dummy data
     base = datetime(2026, 11, 2, 10, 0)
     dates = [base - timedelta(days=i) for i in range(30)]
     df = pd.DataFrame([{"timestamps": d, "open": 24000.0, "high": 24010.0, "low": 23990.0, "close": 24000.0} for d in dates])
+
+    dummy_cache = tmp_path / "nifty_5m_cache.parquet"
+    dummy_cache.touch()
+    monkeypatch.setenv("HISTORICAL_CACHE_PATH", str(dummy_cache))
 
     with patch("run_backtest.pd.read_parquet", return_value=df):
         loaded_df = load_historical_nifty_data(days=5)
@@ -178,7 +182,7 @@ def test_run_strategy_cli_once_flag():
             dry_run=False,
             execute_once=True,
             kite=mock_kite,
-            strategy_max_loss=10000.0,
+            strategy_max_loss=0.0,
             order_type="LIMIT",
             limit_buffer_pct=0.05,
             ignore_holidays=False,
@@ -189,15 +193,15 @@ def test_run_strategy_cli_once_flag():
             atr_multiplier=1.25,
             target_price=30.0,
             use_leg_sl=True,
-            trail_to_cost=True
+            trail_to_cost=False
         )
 
 
 def test_strangle_desk_run_session_sl_removed_and_target_exit(tmp_path):
     mock_kite = MagicMock()
     mock_kite.instruments.return_value = [
-        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26NOV24200CE", "expiry": "2026-11-26", "strike": 24200, "lot_size": 65},
-        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26NOV23700PE", "expiry": "2026-11-26", "strike": 23700, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26NOV24200CE", "expiry": "2099-12-31", "strike": 24200, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26NOV23700PE", "expiry": "2099-12-31", "strike": 23700, "lot_size": 65},
     ]
     # 1st call to ltp: strike discovery
     # 2nd call to ltp: monitoring loop (CE LTP 49.0 > 48.0 (+50%), PE hits Target 6.0 <= 6.2)
@@ -214,7 +218,7 @@ def test_strangle_desk_run_session_sl_removed_and_target_exit(tmp_path):
 
     with patch("strategy.strangle_desk.datetime") as mock_dt:
         mock_dt.now.return_value = datetime(2026, 11, 3, 10, 15)
-        state = desk.run_session(lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite, use_leg_sl=False)
+        state = desk.run_session(enforce_regime=False, lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite, use_leg_sl=False)
 
     assert state is not None
     assert state["status"] == "COMPLETED"
@@ -231,8 +235,8 @@ def test_strangle_desk_run_session_sl_removed_and_target_exit(tmp_path):
 def test_strangle_desk_run_session_single_leg_sl_exit(tmp_path):
     mock_kite = MagicMock()
     mock_kite.instruments.return_value = [
-        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26NOV24200CE", "expiry": "2026-11-26", "strike": 24200, "lot_size": 65},
-        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26NOV23700PE", "expiry": "2026-11-26", "strike": 23700, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26NOV24200CE", "expiry": "2099-12-31", "strike": 24200, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26NOV23700PE", "expiry": "2099-12-31", "strike": 23700, "lot_size": 65},
     ]
     # CE Entry: 32.0 (SL 48.0), PE Entry: 31.0
     # Tick 2: CE LTP 49.0 (> 48.0 SL), PE LTP 25.0 (> 6.2 target)
@@ -248,7 +252,7 @@ def test_strangle_desk_run_session_single_leg_sl_exit(tmp_path):
 
     with patch("strategy.strangle_desk.datetime") as mock_dt:
         mock_dt.now.return_value = datetime(2026, 11, 3, 10, 15)
-        state = desk.run_session(lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite, use_leg_sl=True, trail_to_cost=True)
+        state = desk.run_session(enforce_regime=False, lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite, use_leg_sl=True, leg_sl_pct=0.50, trail_to_cost=True)
 
     assert state is not None
     assert state["status"] == "OPEN"
@@ -262,8 +266,8 @@ def test_strangle_desk_run_session_single_leg_sl_exit(tmp_path):
 def test_strangle_desk_run_session_no_exit_when_sl_exceeded_and_no_target(tmp_path):
     mock_kite = MagicMock()
     mock_kite.instruments.return_value = [
-        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26NOV24200CE", "expiry": "2026-11-26", "strike": 24200, "lot_size": 65},
-        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26NOV23700PE", "expiry": "2026-11-26", "strike": 23700, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26NOV24200CE", "expiry": "2099-12-31", "strike": 24200, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26NOV23700PE", "expiry": "2099-12-31", "strike": 23700, "lot_size": 65},
     ]
     # In legacy mode (use_leg_sl=False), individual leg SL is bypassed
     mock_kite.ltp.side_effect = [
@@ -277,7 +281,7 @@ def test_strangle_desk_run_session_no_exit_when_sl_exceeded_and_no_target(tmp_pa
 
     with patch("strategy.strangle_desk.datetime") as mock_dt:
         mock_dt.now.return_value = datetime(2026, 11, 3, 10, 15)
-        state = desk.run_session(lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite, use_leg_sl=False)
+        state = desk.run_session(enforce_regime=False, lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite, use_leg_sl=False)
 
     assert state is not None
     assert state["status"] == "OPEN"
@@ -290,8 +294,8 @@ def test_strangle_desk_run_session_no_exit_when_sl_exceeded_and_no_target(tmp_pa
 def test_strangle_desk_run_session_time_exit(tmp_path):
     mock_kite = MagicMock()
     mock_kite.instruments.return_value = [
-        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26NOV24200CE", "expiry": "2026-11-26", "strike": 24200, "lot_size": 65},
-        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26NOV23700PE", "expiry": "2026-11-26", "strike": 23700, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26NOV24200CE", "expiry": "2099-12-31", "strike": 24200, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26NOV23700PE", "expiry": "2099-12-31", "strike": 23700, "lot_size": 65},
     ]
     mock_kite.ltp.return_value = {
         "NFO:NIFTY26NOV24200CE": {"last_price": 32.0},
@@ -302,10 +306,10 @@ def test_strangle_desk_run_session_time_exit(tmp_path):
     om = OrderManager(mode="PAPER", kite=mock_kite)
     desk = StrangleDesk(order_manager=om, state_file=state_file)
 
-    # Freeze time past 15:00
+    # Freeze time past 15:15
     with patch("strategy.strangle_desk.datetime") as mock_dt:
-        mock_dt.now.return_value = datetime(2026, 11, 3, 15, 5)
-        state = desk.run_session(lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite)
+        mock_dt.now.return_value = datetime(2026, 11, 3, 15, 16)
+        state = desk.run_session(enforce_regime=False, lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite)
 
     assert state is not None
     assert state["status"] == "COMPLETED"
@@ -318,8 +322,8 @@ def test_strangle_desk_run_session_time_exit(tmp_path):
 def test_strangle_desk_run_session_1445_cutoff_exit(tmp_path):
     mock_kite = MagicMock()
     mock_kite.instruments.return_value = [
-        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26NOV24200CE", "expiry": "2026-11-26", "strike": 24200, "lot_size": 65},
-        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26NOV23700PE", "expiry": "2026-11-26", "strike": 23700, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26NOV24200CE", "expiry": "2099-12-31", "strike": 24200, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26NOV23700PE", "expiry": "2099-12-31", "strike": 23700, "lot_size": 65},
     ]
     mock_kite.ltp.return_value = {
         "NFO:NIFTY26NOV24200CE": {"last_price": 32.0},
@@ -330,10 +334,10 @@ def test_strangle_desk_run_session_1445_cutoff_exit(tmp_path):
     om = OrderManager(mode="PAPER", kite=mock_kite)
     desk = StrangleDesk(order_manager=om, state_file=state_file)
 
-    # Freeze time at 14:46 (past 14:45 cutoff)
+    # Freeze time at 15:16 (past 15:15 cutoff)
     with patch("strategy.strangle_desk.datetime") as mock_dt:
-        mock_dt.now.return_value = datetime(2026, 11, 3, 14, 46)
-        state = desk.run_session(lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite)
+        mock_dt.now.return_value = datetime(2026, 11, 3, 15, 16)
+        state = desk.run_session(enforce_regime=False, lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite)
 
     assert state is not None
     assert state["status"] == "COMPLETED"
@@ -346,8 +350,8 @@ def test_strangle_desk_run_session_1445_cutoff_exit(tmp_path):
 def test_strangle_desk_run_session_dry_run(tmp_path):
     mock_kite = MagicMock()
     mock_kite.instruments.return_value = [
-        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26NOV24200CE", "expiry": "2026-11-26", "strike": 24200, "lot_size": 65},
-        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26NOV23700PE", "expiry": "2026-11-26", "strike": 23700, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26NOV24200CE", "expiry": "2099-12-31", "strike": 24200, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26NOV23700PE", "expiry": "2099-12-31", "strike": 23700, "lot_size": 65},
     ]
     mock_kite.ltp.return_value = {
         "NFO:NIFTY26NOV24200CE": {"last_price": 32.0},
@@ -399,8 +403,8 @@ def test_load_historical_nifty_data_chunked_kite_fetch(monkeypatch):
 def test_strangle_desk_run_session_strategy_max_loss_exit(tmp_path):
     mock_kite = MagicMock()
     mock_kite.instruments.return_value = [
-        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26NOV24200CE", "expiry": "2026-11-26", "strike": 24200, "lot_size": 65},
-        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26NOV23700PE", "expiry": "2026-11-26", "strike": 23700, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26NOV24200CE", "expiry": "2099-12-31", "strike": 24200, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26NOV23700PE", "expiry": "2099-12-31", "strike": 23700, "lot_size": 65},
     ]
     # CE Entry: 35.0, PE Entry: 35.0. Total qty = 650.
     # At tick 2: CE LTP 52.0 (loss = (52 - 35) * 650 = 11,050).
@@ -417,6 +421,7 @@ def test_strangle_desk_run_session_strategy_max_loss_exit(tmp_path):
     with patch("strategy.strangle_desk.datetime") as mock_dt:
         mock_dt.now.return_value = datetime(2026, 11, 3, 10, 15)
         state = desk.run_session(
+            enforce_regime=False,
             lots=10,
             poll_seconds=0,
             dry_run=False,
@@ -438,8 +443,8 @@ def test_strangle_desk_run_session_strategy_max_loss_exit(tmp_path):
 def test_strangle_desk_run_session_single_leg_10k_loss_exit(tmp_path):
     mock_kite = MagicMock()
     mock_kite.instruments.return_value = [
-        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26NOV24200CE", "expiry": "2026-11-26", "strike": 24200, "lot_size": 65},
-        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26NOV23700PE", "expiry": "2026-11-26", "strike": 23700, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26NOV24200CE", "expiry": "2099-12-31", "strike": 24200, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26NOV23700PE", "expiry": "2099-12-31", "strike": 23700, "lot_size": 65},
     ]
     # CE Entry: 35.0, PE Entry: 35.0. Total qty = 650.
     # At tick 2: CE LTP 52.0 (loss = (52 - 35) * 650 = 11,050).
@@ -457,6 +462,7 @@ def test_strangle_desk_run_session_single_leg_10k_loss_exit(tmp_path):
     with patch("strategy.strangle_desk.datetime") as mock_dt:
         mock_dt.now.return_value = datetime(2026, 11, 3, 10, 15)
         state = desk.run_session(
+            enforce_regime=False,
             lots=10,
             poll_seconds=0,
             dry_run=False,
@@ -505,7 +511,7 @@ def test_run_strategy_cli_max_loss_flag():
             atr_multiplier=1.25,
             target_price=30.0,
             use_leg_sl=True,
-            trail_to_cost=True
+            trail_to_cost=False
         )
 
 
@@ -539,7 +545,7 @@ def test_run_strategy_cli_strategy_max_loss_flag():
             atr_multiplier=1.25,
             target_price=30.0,
             use_leg_sl=True,
-            trail_to_cost=True
+            trail_to_cost=False
         )
 
 
@@ -575,7 +581,7 @@ def test_run_strategy_cli_order_type_and_holiday_flags():
             dry_run=False,
             execute_once=True,
             kite=mock_kite,
-            strategy_max_loss=10000.0,
+            strategy_max_loss=0.0,
             order_type="MARKET",
             limit_buffer_pct=0.08,
             ignore_holidays=True,
@@ -586,7 +592,7 @@ def test_run_strategy_cli_order_type_and_holiday_flags():
             atr_multiplier=1.25,
             target_price=30.0,
             use_leg_sl=True,
-            trail_to_cost=True
+            trail_to_cost=False
         )
 
 
@@ -609,7 +615,7 @@ def test_run_strategy_cli_order_timeout_flag():
             dry_run=False,
             execute_once=True,
             kite=mock_kite,
-            strategy_max_loss=10000.0,
+            strategy_max_loss=0.0,
             order_type="LIMIT",
             limit_buffer_pct=0.05,
             ignore_holidays=False,
@@ -620,7 +626,7 @@ def test_run_strategy_cli_order_timeout_flag():
             atr_multiplier=1.25,
             target_price=30.0,
             use_leg_sl=True,
-            trail_to_cost=True
+            trail_to_cost=False
         )
 
 
@@ -647,8 +653,8 @@ def test_run_strategy_cli_log_flags(tmp_path):
 def test_strangle_desk_run_session_order_timeout_zero_fill_aborts(tmp_path):
     mock_kite = MagicMock()
     mock_kite.instruments.return_value = [
-        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26NOV24200CE", "expiry": "2026-11-26", "strike": 24200, "lot_size": 65},
-        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26NOV23700PE", "expiry": "2026-11-26", "strike": 23700, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26NOV24200CE", "expiry": "2099-12-31", "strike": 24200, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26NOV23700PE", "expiry": "2099-12-31", "strike": 23700, "lot_size": 65},
     ]
     mock_kite.ltp.return_value = {
         "NFO:NIFTY26NOV24200CE": {"last_price": 32.0},
@@ -662,14 +668,16 @@ def test_strangle_desk_run_session_order_timeout_zero_fill_aborts(tmp_path):
         {"order_id": "ORD_CE_1", "status": "SUBMITTED"},
         {"order_id": "ORD_PE_1", "status": "SUBMITTED"}
     ]
-    # Simulate both orders still OPEN with 0 filled after timeout
+    # Simulate both orders still OPEN with 0 filled after timeout, then CANCELLED post-cancel
     om.get_order_status.side_effect = [
         {"order_id": "ORD_CE_1", "status": "OPEN", "filled_quantity": 0, "pending_quantity": 65, "average_price": 0.0},
-        {"order_id": "ORD_PE_1", "status": "OPEN", "filled_quantity": 0, "pending_quantity": 65, "average_price": 0.0}
+        {"order_id": "ORD_PE_1", "status": "OPEN", "filled_quantity": 0, "pending_quantity": 65, "average_price": 0.0},
+        {"order_id": "ORD_CE_1", "status": "CANCELLED", "filled_quantity": 0, "pending_quantity": 0, "average_price": 0.0},
+        {"order_id": "ORD_PE_1", "status": "CANCELLED", "filled_quantity": 0, "pending_quantity": 0, "average_price": 0.0},
     ]
 
     desk = StrangleDesk(order_manager=om, state_file=state_file)
-    res = desk.run_session(lots=1, order_timeout=1, poll_seconds=0, execute_once=True, kite=mock_kite)
+    res = desk.run_session(enforce_regime=False, lots=1, order_timeout=1, poll_seconds=0, execute_once=True, kite=mock_kite)
 
     assert res is not None
     assert res["status"] == "ABORTED"
@@ -685,8 +693,8 @@ def test_strangle_desk_run_session_order_timeout_zero_fill_aborts(tmp_path):
 def test_strangle_desk_run_session_partial_fill_aborts_and_squares_off(tmp_path):
     mock_kite = MagicMock()
     mock_kite.instruments.return_value = [
-        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26NOV24200CE", "expiry": "2026-11-26", "strike": 24200, "lot_size": 65},
-        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26NOV23700PE", "expiry": "2026-11-26", "strike": 23700, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26NOV24200CE", "expiry": "2099-12-31", "strike": 24200, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26NOV23700PE", "expiry": "2099-12-31", "strike": 23700, "lot_size": 65},
     ]
     mock_kite.ltp.return_value = {
         "NFO:NIFTY26NOV24200CE": {"last_price": 32.5},
@@ -700,14 +708,15 @@ def test_strangle_desk_run_session_partial_fill_aborts_and_squares_off(tmp_path)
         {"order_id": "ORD_CE_2", "status": "SUBMITTED"},
         {"order_id": "ORD_PE_2", "status": "SUBMITTED"}
     ]
-    # CE was completely filled (650 shares), PE only partially filled (130 shares)
+    # CE was completely filled (650 shares), PE only partially filled (130 shares), then CANCELLED post-cancel
     om.get_order_status.side_effect = [
         {"order_id": "ORD_CE_2", "status": "COMPLETE", "filled_quantity": 650, "pending_quantity": 0, "average_price": 32.0},
-        {"order_id": "ORD_PE_2", "status": "OPEN", "filled_quantity": 130, "pending_quantity": 520, "average_price": 31.0}
+        {"order_id": "ORD_PE_2", "status": "OPEN", "filled_quantity": 130, "pending_quantity": 520, "average_price": 31.0},
+        {"order_id": "ORD_PE_2", "status": "CANCELLED", "filled_quantity": 130, "pending_quantity": 0, "average_price": 31.0},
     ]
 
     desk = StrangleDesk(order_manager=om, state_file=state_file)
-    res = desk.run_session(lots=10, order_timeout=1, poll_seconds=0, execute_once=True, kite=mock_kite)
+    res = desk.run_session(enforce_regime=False, lots=10, order_timeout=1, poll_seconds=0, execute_once=True, kite=mock_kite)
 
     assert res is not None
     assert res["status"] == "ABORTED"
@@ -820,7 +829,7 @@ def test_strangle_desk_run_session_ce_entry_exception(tmp_path):
             "ce": {"symbol": "NIFTY26N0924300CE", "ltp": 30.5, "sl_price": 45.75, "target_price": 6.1},
             "pe": {"symbol": "NIFTY26N0923800PE", "ltp": 31.0, "sl_price": 46.5, "target_price": 6.2},
         }
-        res = desk.run_session(lots=1, kite=mock_kite, execute_once=True)
+        res = desk.run_session(enforce_regime=False, lots=1, kite=mock_kite, execute_once=True)
 
     assert res["status"] == "ABORTED"
     assert "Failed to place CE entry order" in res["reason"]
@@ -849,7 +858,7 @@ def test_strangle_desk_run_session_pe_entry_exception_cleans_up_ce(tmp_path):
             "ce": {"symbol": "NIFTY26N0924300CE", "ltp": 30.5, "sl_price": 45.75, "target_price": 6.1},
             "pe": {"symbol": "NIFTY26N0923800PE", "ltp": 31.0, "sl_price": 46.5, "target_price": 6.2},
         }
-        res = desk.run_session(lots=1, kite=mock_kite, execute_once=True)
+        res = desk.run_session(enforce_regime=False, lots=1, kite=mock_kite, execute_once=True)
 
     assert res["status"] == "ABORTED"
     assert "Failed to place PE entry order" in res["reason"]
@@ -1168,7 +1177,7 @@ def test_no_preflight_equity_margin_check_proceeds_to_entry(tmp_path):
             "ce": {"symbol": "NIFTY26N0924300CE", "ltp": 30.5, "sl_price": 45.75, "target_price": 6.1},
             "pe": {"symbol": "NIFTY26N0923800PE", "ltp": 31.0, "sl_price": 46.5, "target_price": 6.2},
         }
-        res = desk.run_session(lots=2, kite=mock_kite, execute_once=True, ignore_holidays=True)
+        res = desk.run_session(enforce_regime=False, lots=2, kite=mock_kite, execute_once=True, ignore_holidays=True)
         # Pre-flight equity margin check removed: does not abort, sells both CE and PE legs directly
         assert res is not None
         assert mock_om.sell.call_count == 2
@@ -1277,6 +1286,7 @@ def test_run_session_skips_when_morning_filter_triggered(tmp_path):
 
     with patch.object(desk, "check_morning_trend_filter", return_value=(True, {"range_pts": 200.0, "range_pct": 0.83, "triggered": True})):
         res = desk.run_session(
+            enforce_regime=False,
             underlying="NIFTY",
             lots=10,
             kite=mock_kite,
@@ -1293,6 +1303,91 @@ def test_run_session_skips_when_morning_filter_triggered(tmp_path):
         # Ensure state persisted
         saved_state = desk.load_state()
         assert saved_state["status"] == "SKIPPED_TREND_DAY"
+
+
+def test_run_session_skips_when_directional_regime(tmp_path):
+    import json
+
+    state_file = tmp_path / "trades_today.json"
+    regime_file = tmp_path / "nifty_regime.json"
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    regime_file.write_text(
+        json.dumps({
+            "timestamp": f"{today_str}T09:45:05+05:30",
+            "regime": "DIRECTIONAL",
+            "direction": "BULLISH",
+            "confidence": 0.85,
+            "source": "OPENING_RANGE_V1",
+        }),
+        encoding="utf-8",
+    )
+
+    mock_om = MagicMock()
+    mock_notifier = MagicMock()
+    desk = StrangleDesk(
+        order_manager=mock_om,
+        state_file=state_file,
+        notifier=mock_notifier,
+        regime_file=regime_file,
+    )
+    mock_kite = MagicMock()
+
+    res = desk.run_session(
+        underlying="NIFTY",
+        lots=10,
+        kite=mock_kite,
+        ignore_holidays=True,
+    )
+
+    assert res["status"] == "SKIPPED_DIRECTIONAL_REGIME"
+    assert "DIRECTIONAL" in res["reason"]
+    mock_om.sell.assert_not_called()
+    mock_notifier.send_message.assert_called_once()
+    saved = desk.load_state()
+    assert saved["status"] == "SKIPPED_DIRECTIONAL_REGIME"
+
+
+def test_run_session_skips_when_cash_skip_regime(tmp_path):
+    import json
+
+    state_file = tmp_path / "trades_today.json"
+    regime_file = tmp_path / "nifty_regime.json"
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    regime_file.write_text(
+        json.dumps({
+            "timestamp": f"{today_str}T09:45:05+05:30",
+            "regime": "CASH_SKIP",
+            "direction": "NEUTRAL",
+            "confidence": 0.90,
+            "source": "OPENING_RANGE_V1",
+        }),
+        encoding="utf-8",
+    )
+
+    mock_om = MagicMock()
+    mock_notifier = MagicMock()
+    desk = StrangleDesk(
+        order_manager=mock_om,
+        state_file=state_file,
+        notifier=mock_notifier,
+        regime_file=regime_file,
+    )
+    mock_kite = MagicMock()
+
+    res = desk.run_session(
+        underlying="NIFTY",
+        lots=10,
+        kite=mock_kite,
+        ignore_holidays=True,
+    )
+
+    assert res["status"] == "SKIPPED_CASH_REGIME"
+    assert "CASH_SKIP" in res["reason"]
+    mock_om.sell.assert_not_called()
+    mock_notifier.send_message.assert_called_once()
+    saved = desk.load_state()
+    assert saved["status"] == "SKIPPED_CASH_REGIME"
+
 
 
 def test_run_strategy_cli_morning_filter_flags():
@@ -1374,13 +1469,357 @@ def test_strangle_desk_concurrent_entry_order_placement(tmp_path):
             "ce": {"symbol": "NIFTY26N0925300CE", "strike": 25300, "ltp": 30.0, "sl_price": 45.0, "target_price": 6.0},
             "pe": {"symbol": "NIFTY26N0924700PE", "strike": 24700, "ltp": 30.0, "sl_price": 45.0, "target_price": 6.0},
         }
-        res = desk.run_session(lots=1, kite=mock_kite, execute_once=True, morning_filter=False, ignore_holidays=True)
+        res = desk.run_session(enforce_regime=False, lots=1, kite=mock_kite, execute_once=True, morning_filter=False, ignore_holidays=True)
 
     assert res["status"] == "OPEN"
     # Verify both calls were executed across distinct threads (concurrently)
     assert len(threads_seen) == 2
     # Verify that the two calls started within 20ms of each other (parallel dispatch)
     assert abs(call_times[0] - call_times[1]) < 0.04
+
+
+def test_safe_exit_leg_tracks_partial_fills_and_escalates(tmp_path):
+    state_file = tmp_path / "trades_today.json"
+    mock_om = MagicMock()
+    mock_om.mode = "LIVE"
+    desk = StrangleDesk(order_manager=mock_om, state_file=state_file)
+    state = {
+        "date": "2026-11-26",
+        "status": "OPEN",
+        "ce": {"symbol": "NIFTY26NOV24300CE", "status": "OPEN", "entry_price": 30.0},
+        "pe": {"symbol": "NIFTY26NOV23800PE", "status": "OPEN", "entry_price": 30.0},
+    }
+
+    # Poll 1: 325/650 filled on LIMIT timeout -> stays OPEN with exit_filled_qty=325
+    mock_om.buy_to_cover.return_value = {"order_id": "ORD_PART_1", "status": "SUBMITTED"}
+    with patch.object(desk, "wait_for_order_completion") as mock_wait:
+        mock_wait.side_effect = [
+            {"status": "OPEN", "filled_quantity": 325, "pending_quantity": 325},
+            {"status": "CANCELLED", "filled_quantity": 325, "average_price": 46.0},
+        ]
+        ok = desk._safe_exit_leg("ce", "NIFTY26NOV24300CE", 650, 46.0, "STOP_LOSS", "LIMIT", 0.05, state)
+        assert ok is False
+        assert state["ce"]["status"] == "OPEN"
+        assert state["ce"]["exit_filled_qty"] == 325
+
+    # Poll 2: retries ONLY remaining 325 (never 650!) and escalates to MARKET if LIMIT times out
+    mock_om.buy_to_cover.reset_mock()
+    mock_om.buy_to_cover.side_effect = [
+        {"order_id": "ORD_PART_2", "status": "SUBMITTED"},
+        {"order_id": "ORD_MKT_3", "status": "SUBMITTED"},
+    ]
+    with patch.object(desk, "wait_for_order_completion") as mock_wait:
+        mock_wait.side_effect = [
+            {"status": "OPEN", "filled_quantity": 0, "pending_quantity": 325},
+            {"status": "CANCELLED", "filled_quantity": 0},
+            {"status": "COMPLETE", "filled_quantity": 325, "average_price": 48.0},
+        ]
+        ok = desk._safe_exit_leg("ce", "NIFTY26NOV24300CE", 650, 47.0, "STOP_LOSS", "LIMIT", 0.05, state, escalate_to_market=True)
+        assert ok is True
+        assert state["ce"]["status"] == "CLOSED"
+        assert state["ce"]["exit_filled_qty"] == 650
+        assert state["ce"]["exit_price"] == 47.0  # weighted (46 + 48) / 2
+        assert mock_om.buy_to_cover.call_args_list[0].args[1] == 325
+        assert mock_om.buy_to_cover.call_args_list[1].args[1] == 325
+        assert mock_om.buy_to_cover.call_args_list[1].kwargs["order_type"] == "MARKET"
+
+
+def test_morning_login_with_existing_kite_preserves_peer_session():
+    om = MagicMock()
+    desk = StrangleDesk(order_manager=om)
+    existing_kite = MagicMock()
+    existing_kite.profile.return_value = {"user_name": "Trader", "user_id": "TC4648"}
+
+    with patch("kite.client.get_kite_client") as mock_force, \
+         patch.object(desk, "_ensure_kite_session", return_value=existing_kite):
+        res = desk.perform_daily_morning_login(kite=existing_kite)
+        assert res is existing_kite
+        mock_force.assert_not_called()
+
+
+def test_10k_exit_underwater_surviving_leg_no_same_tick_cascade(tmp_path):
+    fixed_now = datetime.now().replace(hour=10, minute=15, second=0, microsecond=0)
+    today_str = fixed_now.strftime("%Y-%m-%d")
+    state_file = tmp_path / "trades_today.json"
+    state = {
+        "date": today_str,
+        "status": "OPEN",
+        "quantity": 650,
+        "ce": {"symbol": "NIFTY26N24300CE", "entry_price": 30.0, "sl_price": 45.0, "target_price": 6.0, "status": "OPEN"},
+        "pe": {"symbol": "NIFTY26N23800PE", "entry_price": 30.0, "sl_price": 45.0, "target_price": 6.0, "status": "OPEN"},
+    }
+    om = MagicMock()
+    om.mode = "PAPER"
+    om.buy_to_cover.return_value = {"order_id": "P_1", "status": "COMPLETE"}
+    desk = StrangleDesk(order_manager=om, state_file=state_file)
+    desk.save_state(state)
+
+    # Combined loss: CE -6,500 (ltp 40), PE -4,225 (ltp 36.5 > 30 entry) = -10,725 >= 10k!
+    mock_kite = MagicMock()
+    mock_kite.positions.return_value = {"net": []}
+    mock_kite.ltp.return_value = {
+        "NFO:NIFTY26N24300CE": {"last_price": 40.0},
+        "NFO:NIFTY26N23800PE": {"last_price": 36.5},
+    }
+    with patch.object(desk, "_ensure_kite_session", return_value=mock_kite), \
+         patch("strategy.strangle_desk.datetime") as mock_dt:
+        mock_dt.now.return_value = fixed_now
+        res = desk.run_session(lots=10, kite=mock_kite, strategy_max_loss=10000.0, use_leg_sl=True, trail_to_cost=True, execute_once=True, ignore_holidays=True)
+
+    assert res["ce"]["status"] == "CLOSED"
+    assert res["ce"]["exit_reason"] == "SINGLE_LEG_10K_EXIT"
+    # Surviving PE leg MUST remain OPEN (NOT cascaded out in the same tick!) with cost trail pending
+    assert res["pe"]["status"] == "OPEN"
+    assert res["pe"]["cost_trail_pending"] is True
+    assert res["pe"]["sl_price"] == 45.0
+
+
+def test_run_scheduler_entry_window_handles_hour_rollover(tmp_path):
+    om = MagicMock()
+    om.mode = "PAPER"
+    desk = StrangleDesk(order_manager=om, state_file=tmp_path / "t.json")
+    mock_kite = MagicMock()
+    fake_now = datetime(2026, 11, 2, 10, 58, 0)
+    with patch("strategy.strangle_desk.datetime") as mock_dt, \
+         patch.object(desk, "perform_daily_morning_login", return_value=mock_kite), \
+         patch.object(desk, "run_session", return_value={"status": "COMPLETED"}) as mock_sess, \
+         patch("strategy.strangle_desk.time.sleep"):
+        mock_dt.now.return_value = fake_now
+        desk.run_scheduler(lots=1, kite=mock_kite, entry_time_str="10:56", exit_time_str="14:15", idle_sleep_seconds=1, max_iterations=1)
+        mock_sess.assert_called_once()
+        assert mock_sess.call_args.kwargs["exit_time_str"] == "14:15"
+
+
+def test_run_strategy_cli_exit_time_flag():
+    with patch("run_strategy.load_config"), \
+         patch("run_strategy.get_kite_client") as mock_kite_fn, \
+         patch("run_strategy.StrangleDesk") as mock_desk_cls:
+        mock_kite_fn.return_value = MagicMock()
+        mock_desk = MagicMock()
+        mock_desk_cls.return_value = mock_desk
+        exit_code = run_strategy_cli(["--paper", "--exit-time", "15:00", "--once"])
+        assert exit_code == 0
+        assert mock_desk.run_session.call_args.kwargs["exit_time_str"] == "15:00"
+
+
+def test_safe_exit_leg_partial_fill_on_cancelled_avoids_double_buy(tmp_path):
+    om = MagicMock()
+    om.mode = "LIVE"
+    om.product = "MIS"
+    om.buy_to_cover.side_effect = [
+        {"order_id": "ORD_LIM_1", "status": "SUBMITTED"},
+        {"order_id": "ORD_MKT_2", "status": "SUBMITTED"},
+    ]
+    desk = StrangleDesk(order_manager=om, state_file=tmp_path / "state.json")
+    state = {
+        "date": "2026-11-26",
+        "status": "OPEN",
+        "ce": {"symbol": "NIFTY26N2624300CE", "status": "OPEN", "entry_price": 30.0},
+        "pe": {"symbol": "NIFTY26N2623800PE", "status": "OPEN", "entry_price": 30.0},
+    }
+    with patch.object(desk, "wait_for_order_completion", side_effect=[
+        {"status": "CANCELLED", "filled_quantity": 260, "average_price": 46.0},
+        {"status": "COMPLETE", "filled_quantity": 390, "average_price": 48.0},
+    ]):
+        ok = desk._safe_exit_leg(
+            "ce", "NIFTY26N2624300CE", 650, 46.0, "TIME_EXIT", "LIMIT", 0.05, state, escalate_to_market=True
+        )
+    assert ok is True
+    assert state["ce"]["status"] == "CLOSED"
+    assert state["ce"]["exit_filled_qty"] == 650
+    # Second buy_to_cover (MARKET) must request only remaining 390, not full 650!
+    assert om.buy_to_cover.call_args_list[1].args[1] == 390
+    assert state["ce"]["exit_price"] == 47.2
+
+
+def test_paper_and_live_default_state_files_are_isolated():
+    from strategy.strangle_desk import get_default_strangle_state_file
+    with patch.dict("os.environ", {}, clear=True):
+        live_p = get_default_strangle_state_file("LIVE")
+        paper_p = get_default_strangle_state_file("PAPER")
+        assert live_p.name == "trades_today.json"
+        assert paper_p.name == "paper_trades_today.json"
+
+
+def test_reconcile_skips_mismatched_non_strangle_positions(tmp_path):
+    om = MagicMock()
+    om.mode = "LIVE"
+    desk = StrangleDesk(order_manager=om, state_file=tmp_path / "trades.json")
+    mock_kite = MagicMock()
+    mock_kite.instruments.return_value = [
+        {"tradingsymbol": "NIFTY26N2624400CE", "name": "NIFTY", "instrument_type": "CE", "expiry": date(2026, 12, 3), "strike": 24400.0, "lot_size": 65},
+        {"tradingsymbol": "NIFTY26N2623400PE", "name": "NIFTY", "instrument_type": "PE", "expiry": date(2026, 12, 3), "strike": 23400.0, "lot_size": 65},
+    ]
+    mock_kite.positions.return_value = {
+        "net": [
+            {"tradingsymbol": "NIFTY26N2624400CE", "exchange": "NFO", "product": "NRML", "quantity": -650, "average_price": 40.0},
+            {"tradingsymbol": "NIFTY26N2623400PE", "exchange": "NFO", "product": "NRML", "quantity": -325, "average_price": 38.0},
+        ]
+    }
+    res = desk.reconcile_with_broker(mock_kite, target_expiry=date(2026, 12, 3))
+    assert res is None
+
+
+def test_run_session_skips_new_entry_after_cutoff(tmp_path):
+    om = MagicMock()
+    om.mode = "PAPER"
+    desk = StrangleDesk(order_manager=om, state_file=tmp_path / "trades.json")
+    fake_after_cutoff = datetime(2026, 11, 2, 14, 50, 0)
+    with patch("strategy.strangle_desk.datetime") as mock_dt:
+        mock_dt.now.return_value = fake_after_cutoff
+        res = desk.run_session(lots=1, kite=MagicMock(), check_market_hours=True, ignore_holidays=True, exit_time_str="14:45")
+    assert res["status"] == "AFTER_CUTOFF"
+    om.sell.assert_not_called()
+
+
+def test_nse_fixed_holidays_work_in_2027():
+    from strategy.holidays import is_trading_holiday
+    is_hol, reason = is_trading_holiday(date(2027, 1, 26))
+    assert is_hol is True
+    assert "Republic Day" in reason
+
+
+def test_failed_10k_exit_does_not_double_submit_sl_or_send_exit_alert(tmp_path):
+    fixed_now = datetime.now().replace(hour=10, minute=15, second=0, microsecond=0)
+    today_str = fixed_now.strftime("%Y-%m-%d")
+    om = MagicMock()
+    om.mode = "LIVE"
+    om.product = "MIS"
+    notifier = MagicMock()
+    desk = StrangleDesk(order_manager=om, state_file=tmp_path / "trades.json", notifier=notifier)
+    desk.save_state({
+        "date": today_str,
+        "status": "OPEN",
+        "mode": "LIVE",
+        "quantity": 650,
+        "ce": {"symbol": "NIFTY26N2624300CE", "entry_price": 30.0, "sl_price": 45.0, "target_price": 6.0, "status": "OPEN"},
+        "pe": {"symbol": "NIFTY26N2623800PE", "entry_price": 30.0, "sl_price": 45.0, "target_price": 6.0, "status": "OPEN"},
+    })
+    mock_kite = MagicMock()
+    mock_kite.positions.return_value = {
+        "net": [
+            {"tradingsymbol": "NIFTY26N2624300CE", "exchange": "NFO", "quantity": -650},
+            {"tradingsymbol": "NIFTY26N2623800PE", "exchange": "NFO", "quantity": -650},
+        ]
+    }
+    mock_kite.ltp.return_value = {
+        "NFO:NIFTY26N2624300CE": {"last_price": 50.0},  # Both >= 10k loss AND >= sl_price 45
+        "NFO:NIFTY26N2623800PE": {"last_price": 28.0},
+    }
+    with patch.object(desk, "_ensure_kite_session", return_value=mock_kite), \
+         patch("strategy.strangle_desk.datetime") as mock_dt, \
+         patch.object(desk, "_safe_exit_leg", return_value=False) as mock_exit:
+        mock_dt.now.return_value = fixed_now
+        desk.run_session(lots=10, kite=mock_kite, strategy_max_loss=10000.0, use_leg_sl=True, execute_once=True, ignore_holidays=True)
+    # _safe_exit_leg must only be tried ONCE this tick (never re-tried as STOP_LOSS in Block #3)
+    assert mock_exit.call_count == 1
+    assert mock_exit.call_args.args[4] == "SINGLE_LEG_10K_EXIT"
+    notifier.send_message.assert_not_called()
+
+
+def test_run_strategy_cli_live_once_enforces_check_market_hours():
+    with patch("run_strategy.load_config"), \
+         patch("run_strategy.get_kite_client") as mock_kite_fn, \
+         patch("run_strategy.OrderManager"), \
+         patch("run_strategy.StrangleDesk") as mock_desk_cls:
+        mock_kite_fn.return_value = MagicMock()
+        mock_desk = MagicMock()
+        mock_desk_cls.return_value = mock_desk
+        exit_code = run_strategy_cli(["--live", "--once"])
+        assert exit_code == 0
+        assert mock_desk.run_session.call_args.kwargs["check_market_hours"] is True
+
+
+def test_run_strategy_cli_logs_kite_profile_and_nifty_ltp(capsys):
+    mock_kite = MagicMock()
+    mock_kite.profile.return_value = {"user_name": "Sharad", "user_id": "AB1234"}
+    mock_kite.ltp.return_value = {"NSE:NIFTY 50": {"last_price": 24150.25}}
+
+    with patch("run_strategy.load_config"), \
+         patch("run_strategy.get_kite_client", return_value=mock_kite), \
+         patch("run_strategy.OrderManager"), \
+         patch("run_strategy.StrangleDesk"):
+        exit_code = run_strategy_cli(["--live", "--once"])
+
+    captured = capsys.readouterr().out
+    assert exit_code == 0
+    assert "Kite connection verified: Sharad (AB1234)" in captured
+    assert "NIFTY 50 live data check OK: LTP = Rs 24150.25" in captured
+
+
+def test_run_session_skips_when_max_adr14_exceeded(tmp_path):
+    om = OrderManager(mode="PAPER")
+    notifier = MagicMock()
+    desk = StrangleDesk(order_manager=om, state_file=tmp_path / "state.json", notifier=notifier)
+    mock_kite = MagicMock()
+
+    with patch.object(desk, "_ensure_kite_session", return_value=mock_kite), \
+         patch("strategy.strangle_desk.fetch_daily_adr", return_value=285.5):
+        res = desk.run_session(
+            lots=5,
+            kite=mock_kite,
+            execute_once=True,
+            ignore_holidays=True,
+            max_adr14=220.0,
+        )
+
+    assert res["status"] == "SKIPPED_TREND_DAY"
+    assert res["filter_details"]["adr14"] == 285.5
+    notifier.send_message.assert_called_once()
+
+
+def test_run_strategy_cli_passes_max_adr14():
+    with patch("run_strategy.load_config"), \
+         patch("run_strategy.get_kite_client", return_value=MagicMock()), \
+         patch("run_strategy.OrderManager"), \
+         patch("run_strategy.StrangleDesk") as mock_desk_cls:
+        mock_desk = MagicMock()
+        mock_desk_cls.return_value = mock_desk
+        exit_code = run_strategy_cli(["--paper", "--once", "--max-adr14", "220"])
+        assert exit_code == 0
+        assert mock_desk.run_session.call_args.kwargs["max_adr14"] == 220.0
+
+
+def test_run_scheduler_sends_sod_desk_plan_telegram(tmp_path):
+    om = MagicMock()
+    om.mode = "LIVE"
+    mock_notifier = MagicMock()
+    desk = StrangleDesk(order_manager=om, state_file=tmp_path / "t.json", notifier=mock_notifier)
+    mock_kite = MagicMock()
+    fake_now = datetime(2026, 11, 2, 9, 16, 0)
+
+    with patch("strategy.strangle_desk.datetime") as mock_dt, \
+         patch.object(desk, "perform_daily_morning_login", return_value=mock_kite), \
+         patch("strategy.strangle_desk.fetch_daily_adr", return_value=303.0), \
+         patch("strategy.strangle_desk.time.sleep"):
+        mock_dt.now.return_value = fake_now
+        desk.run_scheduler(lots=12, kite=mock_kite, max_adr14=220.0, idle_sleep_seconds=1, max_iterations=1)
+
+    mock_notifier.send_message.assert_called_once()
+    msg = mock_notifier.send_message.call_args.args[0]
+    assert "Daily Desk Plan" in msg
+    assert "303.0 pts" in msg
+    assert "Desk 1 (Strangle):</b> PAUSED" in msg
+    assert "Desk 4 (Directional ORB):</b> ACTIVE" in msg
+
+
+def test_run_strategy_wires_regime_classifier_by_default(tmp_path):
+    with patch("run_strategy.load_config"), \
+         patch("run_strategy.get_kite_client"), \
+         patch("run_strategy.StrangleDesk") as mock_desk_cls:
+        mock_desk = MagicMock()
+        mock_desk.state_file = tmp_path / "trades_today.json"
+        mock_desk_cls.return_value = mock_desk
+        exit_code = run_strategy_cli(["--paper", "--once"])
+        assert exit_code == 0
+        kwargs = mock_desk_cls.call_args.kwargs
+        assert "regime_classifier" in kwargs
+        from strategy.nifty_regime import NiftyRegimeClassifier
+        assert isinstance(kwargs["regime_classifier"], NiftyRegimeClassifier)
+
+
+
+
 
 
 
