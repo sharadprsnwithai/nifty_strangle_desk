@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -67,11 +67,20 @@ def _empty_backtest_result() -> Dict[str, Any]:
     }
 
 
-def get_weekly_expiry_for_date(d: date, expiry_weekday: int = 1) -> Tuple[date, bool]:
+def get_weekly_expiry_for_date(
+    d: date,
+    expiry_weekday: int | Callable[[date], int | Tuple[date, bool]] = 1,
+) -> Tuple[date, bool]:
     """
     Return `(target_expiry, is_zero_dte)`.
     NSE NIFTY weekly expiry is Tuesday (weekday 1); 0-DTE shifts to next week.
     """
+    if callable(expiry_weekday):
+        resolved = expiry_weekday(d)
+        if isinstance(resolved, tuple):
+            expiry, is_0dte = resolved
+            return expiry, bool(is_0dte)
+        expiry_weekday = int(resolved)
     days_to_expiry = (expiry_weekday - d.weekday()) % 7
     current_expiry = d + timedelta(days=days_to_expiry)
     if d == current_expiry:
@@ -244,6 +253,7 @@ def _apply_portfolio_stop_on_bar(
 def _evaluate_leg_on_bar(
     leg: _BacktestLeg,
     other: _BacktestLeg,
+    trade_date: date,
     bar_high: float,
     bar_low: float,
     bar_close: float,
@@ -290,7 +300,7 @@ def _evaluate_leg_on_bar(
                 other_px = black_76_price(bar_close, other.strike, curr_dte, iv, r, other.opt_type)
                 comb_pnl = ((leg.entry_price - leg.target_price) + (other.entry_price - other_px)) * total_qty
                 if roll_untested and comb_pnl <= 0 and not rolled_today:
-                    rc = calculate_trade_costs(leg.entry_price, leg.target_price, total_qty, slippage_per_share=slippage)
+                    rc = calculate_trade_costs(leg.entry_price, leg.target_price, total_qty, slippage_per_share=slippage, trade_date=trade_date)
                     roll_gross = rc["gross_pnl"]
                     roll_taxes = rc["statutory_taxes"]
                     roll_slip = rc["total_slippage"]
@@ -318,7 +328,7 @@ def _simulate_single_day(
     slippage: float,
     total_qty: int,
     r: float,
-    expiry_weekday: int,
+    expiry_weekday: int | Callable[[date], int | Tuple[date, bool]],
     strategy_max_loss: Optional[float],
     use_leg_sl: bool,
     leg_sl_pct: float,
@@ -410,7 +420,7 @@ def _simulate_single_day(
                 if not leg.active or prev_stopped:
                     continue
                 stopped, rolled_today, rg, rt, rs = _evaluate_leg_on_bar(
-                    leg, other, bar_high, bar_low, bar_close, curr_dte, iv, r,
+                    leg, other, t_date, bar_high, bar_low, bar_close, curr_dte, iv, r,
                     total_qty, slippage, leg_sl_pct, use_leg_sl,
                     trail_opposite_to_cost, roll_untested, rolled_today,
                 )
@@ -445,8 +455,8 @@ def _simulate_single_day(
             if leg.active:
                 leg.exit_price = round(black_76_price(float(exit_bar["close"]), leg.strike, curr_dte, iv, r, leg.opt_type), 2)
 
-    ce_cost = calculate_trade_costs(ce.entry_price, ce.exit_price, total_qty, slippage_per_share=slippage)
-    pe_cost = calculate_trade_costs(pe.entry_price, pe.exit_price, total_qty, slippage_per_share=slippage)
+    ce_cost = calculate_trade_costs(ce.entry_price, ce.exit_price, total_qty, slippage_per_share=slippage, trade_date=t_date)
+    pe_cost = calculate_trade_costs(pe.entry_price, pe.exit_price, total_qty, slippage_per_share=slippage, trade_date=t_date)
     day_gross_pnl = round(ce_cost["gross_pnl"] + pe_cost["gross_pnl"] + roll_gross_pnl, 2)
     day_taxes = round(ce_cost["statutory_taxes"] + pe_cost["statutory_taxes"] + roll_taxes, 2)
     day_slippage = round(ce_cost["total_slippage"] + pe_cost["total_slippage"] + roll_slippage, 2)
@@ -527,7 +537,7 @@ def run_backtest_simulation(
     lot_size: int = 65,
     iv: float = 0.13,
     r: float = 0.065,
-    expiry_weekday: int = 1,
+    expiry_weekday: int | Callable[[date], int | Tuple[date, bool]] = 1,
     strategy_max_loss: Optional[float] = 0.0,
     use_leg_sl: bool = True,
     leg_sl_pct: float = 0.70,

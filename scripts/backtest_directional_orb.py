@@ -2,9 +2,9 @@
 import argparse
 import logging
 import sys
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -95,7 +95,7 @@ def run_directional_orb_backtest(
     slippage: float = 0.50,
     iv: float = 0.13,
     r: float = 0.065,
-    expiry_weekday: int = 1,
+    expiry_weekday: int | Callable[[date], int | Tuple[date, bool]] = 1,
     orb_start_time: time = time(9, 15),
     min_orb_width_pct: float = 0.0,
     regime_min_adx: float = 0.0,
@@ -296,11 +296,11 @@ def run_directional_orb_backtest(
             exit_reason = "SESSION_END"
 
         if in_trade:
-            short_costs = calculate_trade_costs(short_entry_px, short_exit_px, qty, slippage_per_share=slippage)
+            short_costs = calculate_trade_costs(short_entry_px, short_exit_px, qty, slippage_per_share=slippage, trade_date=t_date)
             if hedge_width > 0:
                 # Long hedge leg: bought at entry, sold at exit (note: STT applies on sell side in real life;
                 # calculate_trade_costs models short-leg STT, which is a close approximation for spread cost)
-                hedge_costs = calculate_trade_costs(hedge_exit_px, hedge_entry_px, qty, slippage_per_share=slippage)
+                hedge_costs = calculate_trade_costs(hedge_exit_px, hedge_entry_px, qty, slippage_per_share=slippage, trade_date=t_date)
                 gross_pnl = round(short_costs["gross_pnl"] + hedge_costs["gross_pnl"], 2)
                 total_costs = round(short_costs["total_costs"] + hedge_costs["total_costs"], 2)
                 net_pnl = round(gross_pnl - total_costs, 2)

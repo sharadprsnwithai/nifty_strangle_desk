@@ -1,5 +1,5 @@
 # Sharad's Quantitative NIFTY Options Trading Desk
-A production-grade algorithmic NIFTY option-selling platform connected to the Zerodha Kite Connect API with automated headless TOTP 2FA authentication, two uncorrelated live NIFTY desks (`strangle-desk` & `directional-orb-desk`), off-market zero-hit safety guards, Telegram alert dispatching, and Docker containerization.
+A NIFTY option-selling platform connected to Zerodha Kite Connect with automated headless TOTP authentication, two existing execution desks (`strangle-desk` and `directional-orb-desk`), an alert-only RBR desk, Telegram notifications, and Docker support.
 ---
 ## Architecture Overview
 ```
@@ -117,11 +117,25 @@ uv run python scripts/backtest_directional_orb.py --single --orb-end 09:45 --otm
 uv run python scripts/backtest_directional_orb.py --fetch-kite --use-vix --days 20 --single --orb-end 09:45 --otm-offset 100 --leg-sl 0.50 --lots 10
 ```
 ---
+### 4. Desk 3: NIFTY 09:30 Range Break + Reversal (RBR)
+This desk is **Telegram alert-only**. It does not place, modify, or cancel broker orders. It ignores the 09:15 candle, uses 09:20/09:25 for the range, signals an ATM short PE/CE on a completed close outside the range, and allows one reversal after the first spot-boundary stop.
+
+```bash
+# Run RBR alert monitoring (one lot, 15:15 square-off)
+uv run python scripts/run_rbr_desk.py --underlying NIFTY --lots 1
+
+# Optional next-expiry selection, premium-near-Rs-20 hedge alerts, and 15:25 square-off
+uv run python scripts/run_rbr_desk.py --skip-0-1-dte --use-hedge --exit-time 15:25
+```
+
+See [docs/RBR_DESK.md](docs/RBR_DESK.md) for behavior, state handling, and execution limitations.
+---
 ## Docker & Container Deployment
 The platform is containerized using Docker and Docker Compose with `Asia/Kolkata` timezone pre-configured.
 ### `docker-compose.yml` Services:
-- `strangle-desk` runs the NIFTY ATR strangle at 10 lots from 10:00 to 15:10 IST, with a ₹10,000 combined loss trigger and rolling disabled.
-- `directional-orb-desk`: NIFTY 30m ORB Directional Option Selling Desk (10 Lots Live, `09:45` ORB, `100` OTM, `50%` SL, `15:10` EOD).
+- `strangle-desk` runs the NIFTY ATR strangle live at 10 lots from 10:00 to 15:10 IST with Telegram alerts, a ₹10,000 combined loss trigger, and rolling disabled.
+- `directional-orb-desk`: NIFTY 30m ORB Directional Option Selling Desk (10 Lots **Paper**, `--no-telegram`, `09:45` ORB, `100` OTM, `50%` SL, `15:10` EOD).
+- `orb-option-seller-desk`: NIFTY `09:20–09:30` Range-Break + Single-Reversal Option Selling Desk (10 Lots **Live** with Telegram alerts, TWAP/EMA/ADX/MTF-RSI filters, `5s` candle buffer, `15:10` EOD).
 
 ```bash
 # Start both desks in the background
