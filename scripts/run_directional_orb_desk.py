@@ -73,6 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--poll", type=int, default=5, help="Poll interval seconds (default: 5)")
     parser.add_argument("--ignore-holidays", action="store_true")
     parser.add_argument("--once", action="store_true", help="Run a single step and exit")
+    parser.add_argument("--no-telegram", action="store_true", help="Disable Telegram notifications for this desk")
     parser.add_argument("--log-level", choices=["DEBUG", "INFO", "WARNING", "ERROR"], default=os.getenv("LOG_LEVEL", "INFO"))
     parser.add_argument("--log-dir", type=str, default=os.getenv("LOG_DIR", "logs"))
     parser.add_argument("--state-file", type=str, default=None)
@@ -95,7 +96,7 @@ def main(args=None) -> int:
         check_market_hours=True,
         ignore_holidays=parsed.ignore_holidays,
     )
-    notifier = TelegramNotifier(bot_token=config.telegram_bot_token, chat_id=config.telegram_chat_id)
+    notifier = None if parsed.no_telegram else TelegramNotifier(bot_token=config.telegram_bot_token, chat_id=config.telegram_chat_id)
     om = OrderManager(mode=mode, kite=kite if mode == "LIVE" else None, product=parsed.product)
 
     regime_file_path = Path(parsed.regime_file) if parsed.regime_file else None

@@ -55,8 +55,36 @@ services:
       - ./logs:/app/logs
       - ./.env:/app/.env
     entrypoint: ["python", "scripts/run_directional_orb_desk.py"]
-    # Live Production (10 Lots, 09:45 ORB, 5m/15m RSI>50 Entry Only, 100 OTM, 50% SL, ADX>=18, No Width Cap, No Regime Lock, 15:10 exit):
-    command: ["--live", "--lots", "10", "--orb-end", "09:45", "--poll", "5", "--otm-offset", "100", "--leg-sl-pct", "0.50", "--no-max-loss", "--min-adx", "18", "--max-orb-width-pct", "0", "--no-regime-filter", "--exit-time", "15:10"]
+    # Paper Mode (Disabled Live; 10 Lots, 09:45 ORB, No Telegram Alerts, 15:10 exit):
+    command: ["--paper", "--no-telegram", "--lots", "10", "--orb-end", "09:45", "--poll", "5", "--otm-offset", "100", "--leg-sl-pct", "0.50", "--no-max-loss", "--min-adx", "18", "--max-orb-width-pct", "0", "--no-regime-filter", "--exit-time", "15:10"]
+
+  orb-option-seller-desk:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: orb-option-seller
+    container_name: nifty_orb_option_seller_desk
+    image: ${DOCKER_USER:-sharadprsn}/nifty_orb_option_seller_desk:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Kolkata
+      - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-5}
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./.env:/app/.env
+    entrypoint: ["python", "scripts/run_orb_option_seller_desk.py"]
+    # Live Production (10 Lots, 09:20-09:30 Range Break + Single Reversal, TWAP/EMA/ADX/MTF-RSI, 5s candle buffer, 15:10 square-off):
+    command: ["--live", "--lots", "10", "--poll", "5", "--candle-buffer", "5", "--entry-cutoff", "15:00", "--exit-time", "15:10", "--min-adx", "20"]
 
 
 

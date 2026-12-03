@@ -41,7 +41,7 @@ COPY config.py main.py run_strategy.py ./
 COPY kite/ ./kite/
 COPY notifications/ ./notifications/
 COPY strategy/ ./strategy/
-COPY scripts/run_directional_orb_desk.py ./scripts/
+COPY scripts/run_directional_orb_desk.py scripts/run_orb_option_seller_desk.py ./scripts/
 
 RUN mkdir -p /app/data /app/logs
 
@@ -56,3 +56,8 @@ COPY --from=builder-runtime /app/.venv /app/.venv
 FROM runtime AS directional-orb
 ENTRYPOINT ["python", "scripts/run_directional_orb_desk.py"]
 CMD ["--paper", "--lots", "5", "--orb-end", "09:45", "--poll", "5", "--otm-offset", "100", "--leg-sl-pct", "0.50", "--max-loss", "15000", "--min-adx", "20", "--max-orb-width-pct", "0.65", "--exit-time", "15:15"]
+
+
+FROM runtime AS orb-option-seller
+ENTRYPOINT ["python", "scripts/run_orb_option_seller_desk.py"]
+CMD ["--paper", "--lots", "10", "--poll", "5", "--entry-cutoff", "15:00", "--exit-time", "15:10", "--min-adx", "20"]
