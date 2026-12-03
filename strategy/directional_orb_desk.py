@@ -10,6 +10,16 @@ import numpy as np
 import pandas as pd
 
 from kite.client import ensure_kite_session, is_token_error
+from notifications.formatters import (
+    format_orb_already_flat,
+    format_orb_broker_reconciled,
+    format_orb_entry,
+    format_orb_entry_failed,
+    format_orb_entry_unresolved,
+    format_orb_exit,
+    format_orb_partial_exit,
+    format_orb_skipped_event,
+)
 from notifications.telegram import TelegramNotifier
 from strategy.broker_utils import get_broker_net_short, reconcile_pre_exit_short
 from strategy.event_calendar import DEFAULT_EVENT_FILE, event_day_name
@@ -277,26 +287,33 @@ class DirectionalOrbDesk:
         if min_adx > 0 and adx14 < min_adx:
             return None
 
-        if close > orb_high and close > twap and ema9 > ema21:
-            if expected_direction and expected_direction.upper() == "BEAR":
+        breakout_specs = (
+            ("BULL", "PE", close > orb_high and close > twap and ema9 > ema21, "BEAR", rsi5 > rsi15 and rsi5 > 50.0, "5m>15m & >50"),
+            ("BEAR", "CE", close < orb_low and close < twap and ema9 < ema21, "BULL", rsi5 < rsi15 and rsi5 < 50.0, "5m<15m & <50"),
+        )
+        bar_time_str = latest["dt"].strftime("%H:%M")
+        for direction, opt_type, breakout_ok, blocked_dir, rsi_ok, rsi_desc in breakout_specs:
+            if not breakout_ok:
+                continue
+            if expected_direction and expected_direction.upper() == blocked_dir:
                 logger.info(
-                    "[ORB] BULL breakout @ %s blocked by regime direction filter (expected %s)",
-                    latest["dt"].strftime("%H:%M"), expected_direction,
+                    "[ORB] %s breakout @ %s blocked by regime direction filter (expected %s)",
+                    direction, bar_time_str, expected_direction,
                 )
                 return None
-            if use_rsi_filter and not (rsi5 > rsi15 and rsi5 > 50.0):
+            if use_rsi_filter and not rsi_ok:
                 logger.info(
-                    "[ORB] BULL breakout @ %s blocked by RSI | Spot=%.2f RSI5=%.2f RSI15=%.2f (need RSI5>RSI15 & >50)",
-                    latest["dt"].strftime("%H:%M"), close, rsi5, rsi15,
+                    "[ORB] %s breakout @ %s blocked by RSI | Spot=%.2f RSI5=%.2f RSI15=%.2f (need %s)",
+                    direction, bar_time_str, close, rsi5, rsi15, rsi_desc,
                 )
                 return None
             logger.info(
-                "[ORB] Signal SATISFIED (BULL) @ %s | Spot=%.2f ORB=[%.2f, %.2f] TWAP=%.2f ADX14=%.1f | RSI5=%.2f RSI15=%.2f (5m>15m & >50 OK)",
-                latest["dt"].strftime("%H:%M"), close, orb_low, orb_high, twap, adx14, rsi5, rsi15,
+                "[ORB] Signal SATISFIED (%s) @ %s | Spot=%.2f ORB=[%.2f, %.2f] TWAP=%.2f ADX14=%.1f | RSI5=%.2f RSI15=%.2f (%s OK)",
+                direction, bar_time_str, close, orb_low, orb_high, twap, adx14, rsi5, rsi15, rsi_desc,
             )
             return {
-                "direction": "BULL",
-                "opt_type": "PE",
+                "direction": direction,
+                "opt_type": opt_type,
                 "spot": close,
                 "orb_high": orb_high,
                 "orb_low": orb_low,
@@ -304,36 +321,7 @@ class DirectionalOrbDesk:
                 "adx14": round(adx14, 1),
                 "rsi5": round(rsi5, 1),
                 "rsi15": round(rsi15, 1),
-                "bar_time": latest["dt"].strftime("%H:%M"),
-            }
-        if close < orb_low and close < twap and ema9 < ema21:
-            if expected_direction and expected_direction.upper() == "BULL":
-                logger.info(
-                    "[ORB] BEAR breakout @ %s blocked by regime direction filter (expected %s)",
-                    latest["dt"].strftime("%H:%M"), expected_direction,
-                )
-                return None
-            if use_rsi_filter and not (rsi5 < rsi15 and rsi5 < 50.0):
-                logger.info(
-                    "[ORB] BEAR breakout @ %s blocked by RSI | Spot=%.2f RSI5=%.2f RSI15=%.2f (need RSI5<RSI15 & <50)",
-                    latest["dt"].strftime("%H:%M"), close, rsi5, rsi15,
-                )
-                return None
-            logger.info(
-                "[ORB] Signal SATISFIED (BEAR) @ %s | Spot=%.2f ORB=[%.2f, %.2f] TWAP=%.2f ADX14=%.1f | RSI5=%.2f RSI15=%.2f (5m<15m & <50 OK)",
-                latest["dt"].strftime("%H:%M"), close, orb_low, orb_high, twap, adx14, rsi5, rsi15,
-            )
-            return {
-                "direction": "BEAR",
-                "opt_type": "CE",
-                "spot": close,
-                "orb_high": orb_high,
-                "orb_low": orb_low,
-                "twap": twap,
-                "adx14": round(adx14, 1),
-                "rsi5": round(rsi5, 1),
-                "rsi15": round(rsi15, 1),
-                "bar_time": latest["dt"].strftime("%H:%M"),
+                "bar_time": bar_time_str,
             }
         return None
 
@@ -539,29 +527,8 @@ class DirectionalOrbDesk:
                     ),
                 })
                 self.save_state()
-                append_trade_ledger(
-                    {
-                        "date": self.state.get("date", ""),
-                        "desk": "DESK4_ORB",
-                        "mode": self.mode,
-                        "direction": self.state.get("direction", ""),
-                        "instrument": symbol,
-                        "lots": self.state.get("lots", ""),
-                        "quantity": open_qty,
-                        "entry_time": self.state.get("entry_time", ""),
-                        "exit_time": self.state.get("exit_time", ""),
-                        "entry_price": entry_px,
-                        "exit_price": exit_px,
-                        "why_taken": self.state.get("why_taken", ""),
-                        "exit_reason": "BROKER_RECONCILED",
-                        "realized_pnl": reconciled_pnl,
-                    },
-                    ledger_path=self.state_file.parent / "trade_ledger.csv",
-                )
-                self._notify(
-                    f"<b>[ORB-LIVE] BROKER RECONCILED</b>\n<code>{symbol}</code> has 0 qty in Kite. "
-                    f"Marked CLOSED (estimated P&amp;L ₹{reconciled_pnl:+,.2f})."
-                )
+                self._append_orb_ledger(symbol, open_qty, entry_px, exit_px, "BROKER_RECONCILED", reconciled_pnl)
+                self._notify(format_orb_broker_reconciled(symbol, reconciled_pnl))
                 return False
         except Exception as e:
             if is_token_error(e):
@@ -649,13 +616,13 @@ class DirectionalOrbDesk:
                     "keeping ENTRY_PENDING rather than risking a duplicate short.",
                     self.mode, symbol, fill_msg,
                 )
-                self._notify(f"<b>[ORB-{self.mode}] ENTRY UNRESOLVED</b>\n<code>{symbol}</code>: {fill_msg}\nBroker book unreadable - not trading until resolved.")
+                self._notify(format_orb_entry_unresolved(self.mode, symbol, fill_msg))
                 return False
             else:
                 logger.warning("[%s] Entry order %s not filled (%s). Broker confirms flat; staying IDLE.", self.mode, symbol, fill_msg)
                 self.state.update({"status": "IDLE", "symbol": None, "quantity": 0})
                 self.save_state()
-                self._notify(f"<b>[ORB-{self.mode}] ENTRY FAILED</b>\n<code>{symbol}</code>: {fill_msg}")
+                self._notify(format_orb_entry_failed(self.mode, symbol, fill_msg))
                 return False
 
         why_taken = (
@@ -687,11 +654,20 @@ class DirectionalOrbDesk:
         logger.info("[%s] %s effective initial stop: %.2f (+%.2f points), filled qty %d",
                     self.mode, symbol, fill_px + distance, distance, filled_qty)
         self._notify(
-            f"<b>[ORB-{self.mode}] ENTRY {signal['direction']}</b>\n"
-            f"Sold <code>{symbol}</code> x {filled_qty} @ ₹{fill_px:.2f}\n"
-            f"Effective initial stop: {fill_px + distance:.2f} (+{distance:.2f} points)\n"
-            f"Spot: {signal['spot']:.1f} | ORB: [{signal['orb_low']:.1f}, {signal['orb_high']:.1f}]\n"
-            f"ADX14: {signal.get('adx14', 0):.1f} | RSI5: {signal.get('rsi5', 0):.1f} | RSI15: {signal.get('rsi15', 0):.1f}"
+            format_orb_entry(
+                mode=self.mode,
+                direction=signal["direction"],
+                symbol=symbol,
+                filled_qty=filled_qty,
+                fill_px=fill_px,
+                distance=distance,
+                spot=signal["spot"],
+                orb_low=signal["orb_low"],
+                orb_high=signal["orb_high"],
+                adx14=signal.get("adx14", 0.0),
+                rsi5=signal.get("rsi5", 0.0),
+                rsi15=signal.get("rsi15", 0.0),
+            )
         )
         return True
 
@@ -757,10 +733,7 @@ class DirectionalOrbDesk:
             "[%s] Exit for %s partially filled %d qty across slices (%d remaining) before failing. Saved remainder.",
             self.mode, symbol, total_filled, rem_qty,
         )
-        self._notify(
-            f"🚨 <b>[ORB-{self.mode}] PARTIAL EXIT RECORDED</b>\n"
-            f"<code>{symbol}</code> closed {recorded_qty} qty before slice failure ({rem_qty} remaining). Retrying remainder."
-        )
+        self._notify(format_orb_partial_exit(self.mode, symbol, recorded_qty, rem_qty))
         return False, call_pnl, total_filled, total_val, rem_qty
 
     def exit_position(
@@ -789,41 +762,7 @@ class DirectionalOrbDesk:
         if self.mode == "LIVE" and kite is not None and hasattr(kite, "positions"):
             already_flat, effective_qty = reconcile_pre_exit_short(kite, symbol, qty, label="ORB")
             if already_flat:
-                now_dt = datetime.now()
-                reconciled_pnl = round((entry_px - cur_ltp) * qty, 2)
-                self.state.update({
-                    "status": "CLOSED",
-                    "quantity": 0,
-                    "exit_price": cur_ltp,
-                    "exit_time": now_dt.strftime("%H:%M:%S"),
-                    "exit_reason": "BROKER_RECONCILED",
-                    "realized_pnl": round(float(self.state.get("realized_pnl", 0.0)) + reconciled_pnl, 2),
-                })
-                self.save_state()
-                append_trade_ledger(
-                    {
-                        "date": self.state.get("date", ""),
-                        "desk": "DESK4_ORB",
-                        "mode": self.mode,
-                        "direction": self.state.get("direction", ""),
-                        "instrument": symbol,
-                        "lots": self.state.get("lots", ""),
-                        "quantity": qty,
-                        "entry_time": self.state.get("entry_time", ""),
-                        "exit_time": self.state.get("exit_time", ""),
-                        "entry_price": entry_px,
-                        "exit_price": cur_ltp,
-                        "why_taken": self.state.get("why_taken", ""),
-                        "exit_reason": "BROKER_RECONCILED",
-                        "realized_pnl": reconciled_pnl,
-                    },
-                    ledger_path=self.state_file.parent / "trade_ledger.csv",
-                )
-                self._notify(
-                    f"<b>[ORB-LIVE] ALREADY FLAT AT BROKER</b>\n<code>{symbol}</code> is already flat in Kite. "
-                    f"Skipped {reason} exit order; marked CLOSED (estimated P&amp;L ₹{reconciled_pnl:+,.2f})."
-                )
-                return reconciled_pnl
+                return self._record_orb_flat_at_broker(symbol, qty, entry_px, cur_ltp, reason)
             qty = effective_qty
 
         call_pnl = 0.0
@@ -922,6 +861,21 @@ class DirectionalOrbDesk:
             "exit_reason": reason,
         })
         self.save_state()
+        self._append_orb_ledger(symbol, total_filled, entry_px, exit_px, reason, call_pnl)
+
+        self._notify(format_orb_exit(self.mode, reason, symbol, total_filled, exit_px, entry_px, call_pnl))
+        return call_pnl
+
+    def _append_orb_ledger(
+        self,
+        symbol: str,
+        quantity: int,
+        entry_px: float,
+        exit_px: float,
+        exit_reason: str,
+        realized_pnl: float,
+    ) -> None:
+        """Append a closed ORB trade row to trade_ledger.csv."""
         append_trade_ledger(
             {
                 "date": self.state.get("date", ""),
@@ -930,24 +884,41 @@ class DirectionalOrbDesk:
                 "direction": self.state.get("direction", ""),
                 "instrument": symbol,
                 "lots": self.state.get("lots", ""),
-                "quantity": total_filled,
+                "quantity": quantity,
                 "entry_time": self.state.get("entry_time", ""),
                 "exit_time": self.state.get("exit_time", ""),
                 "entry_price": entry_px,
                 "exit_price": exit_px,
                 "why_taken": self.state.get("why_taken", ""),
-                "exit_reason": reason,
-                "realized_pnl": call_pnl,
+                "exit_reason": exit_reason,
+                "realized_pnl": realized_pnl,
             },
             ledger_path=self.state_file.parent / "trade_ledger.csv",
         )
 
-        self._notify(
-            f"<b>[ORB-{self.mode}] EXIT ({reason})</b>\n"
-            f"Bought <code>{symbol}</code> x {total_filled} @ ₹{exit_px:.2f} (Entry: ₹{entry_px:.2f})\n"
-            f"Realized P&amp;L: <b>₹{call_pnl:+,.2f}</b>"
-        )
-        return call_pnl
+    def _record_orb_flat_at_broker(
+        self,
+        symbol: str,
+        qty: int,
+        entry_px: float,
+        cur_ltp: float,
+        reason: str,
+    ) -> float:
+        """Close state locally when pre-exit check finds the ORB leg already flat in Kite."""
+        now_dt = datetime.now()
+        reconciled_pnl = round((entry_px - cur_ltp) * qty, 2)
+        self.state.update({
+            "status": "CLOSED",
+            "quantity": 0,
+            "exit_price": cur_ltp,
+            "exit_time": now_dt.strftime("%H:%M:%S"),
+            "exit_reason": "BROKER_RECONCILED",
+            "realized_pnl": round(float(self.state.get("realized_pnl", 0.0)) + reconciled_pnl, 2),
+        })
+        self.save_state()
+        self._append_orb_ledger(symbol, qty, entry_px, cur_ltp, "BROKER_RECONCILED", reconciled_pnl)
+        self._notify(format_orb_already_flat(symbol, reason, reconciled_pnl))
+        return reconciled_pnl
 
     def step(
         self,
@@ -1005,13 +976,8 @@ class DirectionalOrbDesk:
             if skip_event_days:
                 event_name = event_day_name(now_dt.date(), extra_file=self.event_file)
                 if event_name:
-                    import html
                     logger.warning("[ORB] NIFTY event day (%s). Skipping new entries today.", event_name)
-                    self._notify(
-                        f"🛡️ <b>[ORB Skipped - Event Day]</b>\n"
-                        f"Event: <b>{html.escape(event_name)}</b>\n"
-                        f"Standing aside from new NIFTY ORB entries today."
-                    )
+                    self._notify(format_orb_skipped_event(event_name))
                     self.state.update({
                         "status": "SKIPPED_EVENT_DAY",
                         "exit_reason": f"EVENT_DAY: {event_name}",
