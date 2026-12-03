@@ -35,6 +35,10 @@ class OrderManager:
         self._sliced_orders: Dict[str, list] = {}
         self._kite_lock = threading.RLock()
 
+    def set_lot_size(self, lot_size: int) -> None:
+        """Update the execution port lot size cleanly."""
+        self.lot_size = max(1, int(lot_size or 65))
+
     def _await_order_terminal(self, order_id: str, max_polls: int = 5, poll_interval: float = 0.2) -> Dict[str, Any]:
         """Poll get_order_status briefly after cancel until exchange order state settles."""
         st = self.get_order_status(order_id)

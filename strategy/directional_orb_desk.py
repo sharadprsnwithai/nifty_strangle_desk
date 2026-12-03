@@ -15,8 +15,9 @@ from strategy.broker_utils import get_broker_net_short, reconcile_pre_exit_short
 from strategy.event_calendar import DEFAULT_EVENT_FILE, event_day_name
 from strategy.holidays import is_market_open
 from strategy.ledger import append_trade_ledger, observe_premium, record_exit_diagnostic
+from strategy.models import OrbState
 from strategy.option_chain import NIFTY_INDEX_TOKEN, resolve_target_expiry, get_active_strangle_symbols
-from strategy.order_manager import OrderManager
+from strategy.protocols import OrderExecutionPort, SessionRefresher, set_order_lot_size
 from strategy.specs import DEFAULT_RECONCILE_INTERVAL_SEC
 from strategy.state_store import JsonStateStore
 
@@ -111,20 +112,21 @@ class DirectionalOrbDesk:
 
     def __init__(
         self,
-        order_manager: OrderManager,
+        order_manager: OrderExecutionPort,
         state_file: Optional[Path] = None,
         notifier: Optional[TelegramNotifier] = None,
         lot_size: int = DEFAULT_LOT_SIZE,
         regime_classifier: Optional[Any] = None,
         regime_file: Optional[Path | str] = None,
         event_file: Optional[Path | str] = None,
+        session_refresher: Optional[SessionRefresher] = None,
     ):
         self.order_manager = order_manager
         self.mode = order_manager.mode
         self.notifier = notifier
         self.lot_size = lot_size
-        if isinstance(self.order_manager, OrderManager):
-            self.order_manager.lot_size = max(1, int(lot_size))
+        self.session_refresher = session_refresher
+        set_order_lot_size(self.order_manager, lot_size)
         self._last_checked_bar_start: Optional[datetime] = None
         self._last_reconcile_ts: float = 0.0
         self._last_state_save_ts: float = 0.0
@@ -144,25 +146,11 @@ class DirectionalOrbDesk:
         self.state: Dict[str, Any] = self._load_or_init_state()
 
     def _empty_state(self, today_str: str) -> Dict[str, Any]:
-        return {
-            "date": today_str,
-            "mode": self.mode,
-            "status": "IDLE",  # IDLE -> OPEN -> CLOSED
-            "direction": None,
-            "opt_type": None,
-            "symbol": None,
-            "strike": None,
-            "expiry": None,
-            "quantity": 0,
-            "entry_price": 0.0,
-            "current_ltp": 0.0,
-            "trailed_to_cost": False,
-            "entry_time": None,
-            "exit_time": None,
-            "exit_price": 0.0,
-            "exit_reason": None,
-            "realized_pnl": 0.0,
-        }
+        return OrbState.empty(today_str, self.mode).to_dict()
+
+    def typed_state(self) -> OrbState:
+        """Return a typed OrbState snapshot of current desk state."""
+        return OrbState.from_dict(self.state)
 
     def _load_or_init_state(self) -> Dict[str, Any]:
         today_str = datetime.now().strftime("%Y-%m-%d")
@@ -607,8 +595,7 @@ class DirectionalOrbDesk:
             instruments,
             **resolve_kwargs,
         )
-        if isinstance(self.order_manager, OrderManager):
-            self.order_manager.lot_size = max(1, int(inst_lot_size))
+        set_order_lot_size(self.order_manager, inst_lot_size)
         qty = lots * inst_lot_size
         ltp = self._fetch_ltp(kite, symbol)
         if ltp <= 0:
@@ -1190,7 +1177,8 @@ class DirectionalOrbDesk:
                     instruments = kite.instruments("NFO")
                 except Exception as e:
                     if is_token_error(e):
-                        kite = ensure_kite_session(kite, force_login=False)
+                        refresher = getattr(self, "session_refresher", None) or ensure_kite_session
+                        kite = refresher(kite, force_login=False)
                         self.order_manager.kite = kite if self.mode == "LIVE" else None
                         instruments = kite.instruments("NFO")
                     else:
@@ -1205,7 +1193,8 @@ class DirectionalOrbDesk:
                     continue
             except Exception as e:
                 if is_token_error(e):
-                    kite = ensure_kite_session(kite, force_login=False)
+                    refresher = getattr(self, "session_refresher", None) or ensure_kite_session
+                    kite = refresher(kite, force_login=False)
                     self.order_manager.kite = kite if self.mode == "LIVE" else None
                 else:
                     logger.exception("Error in DirectionalOrbDesk step: %s", e)

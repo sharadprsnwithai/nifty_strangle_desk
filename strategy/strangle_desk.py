@@ -8,7 +8,7 @@ from typing import Dict, Any, Optional, List, Tuple
 from kiteconnect import KiteConnect
 from kite.client import is_token_error
 from strategy.broker_utils import reconcile_pre_exit_short
-from strategy.order_manager import OrderManager
+from strategy.models import LegState, StrangleState
 from strategy.option_chain import (
     find_strangle_strikes,
     resolve_target_expiry,
@@ -19,6 +19,7 @@ from strategy.option_chain import (
 from strategy.holidays import is_trading_holiday
 from strategy.event_calendar import DEFAULT_EVENT_FILE, event_day_name
 from strategy.ledger import append_trade_ledger, observe_premium, record_exit_diagnostic
+from strategy.protocols import OrderExecutionPort, SessionRefresher, set_order_lot_size
 from strategy.specs import DEFAULT_PORTFOLIO_MAX_LOSS_RS, DEFAULT_RECONCILE_INTERVAL_SEC
 from strategy.state_store import JsonStateStore
 from notifications.telegram import TelegramNotifier
@@ -45,12 +46,13 @@ class StrangleDesk:
 
     def __init__(
         self,
-        order_manager: OrderManager,
+        order_manager: OrderExecutionPort,
         state_file: Optional[Path] = None,
         notifier: Optional[TelegramNotifier] = None,
         regime_file: Optional[Path | str] = None,
         regime_classifier: Optional[Any] = None,
         event_file: Optional[Path | str] = None,
+        session_refresher: Optional[SessionRefresher] = None,
     ):
         self.order_manager = order_manager
         om_mode = getattr(order_manager, "mode", "LIVE") if order_manager is not None else "LIVE"
@@ -59,6 +61,7 @@ class StrangleDesk:
         self.regime_file = Path(regime_file) if regime_file is not None else (self.state_file.parent / "nifty_regime.json")
         self.regime_classifier = regime_classifier
         self.event_file = Path(event_file) if event_file is not None else DEFAULT_EVENT_FILE
+        self.session_refresher = session_refresher
         self.state: Optional[Dict[str, Any]] = None
         self._store = JsonStateStore(
             self.state_file,
@@ -120,6 +123,10 @@ class StrangleDesk:
         store = getattr(self, "_store", None) or JsonStateStore(self.state_file, enable_fallback=True)
         store.clear()
         self.state = None
+
+    def typed_state(self) -> Optional[StrangleState]:
+        """Return a typed StrangleState snapshot when state is populated."""
+        return StrangleState.from_dict(self.state) if isinstance(self.state, dict) else None
 
     def _record_completed_ledger(self, state: Dict[str, Any], exit_reason: str = "") -> None:
         """Persist a completed strangle session once to trade_ledger.csv."""
@@ -630,8 +637,9 @@ class StrangleDesk:
             kite = getattr(self.order_manager, "kite", None)
 
         from kite.client import ensure_kite_session
+        refresher = getattr(self, "session_refresher", None) or ensure_kite_session
         try:
-            active_kite = ensure_kite_session(
+            active_kite = refresher(
                 kite,
                 force_login=force_login,
                 check_market_hours=check_market_hours,
@@ -945,8 +953,7 @@ class StrangleDesk:
                         pe_leg = open_pe[0]
                         qty = ce_leg["quantity"]
                         lot_size = ce_leg["lot_size"]
-                        if isinstance(self.order_manager, OrderManager):
-                            self.order_manager.lot_size = max(1, int(lot_size))
+                        set_order_lot_size(self.order_manager, lot_size)
                         total_lots = qty // lot_size
 
                         ce_entry = ce_leg["entry_price"]
@@ -1489,8 +1496,7 @@ class StrangleDesk:
             pe_info = strikes["pe"]
             total_qty = strikes["total_quantity"]
             inst_lot_size = int(strikes.get("lot_size") or 65)
-            if isinstance(self.order_manager, OrderManager):
-                self.order_manager.lot_size = max(1, inst_lot_size)
+            set_order_lot_size(self.order_manager, inst_lot_size)
 
             # Persist intent BEFORE sending entry orders so a crash mid-entry never abandons
             # an unrecorded single- or dual-leg short on restart.
@@ -1729,44 +1735,40 @@ class StrangleDesk:
                 )
                 self.notifier.send_message(entry_msg)
 
-            state = {
-                "status": "OPEN",
-                "mode": mode,
-                "date": today_str,
-                "underlying": underlying,
-                "expiry": str(strikes["expiry"]),
-                "lots": strikes["total_lots"],
-                "lot_size": strikes.get("lot_size", 65),
-                "leg_sl_pct": leg_sl_pct,
-                "portfolio_loss_trigger": strategy_max_loss,
-                "quantity": total_qty,
-                "entry_time": datetime.now().strftime("%H:%M:%S"),
-                "why_taken": f"10:00 Strangle ({strike_mode} {atr_multiplier:.2f}x) | Spot={strikes.get('spot', 0):.1f}",
-                "ce": {
-                    "symbol": ce_info["symbol"],
-                    "strike": ce_info["strike"],
-                    "entry_price": ce_exec_price,
-                    "sl_price": ce_sl,
-                    "target_price": ce_tgt,
-                    "status": "OPEN",
-                    "order_id": ce_id,
-                    **({"order_ids": ce_order["order_ids"]} if isinstance(ce_order, dict) and ce_order.get("order_ids") else {}),
-                    "exit_price": None,
-                    "exit_reason": None
-                },
-                "pe": {
-                    "symbol": pe_info["symbol"],
-                    "strike": pe_info["strike"],
-                    "entry_price": pe_exec_price,
-                    "sl_price": pe_sl,
-                    "target_price": pe_tgt,
-                    "status": "OPEN",
-                    "order_id": pe_id,
-                    **({"order_ids": pe_order["order_ids"]} if isinstance(pe_order, dict) and pe_order.get("order_ids") else {}),
-                    "exit_price": None,
-                    "exit_reason": None
-                }
-            }
+            state = StrangleState(
+                status="OPEN",
+                mode=mode,
+                date=today_str,
+                underlying=underlying,
+                expiry=str(strikes["expiry"]),
+                lots=strikes["total_lots"],
+                lot_size=int(strikes.get("lot_size", 65)),
+                leg_sl_pct=leg_sl_pct,
+                portfolio_loss_trigger=strategy_max_loss,
+                quantity=total_qty,
+                entry_time=datetime.now().strftime("%H:%M:%S"),
+                why_taken=f"10:00 Strangle ({strike_mode} {atr_multiplier:.2f}x) | Spot={strikes.get('spot', 0):.1f}",
+                ce=LegState(
+                    symbol=ce_info["symbol"],
+                    strike=ce_info["strike"],
+                    entry_price=ce_exec_price,
+                    sl_price=ce_sl,
+                    target_price=ce_tgt,
+                    status="OPEN",
+                    order_id=ce_id,
+                    order_ids=ce_order["order_ids"] if isinstance(ce_order, dict) and ce_order.get("order_ids") else None,
+                ),
+                pe=LegState(
+                    symbol=pe_info["symbol"],
+                    strike=pe_info["strike"],
+                    entry_price=pe_exec_price,
+                    sl_price=pe_sl,
+                    target_price=pe_tgt,
+                    status="OPEN",
+                    order_id=pe_id,
+                    order_ids=pe_order["order_ids"] if isinstance(pe_order, dict) and pe_order.get("order_ids") else None,
+                ),
+            ).to_dict()
             self.save_state(state)
 
         # Monitoring Loop
