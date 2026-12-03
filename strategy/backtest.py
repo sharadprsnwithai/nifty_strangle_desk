@@ -20,7 +20,8 @@ from strategy.specs import (
 
 logger = logging.getLogger("strategy.backtest")
 
-_NIFTY_STRIKE_STEP = get_underlying_spec("NIFTY").strike_step if get_underlying_spec("NIFTY") else 50.0
+_NIFTY_SPEC = get_underlying_spec("NIFTY")
+_NIFTY_STRIKE_STEP = _NIFTY_SPEC.strike_step if _NIFTY_SPEC is not None else 50.0
 
 
 @dataclass

@@ -200,7 +200,7 @@ class DirectionalOrbDesk:
                     regime = str(data.get("regime", "")).upper() or None
                     direction = str(data.get("direction", "")).upper() or None
                     return regime, direction
-            except Exception as e:
+            except (OSError, json.JSONDecodeError, TypeError, ValueError) as e:
                 logger.warning("Error reading regime file %s: %s", self.regime_file, e)
 
         # 2. If classifier is provided, evaluate (deterministic regime via evaluate_0945).

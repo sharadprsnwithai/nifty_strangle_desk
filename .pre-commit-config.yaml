@@ -6,6 +6,12 @@ repos:
         language: system
         entry: uv run --no-sync python -m ruff check --force-exclude --no-cache
         types: [python]
+      - id: mypy
+        name: Static type checks (mypy)
+        language: system
+        entry: uv run --no-sync python -m mypy --no-error-summary
+        pass_filenames: false
+        types: [python]
       - id: tests
         name: Trading desk regression tests
         language: system

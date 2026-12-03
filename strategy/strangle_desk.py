@@ -119,7 +119,7 @@ class StrangleDesk:
                 ts = data.get("timestamp", "")
                 if data.get("source") == "OPENING_RANGE_V1" and ts and datetime.fromisoformat(ts).date() == today:
                     return str(data.get("regime", "")).upper() or None
-            except Exception as e:
+            except (OSError, json.JSONDecodeError, TypeError, ValueError) as e:
                 logger.warning("Error reading regime file %s: %s", self.regime_file, e)
 
         if self.regime_classifier is not None and kite is not None:
@@ -165,8 +165,10 @@ class StrangleDesk:
         pe = state.get("pe") or {}
         ce_entry = float(ce.get("entry_price") or 0.0)
         pe_entry = float(pe.get("entry_price") or 0.0)
-        ce_exit = float(ce.get("exit_price") if ce.get("exit_price") is not None else ce_entry)
-        pe_exit = float(pe.get("exit_price") if pe.get("exit_price") is not None else pe_entry)
+        ce_raw_exit = ce.get("exit_price")
+        pe_raw_exit = pe.get("exit_price")
+        ce_exit = float(ce_raw_exit) if ce_raw_exit is not None else ce_entry
+        pe_exit = float(pe_raw_exit) if pe_raw_exit is not None else pe_entry
         reason = exit_reason or f"CE:{ce.get('exit_reason', 'CLOSED')} | PE:{pe.get('exit_reason', 'CLOSED')}"
         append_trade_ledger(
             {
@@ -660,15 +662,15 @@ class StrangleDesk:
 
             if now.hour != last_heartbeat_hour:
                 last_heartbeat_hour = now.hour
-                state = self.load_state() or {}
+                hb_state = self.load_state() or {}
                 hol_closed, _ = is_trading_holiday(check_date=today_d) if not ignore_holidays else (False, None)
                 market_status = "OPEN" if (dt_time(9, 15) <= current_t <= dt_time(15, 30) and not hol_closed) else "CLOSED"
                 logger.info(
                     "Strangle scheduler heartbeat [%s] | Market: %s | Today State: %s | Realized P&L: Rs %.2f",
                     now.strftime("%Y-%m-%d %H:%M:%S"),
                     market_status,
-                    state.get("status", "IDLE"),
-                    float(state.get("realized_pnl", 0.0)),
+                    hb_state.get("status", "IDLE"),
+                    float(hb_state.get("realized_pnl", 0.0)),
                 )
 
             if not ignore_holidays:

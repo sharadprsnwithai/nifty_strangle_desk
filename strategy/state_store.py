@@ -41,7 +41,7 @@ class JsonStateStore:
         try:
             self._atomic_write_json(self.state_file, state)
             return True
-        except Exception as primary_err:
+        except (OSError, TypeError, ValueError) as primary_err:
             logger.error("Primary state save failed at %s (%s). Attempting fallback...", self.state_file, primary_err)
             if not self.enable_fallback:
                 return False
@@ -52,7 +52,7 @@ class JsonStateStore:
                 if self.on_fallback is not None:
                     self.on_fallback(self.state_file, primary_err, fb)
                 return True
-            except Exception as fb_err:
+            except (OSError, TypeError, ValueError) as fb_err:
                 logger.critical(
                     "All state save attempts failed for %s: %s (Fallback error: %s). Preserving state in memory.",
                     self.state_file,

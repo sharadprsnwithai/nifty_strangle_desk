@@ -69,7 +69,7 @@ def archive_log_file(
     try:
         path.rename(archived_path)
         return archived_path
-    except Exception:
+    except OSError:
         return None
 
 
@@ -142,7 +142,7 @@ def purge_old_logs(
             try:
                 file_path.unlink()
                 deleted_files.append(file_path)
-            except Exception:
+            except OSError:
                 pass
 
     return deleted_files
@@ -186,7 +186,7 @@ class DailyRetentionRotatingFileHandler(TimedRotatingFileHandler):
         super().doRollover()
         try:
             purge_old_logs(Path(self.baseFilename).parent, max_age_days=self.max_age_days)
-        except Exception:
+        except OSError:
             pass
 
 
@@ -229,7 +229,7 @@ def setup_logging(
         root_logger.removeHandler(h)
         try:
             h.close()
-        except Exception:
+        except (OSError, ValueError):
             pass
 
     # Console Handler (stdout)

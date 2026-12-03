@@ -204,10 +204,11 @@ class StrangleMonitor:
                 self.desk.save_state(state)
                 return True
 
-            leg_product = (
+            leg_product = str(
                 leg_state.get("product")
                 or state.get("product")
                 or getattr(self.desk.order_manager, "product", "MIS")
+                or "MIS"
             )
             btc_kwargs: Dict[str, Any] = {
                 "reason": reason,

@@ -45,7 +45,7 @@ def get_active_orb_symbols(
             return set()
         sym = data.get("symbol")
         return {_strip_exchange_prefix(sym)} if sym else set()
-    except Exception as e:
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
         logger.debug("Could not read ORB peer state %s: %s", orb_file, e)
         return set()
 
@@ -73,7 +73,7 @@ def get_active_strangle_symbols(
                 if str(leg.get("status") or "OPEN").upper() != "CLOSED":
                     syms.add(_strip_exchange_prefix(leg["symbol"]))
         return syms
-    except Exception as e:
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
         logger.debug("Could not read Strangle peer state %s: %s", str_file, e)
         return set()
 

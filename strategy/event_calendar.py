@@ -61,7 +61,7 @@ def load_event_days(extra_file: Optional[Path] = DEFAULT_EVENT_FILE) -> Dict[dat
         data = json.loads(Path(extra_file).read_text(encoding="utf-8"))
         for item in data.get("events", []):
             events[date.fromisoformat(str(item["date"]))] = str(item.get("name") or "Custom event")
-    except Exception as e:  # a bad file must never stop the desks; fall back to built-ins
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as e:  # fallback to built-ins
         logger.warning("Ignoring unreadable event file %s: %s", extra_file, e)
     return events
 

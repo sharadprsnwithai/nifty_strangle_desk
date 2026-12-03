@@ -172,6 +172,8 @@ class NiftyRegimeClassifier:
         ema9_above = bool(features.get("ema9_above_ema21", False))
 
         # Deterministic 0.60% rule
+        regime: Literal["DIRECTIONAL", "NON_DIRECTIONAL", "CASH_SKIP"]
+        direction: Literal["BULLISH", "BEARISH", "NEUTRAL"]
         if range_pct >= 0.60 and adx14 >= 18.0:
             regime = "DIRECTIONAL"
             direction = "BULLISH" if ema9_above else "BEARISH"
@@ -291,7 +293,7 @@ class NiftyRegimeClassifier:
             ts = data.get("timestamp", "")
             if ts and datetime.fromisoformat(ts).date() == today:
                 return NiftyRegimeDecision.from_dict(data)
-        except Exception as e:
+        except (OSError, json.JSONDecodeError, TypeError, ValueError) as e:
             logger.warning("Error reading %s: %s", self.state_file, e)
         return None
 
@@ -321,7 +323,7 @@ class NiftyRegimeClassifier:
                 if write_header:
                     writer.writeheader()
                 writer.writerow(row)
-        except Exception as e:
+        except (OSError, csv.Error, TypeError, ValueError) as e:
             logger.warning("Failed to log regime decision to %s: %s", self.log_file, e)
 
     def evaluate_0945(
@@ -362,7 +364,7 @@ class NiftyRegimeClassifier:
 
         effective_df = df_5m if df_5m is not None else pd.DataFrame()
         features = extract_0945_features(effective_df, vix_data=vix_data, now_dt=now)
-        regime = "CASH_SKIP"
+        regime: Literal["DIRECTIONAL", "NON_DIRECTIONAL", "CASH_SKIP"] = "CASH_SKIP"
         if features:
             width, adx = features["range_pct"], features["adx14"]
             if width < 0.50 and adx < 18:

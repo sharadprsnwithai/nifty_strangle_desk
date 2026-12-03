@@ -92,7 +92,7 @@ class StrangleState:
     lots: Optional[int] = None
     lot_size: int = 65
     leg_sl_pct: float = 1.0
-    portfolio_loss_trigger: float = 10000.0
+    portfolio_loss_trigger: Optional[float] = 10000.0
     quantity: int = 0
     entry_time: Optional[str] = None
     why_taken: Optional[str] = None
@@ -116,6 +116,8 @@ class StrangleState:
         extra = {k: v for k, v in data.items() if k not in known}
         ce_raw = data.get("ce")
         pe_raw = data.get("pe")
+        raw_sl_pct = data.get("leg_sl_pct")
+        raw_trigger = data.get("portfolio_loss_trigger")
         return cls(
             status=str(data.get("status") or "IDLE"),
             mode=str(data.get("mode") or "LIVE"),
@@ -124,10 +126,8 @@ class StrangleState:
             expiry=data.get("expiry"),
             lots=int(data["lots"]) if data.get("lots") is not None else None,
             lot_size=int(data.get("lot_size") or 65),
-            leg_sl_pct=float(data.get("leg_sl_pct") if data.get("leg_sl_pct") is not None else 1.0),
-            portfolio_loss_trigger=float(
-                data.get("portfolio_loss_trigger") if data.get("portfolio_loss_trigger") is not None else 10000.0
-            ),
+            leg_sl_pct=float(raw_sl_pct) if raw_sl_pct is not None else 1.0,
+            portfolio_loss_trigger=float(raw_trigger) if raw_trigger is not None else 10000.0,
             quantity=int(data.get("quantity") or 0),
             entry_time=data.get("entry_time"),
             why_taken=data.get("why_taken"),

@@ -88,7 +88,7 @@ class StrangleEntryExecutor:
                         if isinstance(c_dt, str):
                             try:
                                 c_dt = datetime.fromisoformat(c_dt)
-                            except Exception:
+                            except (ValueError, TypeError):
                                 c_dt = None
                         parsed_candles.append((c_dt, c))
                     valid_candles = [
@@ -269,15 +269,15 @@ class StrangleEntryExecutor:
                 logger.warning(err_msg)
                 if self.desk.notifier:
                     self.desk.notifier.send_message(format_strangle_skipped_adr(adr14, max_adr14))
-                skipped_state = {
+                skipped_adr_state: Dict[str, Any] = {
                     "status": "SKIPPED_TREND_DAY",
                     "reason": err_msg,
                     "date": today_str,
                     "underlying": underlying,
                     "filter_details": {"adr14": adr14, "max_adr14": max_adr14},
                 }
-                self.desk.save_state(skipped_state)
-                return kite, skipped_state
+                self.desk.save_state(skipped_adr_state)
+                return kite, skipped_adr_state
 
         if enforce_regime and not dry_run and underlying == "NIFTY":
             regime = self.desk.get_regime(kite=kite)
