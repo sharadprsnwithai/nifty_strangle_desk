@@ -4,9 +4,12 @@ import time
 from typing import Dict, Any, Optional
 from kiteconnect import KiteConnect
 
+from strategy.broker_utils import strip_exchange_prefix
+from strategy.specs import UNDERLYING_SPECS, get_underlying_spec
+
 logger = logging.getLogger("strategy.order")
 
-NSE_NIFTY_FREEZE_QTY = 1755
+NSE_NIFTY_FREEZE_QTY = UNDERLYING_SPECS["NIFTY"].freeze_qty or 1755
 
 
 def _round_to_nse_tick(price: float, tick: float = 0.05) -> float:
@@ -45,7 +48,7 @@ class OrderManager:
     @staticmethod
     def _strip_exchange_prefix(symbol: str) -> str:
         """Strips an optional 'EXCH:' prefix (e.g. 'NFO:NIFTY...') and returns bare tradingsymbol."""
-        return str(symbol).split(":", 1)[-1].strip()
+        return strip_exchange_prefix(symbol)
 
     def _split_exchange_and_tradingsymbol(self, symbol: str) -> tuple:
         """Resolves Kite exchange constant and bare tradingsymbol from 'EXCH:SYMBOL' or 'SYMBOL'."""
@@ -89,13 +92,14 @@ class OrderManager:
 
     @staticmethod
     def _split_freeze_quantities(quantity: int, symbol: str, lot_size: int = 65) -> list:
-        """Splits NIFTY orders exceeding NSE_NIFTY_FREEZE_QTY into exchange-valid slices."""
-        tsym = OrderManager._strip_exchange_prefix(symbol)
-        if quantity <= NSE_NIFTY_FREEZE_QTY or not tsym.upper().startswith("NIFTY"):
+        """Splits exchange freeze-limited orders into valid lot-multiple slices."""
+        spec = get_underlying_spec(symbol)
+        freeze_qty = spec.freeze_qty if spec is not None else None
+        if freeze_qty is None or quantity <= freeze_qty:
             return [quantity]
-        max_slice = (NSE_NIFTY_FREEZE_QTY // max(1, lot_size)) * max(1, lot_size)
+        max_slice = (freeze_qty // max(1, lot_size)) * max(1, lot_size)
         if max_slice <= 0:
-            max_slice = NSE_NIFTY_FREEZE_QTY
+            max_slice = freeze_qty
         chunks = []
         rem = quantity
         while rem > 0:

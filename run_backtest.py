@@ -29,7 +29,8 @@ def load_historical_nifty_data(days: int = 180, force_fetch: bool = False) -> pd
     """Fetches historical NIFTY 5m bars from local cache or Kite Connect, filtered to requested days."""
     env_cache = os.getenv("HISTORICAL_CACHE_PATH")
     cache_path = Path(__file__).resolve().parent / "data" / "nifty_5m_cache.parquet"
-    sibling_cache = Path("D:/code/Sharads_monthly_option_selling_desk/data_cache/NSEI_5m_historical.parquet")
+    sibling_env = os.getenv("SIBLING_CACHE_PATH")
+    sibling_cache = Path(sibling_env) if sibling_env else None
 
     df = pd.DataFrame()
     from_env = False
@@ -41,8 +42,8 @@ def load_historical_nifty_data(days: int = 180, force_fetch: bool = False) -> pd
         elif cache_path.exists():
             logger.info("Loading cached NIFTY 5-minute bars from %s", cache_path)
             df = pd.read_parquet(cache_path)
-        elif sibling_cache.exists():
-            logger.info("Loading NIFTY 5m bars from sibling desk cache: %s", sibling_cache)
+        elif sibling_cache is not None and sibling_cache.exists():
+            logger.info("Loading NIFTY 5m bars from SIBLING_CACHE_PATH: %s", sibling_cache)
             df = pd.read_parquet(sibling_cache)
 
     needs_fetch = force_fetch or df.empty

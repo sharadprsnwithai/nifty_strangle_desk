@@ -2,12 +2,12 @@ import os
 import json
 import logging
 import time
-import tempfile
 from datetime import date, datetime, time as dt_time
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
 from kiteconnect import KiteConnect
 from kite.client import is_token_error
+from strategy.broker_utils import reconcile_pre_exit_short
 from strategy.order_manager import OrderManager
 from strategy.option_chain import (
     find_strangle_strikes,
@@ -19,6 +19,8 @@ from strategy.option_chain import (
 from strategy.holidays import is_trading_holiday
 from strategy.event_calendar import DEFAULT_EVENT_FILE, event_day_name
 from strategy.ledger import append_trade_ledger, observe_premium, record_exit_diagnostic
+from strategy.specs import DEFAULT_PORTFOLIO_MAX_LOSS_RS, DEFAULT_RECONCILE_INTERVAL_SEC
+from strategy.state_store import JsonStateStore
 from notifications.telegram import TelegramNotifier
 
 logger = logging.getLogger("strategy.desk")
@@ -58,6 +60,18 @@ class StrangleDesk:
         self.regime_classifier = regime_classifier
         self.event_file = Path(event_file) if event_file is not None else DEFAULT_EVENT_FILE
         self.state: Optional[Dict[str, Any]] = None
+        self._store = JsonStateStore(
+            self.state_file,
+            enable_fallback=True,
+            on_fallback=self._notify_state_fallback,
+        )
+
+    def _notify_state_fallback(self, primary: Path, err: Exception, fallback: Path) -> None:
+        if self.notifier:
+            self.notifier.send_message(
+                f"⚠️ <b>State Warning</b>: Primary state save failed at <code>{primary}</code> ({err}). "
+                f"State saved to fallback <code>{fallback}</code>."
+            )
 
     def get_regime(self, kite: Any = None, now_dt: Optional[datetime] = None) -> Optional[str]:
         """
@@ -86,58 +100,25 @@ class StrangleDesk:
         return None
 
     def _get_fallback_file(self) -> Path:
-        fallback_dir = Path(tempfile.gettempdir()) / "trading_state"
-        return fallback_dir / self.state_file.name
+        store = getattr(self, "_store", None) or JsonStateStore(self.state_file, enable_fallback=True)
+        return store.fallback_file
 
     def save_state(self, state: Dict[str, Any]) -> None:
         """Atomically saves strangle state to disk with fallback resilience against filesystem/mount errors."""
         self.state = state
-        try:
-            self.state_file.parent.mkdir(parents=True, exist_ok=True)
-            temp_file = self.state_file.with_suffix(".tmp")
-            temp_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
-            temp_file.replace(self.state_file)
-        except Exception as e:
-            logger.error("Primary state save failed at %s (%s). Attempting fallback...", self.state_file, e)
-            try:
-                fallback_file = self._get_fallback_file()
-                fallback_file.parent.mkdir(parents=True, exist_ok=True)
-                temp_fallback = fallback_file.with_suffix(".tmp")
-                temp_fallback.write_text(json.dumps(state, indent=2), encoding="utf-8")
-                temp_fallback.replace(fallback_file)
-                logger.warning("Strangle state saved to fallback path: %s", fallback_file)
-                if self.notifier:
-                    self.notifier.send_message(
-                        f"⚠️ <b>State Warning</b>: Primary state save failed at <code>{self.state_file}</code> ({e}). "
-                        f"State saved to fallback <code>{fallback_file}</code>."
-                    )
-            except Exception as fb_err:
-                logger.critical("All state save attempts failed: %s (Fallback error: %s). Preserving state in memory.", e, fb_err)
+        store = getattr(self, "_store", None) or JsonStateStore(
+            self.state_file, enable_fallback=True, on_fallback=self._notify_state_fallback
+        )
+        store.save(state)
 
     def load_state(self) -> Optional[Dict[str, Any]]:
-        target_file = self.state_file
-        if not target_file.exists():
-            fallback_file = self._get_fallback_file()
-            if fallback_file.exists():
-                logger.info("Primary state file not found; loading from fallback: %s", fallback_file)
-                target_file = fallback_file
-            else:
-                return None
-        try:
-            content = target_file.read_text(encoding="utf-8")
-            self.state = json.loads(content)
-            return self.state
-        except Exception as e:
-            logger.error("Failed to load state from %s: %s", target_file, e)
-            return None
+        store = getattr(self, "_store", None) or JsonStateStore(self.state_file, enable_fallback=True)
+        self.state = store.load()
+        return self.state
 
     def clear_state(self) -> None:
-        for f in (self.state_file, self._get_fallback_file()):
-            if f.exists():
-                try:
-                    f.unlink()
-                except Exception as e:
-                    logger.warning("Could not delete state file %s: %s", f, e)
+        store = getattr(self, "_store", None) or JsonStateStore(self.state_file, enable_fallback=True)
+        store.clear()
         self.state = None
 
     def _record_completed_ledger(self, state: Dict[str, Any], exit_reason: str = "") -> None:
@@ -243,42 +224,21 @@ class StrangleDesk:
             mode = getattr(self.order_manager, "mode", "PAPER")
             kite_client = getattr(self.order_manager, "kite", None)
             if mode == "LIVE" and kite_client is not None and hasattr(kite_client, "positions"):
-                tsym = str(symbol).split(":")[-1]
-                try:
-                    net_positions = kite_client.positions().get("net", [])
-                    if isinstance(net_positions, list):
-                        broker_qty = sum(
-                            int(p.get("quantity") or 0)
-                            for p in net_positions
-                            if p.get("tradingsymbol") == tsym
+                already_flat, remaining_qty = reconcile_pre_exit_short(
+                    kite_client, symbol, remaining_qty, label=leg_name.upper()
+                )
+                if already_flat:
+                    leg_state["status"] = "CLOSED"
+                    leg_state["exit_reason"] = "BROKER_RECONCILED"
+                    leg_state["exit_price"] = exit_price
+                    leg_state["exit_time"] = datetime.now().strftime("%H:%M:%S")
+                    self.save_state(state)
+                    if getattr(self, "notifier", None) is not None:
+                        self.notifier.send_message(
+                            f"ℹ️ <b>[STRANGLE-LIVE] ALREADY FLAT AT BROKER</b>: {leg_name.upper()} <code>{symbol}</code> "
+                            f"is already flat in Kite. Skipped {reason} exit order."
                         )
-                        if broker_qty >= 0:
-                            logger.warning(
-                                "[LIVE] Pre-exit check: %s (%s) is already flat at broker (qty=%d); skipping %s exit order.",
-                                leg_name.upper(), symbol, broker_qty, reason,
-                            )
-                            leg_state["status"] = "CLOSED"
-                            leg_state["exit_reason"] = "BROKER_RECONCILED"
-                            leg_state["exit_price"] = exit_price
-                            leg_state["exit_time"] = datetime.now().strftime("%H:%M:%S")
-                            self.save_state(state)
-                            if getattr(self, "notifier", None) is not None:
-                                self.notifier.send_message(
-                                    f"ℹ️ <b>[STRANGLE-LIVE] ALREADY FLAT AT BROKER</b>: {leg_name.upper()} <code>{symbol}</code> "
-                                    f"has {broker_qty} qty in Kite. Skipped {reason} exit order."
-                                )
-                            return True
-                        if abs(broker_qty) < remaining_qty:
-                            logger.warning(
-                                "[LIVE] Pre-exit check: %s (%s) broker short qty (%d) < remaining qty (%d); capping exit.",
-                                leg_name.upper(), symbol, abs(broker_qty), remaining_qty,
-                            )
-                            remaining_qty = abs(broker_qty)
-                except Exception as pos_err:
-                    from kite.client import is_token_error
-                    if is_token_error(pos_err):
-                        raise
-                    logger.warning("[LIVE] Pre-exit broker check failed for %s (%s); proceeding with exit.", symbol, pos_err)
+                    return True
 
             order_res = self.order_manager.buy_to_cover(
                 symbol, remaining_qty, exit_price, **btc_kwargs
@@ -1827,7 +1787,7 @@ class StrangleDesk:
             ce_sym = state["ce"]["symbol"]
             pe_sym = state["pe"]["symbol"]
             # Periodic intraday broker reconciliation (LIVE) so manual Kite exits aren't re-entered
-            if mode == "LIVE" and kite is not None and not execute_once and (time.time() - last_intraday_reconcile_ts) >= 60.0:
+            if mode == "LIVE" and kite is not None and not execute_once and (time.time() - last_intraday_reconcile_ts) >= DEFAULT_RECONCILE_INTERVAL_SEC:
                 kite, reconciled = self._reconcile_broker_safely(
                     kite,
                     state,
@@ -1956,7 +1916,7 @@ class StrangleDesk:
 
             # 1. Evaluate strategy-level portfolio stop loss (circuit breaker)
             if strategy_max_loss is None:
-                effective_max_loss: Optional[float] = 10000.0
+                effective_max_loss: Optional[float] = DEFAULT_PORTFOLIO_MAX_LOSS_RS
             elif strategy_max_loss <= 0:
                 effective_max_loss = None
             else:
@@ -2372,7 +2332,7 @@ class StrangleDesk:
                 # If state is None / idle, throttle queries to at most once per 60s to conserve API limits.
                 should_reconcile = True
                 if state is None or state.get("status") not in ("OPEN",):
-                    if last_idle_reconcile_time and (time.time() - last_idle_reconcile_time) < 60.0:
+                    if last_idle_reconcile_time and (time.time() - last_idle_reconcile_time) < DEFAULT_RECONCILE_INTERVAL_SEC:
                         should_reconcile = False
 
                 if should_reconcile:

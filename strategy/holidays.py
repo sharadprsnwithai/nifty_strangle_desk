@@ -1,8 +1,12 @@
+import json
 import logging
 from datetime import date, datetime
+from pathlib import Path
 from typing import Tuple, Optional, Dict
 
 logger = logging.getLogger("strategy.holidays")
+
+DEFAULT_HOLIDAY_FILE = Path("data/nse_holidays.json")
 
 # NSE Trading Holidays for 2026 (Equity and Equity Derivatives Segment)
 NSE_HOLIDAYS_2026: Dict[date, str] = {
@@ -38,7 +42,24 @@ NSE_FIXED_HOLIDAYS: Dict[Tuple[int, int], str] = {
 _NSE_WARNED_YEARS: set = set()
 
 
-def is_trading_holiday(check_date: Optional[date] = None) -> Tuple[bool, Optional[str]]:
+def load_nse_holidays(extra_file: Optional[Path] = DEFAULT_HOLIDAY_FILE) -> Dict[date, str]:
+    """Return built-in NSE holidays merged with optional user additions from extra_file."""
+    holidays = dict(NSE_HOLIDAYS_2026)
+    if extra_file is None or not Path(extra_file).exists():
+        return holidays
+    try:
+        data = json.loads(Path(extra_file).read_text(encoding="utf-8"))
+        for item in data.get("holidays", []):
+            holidays[date.fromisoformat(str(item["date"]))] = str(item.get("name") or "Custom NSE Holiday")
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        logger.warning("Ignoring unreadable NSE holiday file %s: %s", extra_file, exc)
+    return holidays
+
+
+def is_trading_holiday(
+    check_date: Optional[date] = None,
+    extra_file: Optional[Path] = DEFAULT_HOLIDAY_FILE,
+) -> Tuple[bool, Optional[str]]:
     """
     Checks if a given date is a non-trading day on NSE (weekend or official exchange holiday).
     
@@ -57,17 +78,21 @@ def is_trading_holiday(check_date: Optional[date] = None) -> Tuple[bool, Optiona
     if weekday == 6:
         return True, "Weekend (Sunday)"
 
-    # Official NSE holiday check
-    if check_date in NSE_HOLIDAYS_2026:
-        return True, f"NSE Holiday: {NSE_HOLIDAYS_2026[check_date]}"
+    # Official NSE holiday check (built-in + optional data/nse_holidays.json overrides)
+    nse_holidays = load_nse_holidays(extra_file=extra_file)
+    if check_date in nse_holidays:
+        return True, f"NSE Holiday: {nse_holidays[check_date]}"
     fixed_nse = NSE_FIXED_HOLIDAYS.get((check_date.month, check_date.day))
     if fixed_nse:
         return True, f"NSE Holiday: {fixed_nse}"
-    if check_date.year > 2026 and check_date.year not in _NSE_WARNED_YEARS:
+    if check_date.year > 2026 and check_date.year not in _NSE_WARNED_YEARS and not any(
+        d.year == check_date.year for d in nse_holidays
+    ):
         _NSE_WARNED_YEARS.add(check_date.year)
         logger.warning(
-            "NSE variable holiday calendar is not populated for %d; update strategy/holidays.py.",
+            "NSE variable holiday calendar is not populated for %d; update strategy/holidays.py or %s.",
             check_date.year,
+            extra_file or DEFAULT_HOLIDAY_FILE,
         )
 
     return False, None

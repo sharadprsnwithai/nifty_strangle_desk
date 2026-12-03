@@ -1,7 +1,6 @@
 """30m ORB Directional NIFTY Option Selling Desk (100 OTM Naked, 50% SL)."""
 import json
 import logging
-import os
 import time as py_time
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -12,11 +11,14 @@ import pandas as pd
 
 from kite.client import ensure_kite_session, is_token_error
 from notifications.telegram import TelegramNotifier
+from strategy.broker_utils import get_broker_net_short, reconcile_pre_exit_short
 from strategy.event_calendar import DEFAULT_EVENT_FILE, event_day_name
 from strategy.holidays import is_market_open
 from strategy.ledger import append_trade_ledger, observe_premium, record_exit_diagnostic
 from strategy.option_chain import NIFTY_INDEX_TOKEN, resolve_target_expiry, get_active_strangle_symbols
 from strategy.order_manager import OrderManager
+from strategy.specs import DEFAULT_RECONCILE_INTERVAL_SEC
+from strategy.state_store import JsonStateStore
 
 logger = logging.getLogger("strategy.directional_orb")
 
@@ -135,6 +137,7 @@ class DirectionalOrbDesk:
         )
         self.state_file = Path(state_file) if state_file else (data_dir / default_name)
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        self._store = JsonStateStore(self.state_file, enable_fallback=True)
         self.regime_file = Path(regime_file) if regime_file is not None else (self.state_file.parent / "nifty_regime.json")
         self.regime_classifier = regime_classifier
         self.event_file = Path(event_file) if event_file is not None else DEFAULT_EVENT_FILE
@@ -163,21 +166,14 @@ class DirectionalOrbDesk:
 
     def _load_or_init_state(self) -> Dict[str, Any]:
         today_str = datetime.now().strftime("%Y-%m-%d")
-        if self.state_file.exists():
-            try:
-                with open(self.state_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if data.get("date") == today_str and data.get("mode", self.mode) == self.mode:
-                    return data
-            except Exception as e:
-                logger.warning("Failed to load state file %s: %s. Starting fresh.", self.state_file, e)
+        data = self._store.load()
+        if isinstance(data, dict) and data.get("date") == today_str and data.get("mode", self.mode) == self.mode:
+            return data
         return self._empty_state(today_str)
 
     def save_state(self) -> None:
-        tmp_path = self.state_file.with_suffix(".tmp")
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(self.state, f, indent=2)
-        os.replace(tmp_path, self.state_file)
+        store = getattr(self, "_store", None) or JsonStateStore(self.state_file, enable_fallback=True)
+        store.save(self.state)
         self._last_state_save_ts = py_time.time()
 
     def _notify(self, msg: str) -> None:
@@ -497,22 +493,13 @@ class DirectionalOrbDesk:
         """
         if self.mode != "LIVE" or not symbol:
             return 0
-        tsym = str(symbol).split(":")[-1]
         try:
-            net = kite.positions().get("net", [])
+            short_qty, avg_px = get_broker_net_short(kite, symbol)
         except Exception as e:
             if is_token_error(e):
                 raise
-            logger.error("[ORB] Could not read broker positions while resolving %s: %s", tsym, e)
+            logger.error("[ORB] Could not read broker positions while resolving %s: %s", symbol, e)
             return -1
-        short_qty = 0
-        avg_px = 0.0
-        for p in net:
-            if p.get("tradingsymbol") == tsym:
-                qty = int(p.get("quantity") or 0)
-                if qty < 0:
-                    short_qty = abs(qty)
-                    avg_px = float(p.get("average_price") or 0.0)
         if short_qty > 0:
             self.state["quantity"] = short_qty
             if avg_px > 0:
@@ -528,7 +515,7 @@ class DirectionalOrbDesk:
         if self.mode != "LIVE" or self.state.get("status") != "OPEN":
             return True
         now_ts = py_time.time()
-        if (now_ts - self._last_reconcile_ts) < 60.0:
+        if (now_ts - self._last_reconcile_ts) < DEFAULT_RECONCILE_INTERVAL_SEC:
             return True
         self._last_reconcile_ts = now_ts
 
@@ -813,65 +800,44 @@ class DirectionalOrbDesk:
             cur_ltp = float(self.state.get("current_ltp") or entry_px)
 
         if self.mode == "LIVE" and kite is not None and hasattr(kite, "positions"):
-            tsym = str(symbol).split(":")[-1]
-            try:
-                net_positions = kite.positions().get("net", [])
-                if isinstance(net_positions, list):
-                    broker_qty = sum(
-                        int(p.get("quantity") or 0)
-                        for p in net_positions
-                        if p.get("tradingsymbol") == tsym
-                    )
-                    if broker_qty >= 0:
-                        now_dt = datetime.now()
-                        reconciled_pnl = round((entry_px - cur_ltp) * qty, 2)
-                        logger.warning(
-                            "[LIVE] Pre-exit check: %s is already flat at broker (qty=%d); skipping %s exit order.",
-                            symbol, broker_qty, reason,
-                        )
-                        self.state.update({
-                            "status": "CLOSED",
-                            "quantity": 0,
-                            "exit_price": cur_ltp,
-                            "exit_time": now_dt.strftime("%H:%M:%S"),
-                            "exit_reason": "BROKER_RECONCILED",
-                            "realized_pnl": round(float(self.state.get("realized_pnl", 0.0)) + reconciled_pnl, 2),
-                        })
-                        self.save_state()
-                        append_trade_ledger(
-                            {
-                                "date": self.state.get("date", ""),
-                                "desk": "DESK4_ORB",
-                                "mode": self.mode,
-                                "direction": self.state.get("direction", ""),
-                                "instrument": symbol,
-                                "lots": self.state.get("lots", ""),
-                                "quantity": qty,
-                                "entry_time": self.state.get("entry_time", ""),
-                                "exit_time": self.state.get("exit_time", ""),
-                                "entry_price": entry_px,
-                                "exit_price": cur_ltp,
-                                "why_taken": self.state.get("why_taken", ""),
-                                "exit_reason": "BROKER_RECONCILED",
-                                "realized_pnl": reconciled_pnl,
-                            },
-                            ledger_path=self.state_file.parent / "trade_ledger.csv",
-                        )
-                        self._notify(
-                            f"<b>[ORB-LIVE] ALREADY FLAT AT BROKER</b>\n<code>{symbol}</code> has {broker_qty} qty in Kite. "
-                            f"Skipped {reason} exit order; marked CLOSED (estimated P&amp;L ₹{reconciled_pnl:+,.2f})."
-                        )
-                        return reconciled_pnl
-                    if abs(broker_qty) < qty:
-                        logger.warning(
-                            "[LIVE] Pre-exit check: %s broker short qty (%d) < state qty (%d); capping exit.",
-                            symbol, abs(broker_qty), qty,
-                        )
-                        qty = abs(broker_qty)
-            except Exception as e:
-                if is_token_error(e):
-                    raise
-                logger.warning("[LIVE] Pre-exit broker check failed for %s (%s); proceeding with exit.", symbol, e)
+            already_flat, effective_qty = reconcile_pre_exit_short(kite, symbol, qty, label="ORB")
+            if already_flat:
+                now_dt = datetime.now()
+                reconciled_pnl = round((entry_px - cur_ltp) * qty, 2)
+                self.state.update({
+                    "status": "CLOSED",
+                    "quantity": 0,
+                    "exit_price": cur_ltp,
+                    "exit_time": now_dt.strftime("%H:%M:%S"),
+                    "exit_reason": "BROKER_RECONCILED",
+                    "realized_pnl": round(float(self.state.get("realized_pnl", 0.0)) + reconciled_pnl, 2),
+                })
+                self.save_state()
+                append_trade_ledger(
+                    {
+                        "date": self.state.get("date", ""),
+                        "desk": "DESK4_ORB",
+                        "mode": self.mode,
+                        "direction": self.state.get("direction", ""),
+                        "instrument": symbol,
+                        "lots": self.state.get("lots", ""),
+                        "quantity": qty,
+                        "entry_time": self.state.get("entry_time", ""),
+                        "exit_time": self.state.get("exit_time", ""),
+                        "entry_price": entry_px,
+                        "exit_price": cur_ltp,
+                        "why_taken": self.state.get("why_taken", ""),
+                        "exit_reason": "BROKER_RECONCILED",
+                        "realized_pnl": reconciled_pnl,
+                    },
+                    ledger_path=self.state_file.parent / "trade_ledger.csv",
+                )
+                self._notify(
+                    f"<b>[ORB-LIVE] ALREADY FLAT AT BROKER</b>\n<code>{symbol}</code> is already flat in Kite. "
+                    f"Skipped {reason} exit order; marked CLOSED (estimated P&amp;L ₹{reconciled_pnl:+,.2f})."
+                )
+                return reconciled_pnl
+            qty = effective_qty
 
         call_pnl = 0.0
         total_filled = 0

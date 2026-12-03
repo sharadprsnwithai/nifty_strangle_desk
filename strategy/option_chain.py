@@ -6,13 +6,16 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional, Set
 from kiteconnect import KiteConnect
 
+from strategy.broker_utils import strip_exchange_prefix
+from strategy.specs import DEFAULT_ATR_MIN_DISTANCE_PTS, get_underlying_spec
+
 logger = logging.getLogger("strategy.chain")
 
 NIFTY_INDEX_TOKEN = 256265  # NSE:NIFTY 50 instrument token
 
 
 def _strip_exchange_prefix(sym: str) -> str:
-    return str(sym).split(":")[-1].strip()
+    return strip_exchange_prefix(sym)
 
 
 def _resolve_peer_state_path(state_dir: Optional[Path], default_filename: str, env_var: str) -> Path:
@@ -269,16 +272,9 @@ def find_strangle_strikes(
     lot_size = int(ce_contracts[0].get("lot_size") or 65)
     total_quantity = lots * lot_size
 
-    # Batch query prices in chunks of 100 to avoid payload / URL length limits
-    if underlying == "NIFTY":
-        spot_sym = "NSE:NIFTY 50"
-        index_token: Optional[int] = NIFTY_INDEX_TOKEN
-    elif underlying == "BANKNIFTY":
-        spot_sym = "NSE:NIFTY BANK"
-        index_token = 260105
-    else:
-        spot_sym = f"NSE:{underlying}"
-        index_token = None
+    spec = get_underlying_spec(underlying)
+    spot_sym = spec.spot_symbol if spec is not None else f"NSE:{underlying}"
+    index_token: Optional[int] = spec.index_token if spec is not None else None
     symbols_to_query = [spot_sym] + [f"NFO:{c['tradingsymbol']}" for c in ce_contracts + pe_contracts]
     quotes: Dict[str, Any] = {}
     for i in range(0, len(symbols_to_query), 100):
@@ -300,8 +296,8 @@ def find_strangle_strikes(
         try:
             if spot > 0.0:
                 atr = fetch_daily_atr(kite, instrument_token=index_token) if index_token else 150.0
-                target_distance = max(atr * atr_multiplier, 150.0)
-                strike_step = 100.0 if underlying == "BANKNIFTY" else 50.0
+                target_distance = max(atr * atr_multiplier, DEFAULT_ATR_MIN_DISTANCE_PTS)
+                strike_step = spec.strike_step if spec is not None else 50.0
                 target_ce_strike = round((spot + target_distance) / strike_step) * strike_step
                 target_pe_strike = round((spot - target_distance) / strike_step) * strike_step
 
