@@ -1,18 +1,13 @@
 import os
-import sys
 import logging
 import datetime
-from pathlib import Path
-import pytest
 
 from strategy.logger import (
     setup_logging,
-    archive_log_file,
     archive_log_if_stale,
     purge_old_logs,
     daily_log_namer,
     DailyRetentionRotatingFileHandler,
-    DEFAULT_RETENTION_DAYS,
 )
 
 
@@ -177,3 +172,26 @@ def test_purge_old_logs_deletes_older_than_10_days(tmp_path):
     assert "strangle_desk_2026-10-27.log" not in remaining_names
     assert "strangle_desk_2026-10-08.log" not in remaining_names
     assert "old_backup.log" not in remaining_names
+
+
+def test_purge_old_logs_protects_strangle_and_orb_active_logs(tmp_path):
+    from strategy.logger import ACTIVE_LOG_NAMES
+
+    assert "strangle_desk.log" in ACTIVE_LOG_NAMES
+    assert "orb_desk.log" in ACTIVE_LOG_NAMES
+    assert "etf_swing.log" not in ACTIVE_LOG_NAMES
+
+    today = datetime.date(2026, 12, 3)
+    old_ts = (datetime.datetime(2026, 12, 3) - datetime.timedelta(days=20)).timestamp()
+    strangle_log = tmp_path / "strangle_desk.log"
+    orb_log = tmp_path / "orb_desk.log"
+    strangle_log.write_text("active strangle", encoding="utf-8")
+    orb_log.write_text("active orb", encoding="utf-8")
+    os.utime(strangle_log, (old_ts, old_ts))
+    os.utime(orb_log, (old_ts, old_ts))
+
+    deleted = purge_old_logs(tmp_path, max_age_days=5, reference_date=today)
+    assert deleted == []
+    assert strangle_log.exists()
+    assert orb_log.exists()
+

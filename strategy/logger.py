@@ -2,7 +2,7 @@ import os
 import re
 import sys
 import logging
-from datetime import datetime, date, timedelta
+from datetime import datetime, date
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from typing import Optional, Union, List, Set
@@ -13,7 +13,7 @@ DEFAULT_RETENTION_DAYS = int(os.getenv("LOG_RETENTION_DAYS", "10"))
 
 ACTIVE_LOG_NAMES: Set[str] = {
     "strangle_desk.log",
-    "etf_swing.log",
+    "orb_desk.log",
 }
 
 

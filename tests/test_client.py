@@ -127,7 +127,7 @@ def test_ensure_kite_session_reuses_env_token_from_peer_strategy():
          patch("kite.client._validate_token", return_value=valid_peer_client), \
          patch("kite.client.get_kite_client") as mock_get_client:
 
-        result_client = ensure_kite_session(kite=old_kite, force_login=False)
+        ensure_kite_session(kite=old_kite, force_login=False)
         assert old_kite.set_access_token.called
         old_kite.set_access_token.assert_called_with("new_valid_token_from_other_strategy")
         mock_get_client.assert_not_called()
@@ -310,4 +310,21 @@ def test_nifty_regime_recovers_from_premarket_stale_token(mock_config, tmp_path)
     assert raw_kite.quote.called
 
 
+def test_interprocess_auth_lock_raises_on_timeout(tmp_path):
+    from kite.client import interprocess_auth_lock
+
+    lock_file = tmp_path / ".kite_auth.lock"
+    lock_file.write_text("pid=99999,time=0\n", encoding="utf-8")
+
+    entered = False
+    with pytest.raises(TimeoutError, match="Timed out waiting for lock"):
+        with interprocess_auth_lock(
+            lock_path=lock_file,
+            timeout_seconds=0.05,
+            poll_seconds=0.01,
+            stale_seconds=60.0,
+        ):
+            entered = True
+
+    assert entered is False
 

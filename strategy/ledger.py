@@ -6,6 +6,8 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from kite.client import interprocess_file_lock
+
 logger = logging.getLogger("strategy.ledger")
 
 DEFAULT_LEDGER_FILE = Path(__file__).resolve().parent.parent / "data" / "trade_ledger.csv"
@@ -34,15 +36,22 @@ def append_trade_ledger(
 ) -> Path:
     """Append one completed trade row to the persistent CSV ledger."""
     path = Path(ledger_path) if ledger_path is not None else DEFAULT_LEDGER_FILE
+    lock_path = path.with_name(f".{path.name}.lock")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        write_header = not path.exists() or path.stat().st_size == 0
         normalized = {col: row.get(col, "") for col in LEDGER_COLUMNS}
-        with open(path, "a", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=LEDGER_COLUMNS)
-            if write_header:
-                writer.writeheader()
-            writer.writerow(normalized)
+        with interprocess_file_lock(
+            lock_path,
+            timeout_seconds=15.0,
+            poll_seconds=0.05,
+            stale_seconds=10.0,
+        ):
+            write_header = not path.exists() or path.stat().st_size == 0
+            with open(path, "a", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=LEDGER_COLUMNS)
+                if write_header:
+                    writer.writeheader()
+                writer.writerow(normalized)
         logger.info(
             "Ledger recorded [%s | %s]: %s | P&L: Rs %s",
             normalized["desk"],
@@ -65,8 +74,18 @@ def observe_premium(leg: dict, price: float) -> None:
 
 def record_exit_diagnostic(directory: Path, row: dict) -> None:
     """Append exit evidence independently of the existing trade-ledger schema."""
+    diag_path = directory / "stop_diagnostics.jsonl"
+    lock_path = directory / ".stop_diagnostics.jsonl.lock"
     try:
-        with (directory / "stop_diagnostics.jsonl").open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps({"recorded_at": datetime.now().astimezone().isoformat(), **row}) + "\n")
-    except (OSError, TypeError, ValueError):
+        directory.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps({"recorded_at": datetime.now().astimezone().isoformat(), **row}) + "\n"
+        with interprocess_file_lock(
+            lock_path,
+            timeout_seconds=15.0,
+            poll_seconds=0.05,
+            stale_seconds=10.0,
+        ):
+            with diag_path.open("a", encoding="utf-8") as stream:
+                stream.write(payload)
+    except (OSError, TimeoutError, TypeError, ValueError):
         logger.exception("Failed to record exit diagnostics in %s", directory)

@@ -46,18 +46,13 @@ ORDER_METHODS = frozenset({
 
 
 @contextmanager
-def interprocess_auth_lock(
-    lock_path: Optional[Path] = None,
+def interprocess_file_lock(
+    lock_path: Path,
     timeout_seconds: float = 45.0,
     poll_seconds: float = 0.5,
     stale_seconds: float = 90.0,
 ):
-    """
-    Acquires an atomic inter-process file lock across Windows and Linux.
-    Ensures that concurrent strategy processes (e.g. Strangle Desk, ORB Desk, Stock Swing)
-    do not fight over TOTP login or overwrite tokens.
-    """
-    lock_path = lock_path or LOCK_FILE
+    """Acquires an atomic O_CREAT|O_EXCL inter-process lock file across Windows and Linux."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     start_time = time.time()
     fd = None
@@ -67,21 +62,22 @@ def interprocess_auth_lock(
             fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
             os.write(fd, f"pid={os.getpid()},time={time.time()}\n".encode("utf-8"))
             break
-        except (FileExistsError, OSError):
+        except (FileExistsError, OSError) as lock_err:
             try:
                 mtime = lock_path.stat().st_mtime
                 if time.time() - mtime > stale_seconds:
                     try:
                         lock_path.unlink(missing_ok=True)
-                        logger.warning("Removed stale authentication lock file (%s).", lock_path)
+                        logger.warning("Removed stale lock file (%s).", lock_path)
                     except OSError:
                         pass
             except OSError:
                 pass
 
             if time.time() - start_time >= timeout_seconds:
-                logger.warning("Auth lock wait timed out after %.1fs; proceeding anyway.", timeout_seconds)
-                break
+                raise TimeoutError(
+                    f"Timed out waiting for lock ({lock_path}) after {timeout_seconds:.1f}s."
+                ) from lock_err
             time.sleep(poll_seconds)
 
     try:
@@ -96,6 +92,26 @@ def interprocess_auth_lock(
                 lock_path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+@contextmanager
+def interprocess_auth_lock(
+    lock_path: Optional[Path] = None,
+    timeout_seconds: float = 45.0,
+    poll_seconds: float = 0.5,
+    stale_seconds: float = 90.0,
+):
+    """
+    Acquires an atomic inter-process lock for Kite TOTP login/token writes so concurrent
+    strategy processes (e.g. Strangle Desk, ORB Desk) do not invalidate each other's tokens.
+    """
+    with interprocess_file_lock(
+        lock_path or LOCK_FILE,
+        timeout_seconds=timeout_seconds,
+        poll_seconds=poll_seconds,
+        stale_seconds=stale_seconds,
+    ):
+        yield
 
 
 def load_shared_session(session_path: Optional[Path] = None) -> Dict[str, Any]:
