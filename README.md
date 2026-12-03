@@ -17,7 +17,7 @@ A production-grade algorithmic NIFTY option-selling platform connected to the Ze
       +---------------------+                 +---------------------+
       | • Dynamic ATR OTM   |                 | • 30m ORB (09:45)   |
       | • 10:00 AM Entry    |                 | • 100 OTM Naked     |
-      | • Single-Leg 70% SL |                 | • 50% SL / Trailing |
+      | • Combined 10k SL   |                 | • 50% SL / Trailing |
       | • Roll Untested Leg |                 | • ADX & MTF RSI Gate|
       | • 15:10 EOD Exit    |                 | • 15:10 EOD Exit    |
       +---------------------+                 +---------------------+
@@ -40,7 +40,7 @@ A production-grade algorithmic NIFTY option-selling platform connected to the Ze
 ## Features
 ### 1. Desk 1: 10:00 AM NIFTY Adaptive Short Strangle Desk
 - **Dynamic ATR & OTM Strike Selection**: Uses prior-day 14-day Daily ATR to position OTM strikes at $\max(1.25\times\text{ATR}, 150)$ points (nearest 50 step), preferring non-zero LTP strikes and falling back cleanly to `PRICE` mode (`>= ₹30` OTM strikes) when needed. Automatically rolls 0-DTE expiries to next week and avoids strikes already held by the ORB desk.
-- **Single-Leg Exit, Roll & Trailing**: Exits only the breached leg on stop-loss (`--leg-sl-pct`, default `0.70` = +70%) so the surviving leg harvests theta decay. Optionally rolls the 80%-decayed untested leg to ATM (`--roll-untested`) when combined P&L is underwater.
+- **Combined loss exit**. The live Compose profile disables per-leg stops, trailing, and rolling. When the combined gross P&L reaches a ₹10,000 loss, the desk submits buy-to-cover orders for both still-open legs. With rolling disabled, an 80% decay target on either leg also prompts the desk to close the other open leg.
 - **Execution Hardening**: Concurrent `ThreadPoolExecutor` CE/PE entry protected by `threading.RLock`, automatic NIFTY freeze-limit (`1755` qty) order slicing with partial-slice rollback protection, partial-fill exit tracking (`exit_filled_qty`) with `MARKET` escalation, atomic `.tmp` state persistence (`paper_trades_today.json` vs `trades_today.json`), and periodic 60s LIVE broker reconciliation.
 ### 2. Desk 2: NIFTY 30m ORB Directional Option Selling Desk
 - **Directional Breakout + Trend Filters**: Evaluates completed 5-minute NIFTY 50 bars after the `09:15–09:44` 30-minute ORB (`ORB High`/`ORB Low`) aligned with intraday `TWAP`, `EMA(9/21)`, `5m ADX(14)`, and multi-timeframe RSI (`5m > 15m & > 50` for bullish; inverted for bearish).
@@ -98,7 +98,7 @@ uv run python run_strategy.py --paper --lots 10 --strike-mode ATR --atr-multipli
 # Single evaluation pass
 uv run python run_strategy.py --paper --once
 # Live Production Trading via Kite Connect
-uv run python run_strategy.py --live --lots 10 --order-type LIMIT --limit-buffer-pct 0.05 --no-max-loss --single-leg-exit --leg-sl-pct 0.70 --no-trail-cost --roll-untested --entry-time 10:00 --exit-time 15:10 --no-morning-filter --max-adr14 0 --no-regime-filter --strike-mode ATR --atr-multiplier 1.25
+uv run python run_strategy.py --live --lots 10 --order-type LIMIT --limit-buffer-pct 0.05 --max-loss 10000 --no-single-leg-exit --no-trail-cost --no-roll-untested --entry-time 10:00 --exit-time 15:10 --no-morning-filter --max-adr14 0 --no-regime-filter --strike-mode ATR --atr-multiplier 1.25
 # Historical NIFTY Backtest CLI & 3-Year Adaptive Backtest
 uv run python run_backtest.py --days 180 --strike-mode ATR --atr-multiplier 1.25 --exit-cutoff 15:10
 uv run python scripts/backtest_nifty_3y.py
@@ -120,7 +120,7 @@ uv run python scripts/backtest_directional_orb.py --fetch-kite --use-vix --days 
 ## Docker & Container Deployment
 The platform is containerized using Docker and Docker Compose with `Asia/Kolkata` timezone pre-configured.
 ### `docker-compose.yml` Services:
-- `strangle-desk`: NIFTY Adaptive Short Strangle Desk (10 Lots Live, `10:00 -> 15:10`, `ATR 1.25`, `70%` SL, `--roll-untested`).
+- `strangle-desk` runs the NIFTY ATR strangle at 10 lots from 10:00 to 15:10 IST, with a ₹10,000 combined loss trigger and rolling disabled.
 - `directional-orb-desk`: NIFTY 30m ORB Directional Option Selling Desk (10 Lots Live, `09:45` ORB, `100` OTM, `50%` SL, `15:10` EOD).
 
 ```bash
@@ -213,3 +213,28 @@ for branch protection is `Trading desk quality`.
 Run `python -m scripts.run_nifty_paper_study` from the repository root using the project environment on an IST host. The monitor uses Kite quotes and paper orders, records the 09:45 decision, and follows both desks independently. Its files live under `data/nifty_paper_study/YYYY-MM-DD/`. Keep the process and computer running through the session. Restart the command after a reboot.
 
 Run `python -m scripts.run_nifty_paper_study --report` for the routed result, ORB alone, and strangle alone. The report uses fully observed sessions and deducts the repository's estimated fees and slippage per completed leg. Each desk writes sampled premiums, trigger details, and recorded exits to `stop_diagnostics.jsonl` next to its state file.
+
+### NIFTY hedged strategy comparison
+
+```sh
+python -m scripts.compare_nifty_risk --lots 10
+python -m scripts.compare_nifty_risk --kite --lots 1 --output data/nifty_risk_session.json
+```
+
+The cached comparison compares the naked 100-point ORB against fixed-strike and
+20-delta credit spreads. It compares the ATR strangle with roll, without roll,
+with 200-point protective wings and no roll, and with the same wings plus a
+0.60% morning-range filter. All variants retain short-premium stop and target
+rules. The comparison starts at zero equity and includes cash days. Use
+`--wing-width`, `--orb-delta`, or `--morning-range` to change the paper research
+parameters. `--risk-budget` limits expiry-payoff loss per hedged position and
+skips candidates which exceed that amount at the requested lot count.
+
+Cached mode uses completed 5-minute NIFTY and India VIX data and synthetic
+bid/ask prices. Expiry is inferred from observed sessions for that period.
+Kite mode must start during the regular NSE session before 09:50 IST and runs
+through the 15:10 exit. It uses the current instrument master and fresh Kite
+top-of-book quotes with enough displayed quantity. Fills are simulated. Strike
+lookup is strict and both sides of each hedge must be quoted. These are matched
+research baselines, with entry and exit modeled at observed prices and without
+the production desks' limit-order or fallback strike execution.

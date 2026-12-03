@@ -1,16 +1,18 @@
+from datetime import date
 from typing import Dict
 
 def calculate_trade_costs(
     entry_price: float,
     exit_price: float,
     quantity: int,
-    slippage_per_share: float = 0.50
+    slippage_per_share: float = 0.50,
+    *,
+    trade_date: date | None = None,
 ) -> Dict[str, float]:
     """
-    Computes exact NSE F&O Option transaction costs, taxes, slippage, and net P&L:
+    Estimates NSE F&O option transaction costs, slippage, and net P&L:
     - Brokerage: Rs. 20 per order (Rs. 40 round trip)
-    - STT: 0.1% on SELL turnover (entry side for short options)
-    - Exchange turnover charges: 0.0495% on total turnover
+    - STT on SELL turnover and exchange fees on total turnover
     - SEBI charges: Rs. 10 / crore (0.0001%)
     - Stamp duty: 0.003% on BUY turnover (exit side for short options)
     - GST: 18% on (Brokerage + Exchange Fees + SEBI Fees)
@@ -21,6 +23,7 @@ def calculate_trade_costs(
         exit_price: Buy-to-cover execution price
         quantity: Traded quantity (absolute number of shares/units; signed values are safely normalized via abs())
         slippage_per_share: Friction per share applied to each leg (default 0.50)
+        trade_date: Optional date for dated rates. Undated calls use legacy rates.
         
     Returns:
         Dict containing gross_pnl, net_pnl, brokerage, stt, exchange_turnover_fee,
@@ -57,12 +60,17 @@ def calculate_trade_costs(
     # 1. Brokerage: Rs 20 per executed order leg (round trip = Rs 40)
     brokerage = 40.0
 
-    # 2. STT: 0.1% on SELL turnover (mandatory for option sellers on entry)
-    stt = round(0.001 * entry_price * qty, 2)
+    # Callers with dated fills opt into the dated NSE rates. Preserve the rates
+    # used by legacy undated reports.
+    stt_rate = 0.0015 if trade_date and trade_date >= date(2026, 4, 1) else 0.001
+    exchange_rate = 0.0003553 if trade_date and trade_date >= date(2024, 10, 1) else 0.000495
+    if trade_date and trade_date < date(2024, 10, 1):
+        stt_rate = 0.000625
+    stt = round(stt_rate * entry_price * qty, 2)
 
     # 3. Exchange Turnover Charge: 0.0495% on both legs
     turnover = (entry_price + exit_price) * qty
-    exchange_fee = round(0.000495 * turnover, 2)
+    exchange_fee = round(exchange_rate * turnover, 2)
 
     # 4. SEBI turnover fee: Rs 10 per crore (0.0001%)
     sebi_fee = round(0.000001 * turnover, 2)
