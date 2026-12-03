@@ -3,7 +3,7 @@ import json
 import logging
 import time
 import tempfile
-from datetime import date, datetime, time as dt_time, timedelta
+from datetime import date, datetime, time as dt_time
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
 from kiteconnect import KiteConnect
@@ -724,12 +724,18 @@ class StrangleDesk:
 
         return new_kite
 
-    def _reopen_residual_legs(self, state: Dict[str, Any], net_map: Dict[str, Dict[str, Any]]) -> bool:
+    def _reopen_residual_legs(
+        self,
+        state: Dict[str, Any],
+        net_map: Dict[str, Dict[str, Any]],
+        leg_sl_pct: float = 0.50,
+    ) -> bool:
         """
         An aborted (or otherwise closed) session can still leave a leg filled at the broker
         if the abort square-off failed. Those legs must never be abandoned: re-open them in
         state so the normal monitoring loop protects them (leg SL / decay target / cutoff exit).
         """
+        eff_sl_pct = float(state["leg_sl_pct"]) if state.get("leg_sl_pct") is not None else leg_sl_pct
         reopened = False
         max_broker_qty = 0
         for leg_name in ("ce", "pe"):
@@ -751,7 +757,7 @@ class StrangleDesk:
                 "symbol": symbol,
                 "strike": leg.get("strike"),
                 "entry_price": entry_px,
-                "sl_price": round(entry_px * 1.50, 2),
+                "sl_price": round(entry_px * (1.0 + eff_sl_pct), 2),
                 "target_price": round(entry_px * 0.20, 2),
                 "status": "OPEN",
                 "product": broker_pos.get("product") or leg.get("product"),
@@ -773,7 +779,16 @@ class StrangleDesk:
                     f"It is now managed (SL ₹{state[leg_name]['sl_price']:.2f})."
                 )
         if reopened:
+            for leg_name in ("ce", "pe"):
+                leg = state.get(leg_name) or {}
+                if leg.get("symbol") and leg.get("status") != "OPEN":
+                    leg["status"] = "CLOSED"
+                    leg["exit_reason"] = leg.get("exit_reason") or "NOT_FILLED"
+                    if leg.get("exit_price") is None:
+                        leg["entry_price"] = 0.0
+                        leg["exit_price"] = 0.0
             state["status"] = "OPEN"
+            state["leg_sl_pct"] = eff_sl_pct
             state.pop("reason", None)
             if max_broker_qty > 0:
                 state["quantity"] = max(int(state.get("quantity") or 0), max_broker_qty)
@@ -784,7 +799,8 @@ class StrangleDesk:
         kite: Optional[KiteConnect] = None,
         state: Optional[Dict[str, Any]] = None,
         target_expiry: Optional[date] = None,
-        underlying: str = "NIFTY"
+        underlying: str = "NIFTY",
+        leg_sl_pct: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Reconciles local trade state with actual open net positions on Zerodha Kite.
@@ -793,7 +809,7 @@ class StrangleDesk:
         - If state has an active strangle and one leg is closed, updates that leg to CLOSED.
         - If state is None (or IDLE) but open short NIFTY CE & PE options matching target weekly expiry
           exist on Kite, reconstructs and adopts them into state (including exact entry prices, product,
-          +50% SL, and 80% decay targets).
+          configured leg SL (default +50%), and 80% decay targets).
         """
         if kite is None:
             kite = getattr(self.order_manager, "kite", None)
@@ -802,6 +818,12 @@ class StrangleDesk:
 
         if state is None:
             state = self.load_state()
+
+        eff_sl_pct = (
+            float(leg_sl_pct)
+            if leg_sl_pct is not None
+            else float(state["leg_sl_pct"]) if (isinstance(state, dict) and state.get("leg_sl_pct") is not None) else 0.50
+        )
 
         try:
             raw_pos = kite.positions()
@@ -823,13 +845,20 @@ class StrangleDesk:
                 )
                 return state
 
-            # 1. Existing open trade: check if broker has closed legs
-            if state is not None and state.get("date") == today_str and state.get("status") in ("OPEN", "ABORTED"):
-                # An aborted entry whose square-off failed leaves a real short at the broker.
-                # Re-adopt it before doing anything else so it gets SL/target/cutoff protection.
-                if state.get("status") == "ABORTED" and self._reopen_residual_legs(state, net_map):
-                    self.save_state(state)
-                    return state
+            # 1. Existing open, pending-entry, or aborted trade: check broker positions
+            if state is not None and state.get("date") == today_str and state.get("status") in ("OPEN", "ABORTED", "ENTRY_PENDING"):
+                # An interrupted or aborted entry whose square-off failed can still hold real short(s)
+                # at the broker. Re-adopt any open leg(s) before doing anything else.
+                if state.get("status") in ("ABORTED", "ENTRY_PENDING"):
+                    if self._reopen_residual_legs(state, net_map, leg_sl_pct=eff_sl_pct):
+                        self.save_state(state)
+                        return state
+                    if state.get("status") == "ENTRY_PENDING":
+                        logger.warning("Pending strangle entry found flat at broker; marking ABORTED.")
+                        state["status"] = "ABORTED"
+                        state["reason"] = "ENTRY_PENDING_FLAT_AT_BROKER"
+                        self.save_state(state)
+                        return state
 
                 ce_sym = state.get("ce", {}).get("symbol")
                 pe_sym = state.get("pe", {}).get("symbol")
@@ -909,7 +938,6 @@ class StrangleDesk:
                     today_exp = datetime.now().date()
                     candidate_expiries = [today_exp, default_exp] if today_exp != default_exp else [default_exp]
 
-                adopted = False
                 for scan_expiry in candidate_expiries:
                     inst_map = {
                         i["tradingsymbol"]: i
@@ -957,14 +985,16 @@ class StrangleDesk:
                         pe_leg = open_pe[0]
                         qty = ce_leg["quantity"]
                         lot_size = ce_leg["lot_size"]
+                        if isinstance(self.order_manager, OrderManager):
+                            self.order_manager.lot_size = max(1, int(lot_size))
                         total_lots = qty // lot_size
 
                         ce_entry = ce_leg["entry_price"]
                         pe_entry = pe_leg["entry_price"]
 
-                        ce_sl = round(ce_entry * 1.50, 2)
+                        ce_sl = round(ce_entry * (1.0 + eff_sl_pct), 2)
                         ce_tgt = round(ce_entry * 0.20, 2)
-                        pe_sl = round(pe_entry * 1.50, 2)
+                        pe_sl = round(pe_entry * (1.0 + eff_sl_pct), 2)
                         pe_tgt = round(pe_entry * 0.20, 2)
 
                         logger.info(
@@ -984,6 +1014,7 @@ class StrangleDesk:
                             "expiry": str(scan_expiry),
                             "lots": total_lots,
                             "lot_size": lot_size,
+                            "leg_sl_pct": eff_sl_pct,
                             "quantity": qty,
                             "product": ce_leg["product"],
                             "ce": {
@@ -1012,17 +1043,51 @@ class StrangleDesk:
                             }
                         }
                         self.save_state(state)
-                        adopted = True
                         break
 
             return state
         except Exception as e:
+            if is_token_error(e):
+                raise
             err_str = str(e).lower()
             if "too many requests" in err_str or "429" in err_str:
                 logger.warning("Broker position reconciliation rate-limited by Kite (Too many requests). Backing off.")
             else:
                 logger.warning("Broker position reconciliation failed: %s", e)
             return state
+
+    def _reconcile_broker_safely(
+        self,
+        kite: Optional[KiteConnect],
+        state: Optional[Dict[str, Any]],
+        underlying: str = "NIFTY",
+        leg_sl_pct: Optional[float] = None,
+        check_market_hours: bool = False,
+        ignore_holidays: bool = False,
+    ) -> Tuple[Optional[KiteConnect], Optional[Dict[str, Any]]]:
+        """Reconciles with broker, refreshing the Kite session once on TokenException."""
+        try:
+            return kite, self.reconcile_with_broker(
+                kite, state, underlying=underlying, leg_sl_pct=leg_sl_pct
+            )
+        except Exception as e:
+            if is_token_error(e):
+                logger.warning("Token error during broker reconciliation (%s). Refreshing session...", e)
+                kite = self._ensure_kite_session(
+                    kite,
+                    force_login=True,
+                    check_market_hours=check_market_hours,
+                    ignore_holidays=ignore_holidays,
+                )
+                try:
+                    return kite, self.reconcile_with_broker(
+                        kite, state, underlying=underlying, leg_sl_pct=leg_sl_pct
+                    )
+                except Exception as retry_err:
+                    logger.warning("Broker reconciliation retry failed after session refresh: %s", retry_err)
+                    return kite, state
+            logger.warning("Broker reconciliation failed: %s", e)
+            return kite, state
 
     def check_available_equity_margin(self) -> Dict[str, Any]:
         """
@@ -1155,6 +1220,76 @@ class StrangleDesk:
 
         return False, {"triggered": False, "reason": "No morning OHLC available"}
 
+    def _cleanup_unpaired_entry_leg(
+        self,
+        survivor_side: str,
+        survivor_info: Dict[str, Any],
+        survivor_order: Any,
+        err_msg: str,
+        mode: str,
+        order_type: str,
+        limit_buffer_pct: float,
+        strikes: Dict[str, Any],
+        ce_info: Dict[str, Any],
+        pe_info: Dict[str, Any],
+        today_str: str,
+        underlying: str,
+        leg_sl_pct: float,
+    ) -> Dict[str, Any]:
+        """Cancel/flatten a lone entry leg when its sibling leg order placement raises."""
+        logger.error(err_msg)
+        if self.notifier:
+            import html
+            self.notifier.send_message(f"🚨 <b>Strangle Desk Error</b>: {html.escape(err_msg)}")
+        order_id = survivor_order.get("order_id") if isinstance(survivor_order, dict) else None
+        if order_id:
+            try:
+                self.order_manager.cancel_order(order_id)
+                leg_status = self.wait_for_order_completion(order_id, timeout_seconds=5, poll_seconds=1, execute_once=True)
+                filled = int(leg_status.get("filled_quantity") or 0)
+                if filled > 0:
+                    logger.warning("%s leg was partially/fully filled (%d qty). Buying back to close exposure...", survivor_side, filled)
+                    leg_prod = getattr(self.order_manager, "product", "MIS")
+                    rb_res = self.order_manager.buy_to_cover(
+                        symbol=survivor_info["symbol"],
+                        quantity=filled,
+                        price=survivor_info["ltp"],
+                        reason="ABORT_CLEANUP",
+                        order_type=order_type,
+                        buffer_pct=limit_buffer_pct,
+                        product=leg_prod,
+                    )
+                    rb_id = rb_res.get("order_id") if isinstance(rb_res, dict) else None
+                    if mode == "LIVE" and isinstance(rb_id, str):
+                        rb_st = self.wait_for_order_completion(rb_id, timeout_seconds=10, poll_seconds=1)
+                        if rb_st.get("status") != "COMPLETE" and order_type.upper() != "MARKET":
+                            self.order_manager.cancel_order(rb_id)
+                            rb_post = self.wait_for_order_completion(rb_id, timeout_seconds=5, poll_seconds=1, execute_once=True)
+                            rem_rb = max(0, filled - int(rb_post.get("filled_quantity") or 0))
+                            if rem_rb > 0:
+                                self.order_manager.buy_to_cover(
+                                    symbol=survivor_info["symbol"],
+                                    quantity=rem_rb,
+                                    price=survivor_info["ltp"],
+                                    reason="ABORT_CLEANUP",
+                                    order_type="MARKET",
+                                    product=leg_prod,
+                                )
+            except Exception as clean_err:
+                logger.error("Failed to clean up %s leg after sibling entry failure: %s", survivor_side, clean_err)
+        aborted_state = {
+            "status": "ABORTED",
+            "reason": err_msg,
+            "date": today_str,
+            "underlying": underlying,
+            "leg_sl_pct": leg_sl_pct,
+            "expiry": str(strikes.get("expiry")) if isinstance(strikes, dict) else None,
+            "ce": {"symbol": ce_info["symbol"], "strike": ce_info.get("strike"), "status": "ABORTED"},
+            "pe": {"symbol": pe_info["symbol"], "strike": pe_info.get("strike"), "status": "ABORTED"},
+        }
+        self.save_state(aborted_state)
+        return aborted_state
+
     def run_session(
         self,
         underlying: str = "NIFTY",
@@ -1245,7 +1380,7 @@ class StrangleDesk:
 
         if mode == "LIVE" and not dry_run and kite is not None:
             kite = self._ensure_kite_session(kite)
-            state = self.reconcile_with_broker(kite, state, underlying=underlying)
+            kite, state = self._reconcile_broker_safely(kite, state, underlying=underlying, leg_sl_pct=leg_sl_pct)
 
         if state is not None and str(state.get("status", "")).startswith("SKIPPED_"):
             return state
@@ -1393,6 +1528,39 @@ class StrangleDesk:
             ce_info = strikes["ce"]
             pe_info = strikes["pe"]
             total_qty = strikes["total_quantity"]
+            inst_lot_size = int(strikes.get("lot_size") or 65)
+            if isinstance(self.order_manager, OrderManager):
+                self.order_manager.lot_size = max(1, inst_lot_size)
+
+            # Persist intent BEFORE sending entry orders so a crash mid-entry never abandons
+            # an unrecorded single- or dual-leg short on restart.
+            pending_state = {
+                "status": "ENTRY_PENDING",
+                "mode": mode,
+                "date": today_str,
+                "underlying": underlying,
+                "expiry": str(strikes["expiry"]),
+                "lots": strikes.get("total_lots"),
+                "lot_size": inst_lot_size,
+                "leg_sl_pct": leg_sl_pct,
+                "portfolio_loss_trigger": strategy_max_loss,
+                "quantity": total_qty,
+                "entry_time": datetime.now().strftime("%H:%M:%S"),
+                "why_taken": f"10:00 Strangle ({strike_mode} {atr_multiplier:.2f}x) | Spot={strikes.get('spot', 0):.1f}",
+                "ce": {
+                    "symbol": ce_info["symbol"],
+                    "strike": ce_info.get("strike"),
+                    "entry_price": ce_info["ltp"],
+                    "status": "ENTRY_PENDING",
+                },
+                "pe": {
+                    "symbol": pe_info["symbol"],
+                    "strike": pe_info.get("strike"),
+                    "entry_price": pe_info["ltp"],
+                    "status": "ENTRY_PENDING",
+                },
+            }
+            self.save_state(pending_state)
 
             # Place CE and PE entry orders concurrently to eliminate execution latency & unhedged delta
             from concurrent.futures import ThreadPoolExecutor
@@ -1436,114 +1604,27 @@ class StrangleDesk:
                     "reason": err_msg,
                     "date": today_str,
                     "underlying": underlying,
+                    "leg_sl_pct": leg_sl_pct,
                     "expiry": str(strikes.get("expiry")) if isinstance(strikes, dict) else None,
+                    "ce": {"symbol": ce_info["symbol"], "strike": ce_info.get("strike"), "status": "ABORTED"},
+                    "pe": {"symbol": pe_info["symbol"], "strike": pe_info.get("strike"), "status": "ABORTED"},
                 }
                 self.save_state(aborted_state)
                 return aborted_state
 
             if ce_err and not pe_err:
                 err_msg = f"Failed to place CE entry order ({ce_info['symbol']}): {ce_err}. Squaring off PE leg..."
-                logger.error(err_msg)
-                if self.notifier:
-                    import html
-                    self.notifier.send_message(f"🚨 <b>Strangle Desk Error</b>: {html.escape(err_msg)}")
-                pe_id = pe_order.get("order_id") if isinstance(pe_order, dict) else None
-                if pe_id:
-                    try:
-                        self.order_manager.cancel_order(pe_id)
-                        pe_status = self.wait_for_order_completion(pe_id, timeout_seconds=5, poll_seconds=1, execute_once=True)
-                        pe_filled = int(pe_status.get("filled_quantity") or 0)
-                        if pe_filled > 0:
-                            logger.warning("PE leg was partially/fully filled (%d qty). Buying back to close exposure...", pe_filled)
-                            leg_prod = getattr(self.order_manager, "product", "MIS")
-                            rb_res = self.order_manager.buy_to_cover(
-                                symbol=pe_info["symbol"],
-                                quantity=pe_filled,
-                                price=pe_info["ltp"],
-                                reason="ABORT_CLEANUP",
-                                order_type=order_type,
-                                buffer_pct=limit_buffer_pct,
-                                product=leg_prod,
-                            )
-                            rb_id = rb_res.get("order_id") if isinstance(rb_res, dict) else None
-                            if mode == "LIVE" and isinstance(rb_id, str):
-                                rb_st = self.wait_for_order_completion(rb_id, timeout_seconds=10, poll_seconds=1)
-                                if rb_st.get("status") != "COMPLETE" and order_type.upper() != "MARKET":
-                                    self.order_manager.cancel_order(rb_id)
-                                    rb_post = self.wait_for_order_completion(rb_id, timeout_seconds=5, poll_seconds=1, execute_once=True)
-                                    rem_rb = max(0, pe_filled - int(rb_post.get("filled_quantity") or 0))
-                                    if rem_rb > 0:
-                                        self.order_manager.buy_to_cover(
-                                            symbol=pe_info["symbol"],
-                                            quantity=rem_rb,
-                                            price=pe_info["ltp"],
-                                            reason="ABORT_CLEANUP",
-                                            order_type="MARKET",
-                                            product=leg_prod,
-                                        )
-                    except Exception as clean_err:
-                        logger.error("Failed to clean up PE leg after CE entry failure: %s", clean_err)
-                aborted_state = {
-                    "status": "ABORTED",
-                    "reason": err_msg,
-                    "date": today_str,
-                    "underlying": underlying,
-                    "expiry": str(strikes.get("expiry")) if isinstance(strikes, dict) else None,
-                }
-                self.save_state(aborted_state)
-                return aborted_state
+                return self._cleanup_unpaired_entry_leg(
+                    "PE", pe_info, pe_order, err_msg, mode, order_type, limit_buffer_pct,
+                    strikes, ce_info, pe_info, today_str, underlying, leg_sl_pct,
+                )
 
             if pe_err and not ce_err:
                 err_msg = f"Failed to place PE entry order ({pe_info['symbol']}) after CE placed: {pe_err}. Squaring off CE leg..."
-                logger.error(err_msg)
-                if self.notifier:
-                    import html
-                    self.notifier.send_message(f"🚨 <b>Strangle Desk Error</b>: {html.escape(err_msg)}")
-                ce_id = ce_order.get("order_id") if isinstance(ce_order, dict) else None
-                if ce_id:
-                    try:
-                        self.order_manager.cancel_order(ce_id)
-                        ce_status = self.wait_for_order_completion(ce_id, timeout_seconds=5, poll_seconds=1, execute_once=True)
-                        ce_filled = int(ce_status.get("filled_quantity") or 0)
-                        if ce_filled > 0:
-                            logger.warning("CE leg was partially/fully filled (%d qty). Buying back to close exposure...", ce_filled)
-                            leg_prod = getattr(self.order_manager, "product", "MIS")
-                            rb_res = self.order_manager.buy_to_cover(
-                                symbol=ce_info["symbol"],
-                                quantity=ce_filled,
-                                price=ce_info["ltp"],
-                                reason="ABORT_CLEANUP",
-                                order_type=order_type,
-                                buffer_pct=limit_buffer_pct,
-                                product=leg_prod,
-                            )
-                            rb_id = rb_res.get("order_id") if isinstance(rb_res, dict) else None
-                            if mode == "LIVE" and isinstance(rb_id, str):
-                                rb_st = self.wait_for_order_completion(rb_id, timeout_seconds=10, poll_seconds=1)
-                                if rb_st.get("status") != "COMPLETE" and order_type.upper() != "MARKET":
-                                    self.order_manager.cancel_order(rb_id)
-                                    rb_post = self.wait_for_order_completion(rb_id, timeout_seconds=5, poll_seconds=1, execute_once=True)
-                                    rem_rb = max(0, ce_filled - int(rb_post.get("filled_quantity") or 0))
-                                    if rem_rb > 0:
-                                        self.order_manager.buy_to_cover(
-                                            symbol=ce_info["symbol"],
-                                            quantity=rem_rb,
-                                            price=ce_info["ltp"],
-                                            reason="ABORT_CLEANUP",
-                                            order_type="MARKET",
-                                            product=leg_prod,
-                                        )
-                    except Exception as clean_err:
-                        logger.error("Failed to clean up CE leg after PE entry failure: %s", clean_err)
-                aborted_state = {
-                    "status": "ABORTED",
-                    "reason": err_msg,
-                    "date": today_str,
-                    "underlying": underlying,
-                    "expiry": str(strikes.get("expiry")) if isinstance(strikes, dict) else None,
-                }
-                self.save_state(aborted_state)
-                return aborted_state
+                return self._cleanup_unpaired_entry_leg(
+                    "CE", ce_info, ce_order, err_msg, mode, order_type, limit_buffer_pct,
+                    strikes, ce_info, pe_info, today_str, underlying, leg_sl_pct,
+                )
 
             ce_id = ce_order.get("order_id")
             pe_id = pe_order.get("order_id")
@@ -1638,6 +1719,7 @@ class StrangleDesk:
                     "reason": "ENTRY_ORDER_TIMEOUT",
                     "date": today_str,
                     "underlying": underlying,
+                    "leg_sl_pct": leg_sl_pct,
                     "expiry": str(strikes["expiry"]),
                     "ce": {
                         "symbol": ce_info["symbol"],
@@ -1695,6 +1777,7 @@ class StrangleDesk:
                 "expiry": str(strikes["expiry"]),
                 "lots": strikes["total_lots"],
                 "lot_size": strikes.get("lot_size", 65),
+                "leg_sl_pct": leg_sl_pct,
                 "portfolio_loss_trigger": strategy_max_loss,
                 "quantity": total_qty,
                 "entry_time": datetime.now().strftime("%H:%M:%S"),
@@ -1745,7 +1828,14 @@ class StrangleDesk:
             pe_sym = state["pe"]["symbol"]
             # Periodic intraday broker reconciliation (LIVE) so manual Kite exits aren't re-entered
             if mode == "LIVE" and kite is not None and not execute_once and (time.time() - last_intraday_reconcile_ts) >= 60.0:
-                reconciled = self.reconcile_with_broker(kite, state, underlying=underlying)
+                kite, reconciled = self._reconcile_broker_safely(
+                    kite,
+                    state,
+                    underlying=underlying,
+                    leg_sl_pct=leg_sl_pct,
+                    check_market_hours=check_market_hours,
+                    ignore_holidays=ignore_holidays,
+                )
                 if isinstance(reconciled, dict):
                     state = reconciled
                 last_intraday_reconcile_ts = time.time()
@@ -1856,7 +1946,7 @@ class StrangleDesk:
                 if pe_status == "OPEN"
                 else (pe_entry - pe_exit_val) * qty
             )
-            total_strategy_pnl = ce_pnl + pe_pnl
+            total_strategy_pnl = float(state.get("rolled_realized_pnl") or 0.0) + ce_pnl + pe_pnl
             logger.info(
                 "Tick | CE (%s): LTP=%.2f, P&L=Rs %.2f [%s] | PE (%s): LTP=%.2f, P&L=Rs %.2f [%s] | Total Strangle P&L=Rs %.2f",
                 ce_sym, ce_ltp, ce_pnl, ce_status,
@@ -1976,106 +2066,71 @@ class StrangleDesk:
                             self.save_state(state)
                             logger.info("Locked pending cost trail for %s @ Rs %.2f", l_name.upper(), l_entry)
 
-                # 3. Evaluate individual CE leg
-                if state["ce"].get("status") == "OPEN" and "ce" not in attempted_exit_legs:
-                    ce_sl = state["ce"].get("sl_price")
-                    ce_target = state["ce"].get("target_price")
+                # 3 & 4. Evaluate individual CE and PE legs uniformly
+                leg_configs = (
+                    ("ce", "pe", "CE", ce_sym, ce_ltp, ce_entry, pe_sym, pe_ltp, pe_entry),
+                    ("pe", "ce", "PE", pe_sym, pe_ltp, pe_entry, ce_sym, ce_ltp, ce_entry),
+                )
+                for leg_name, other_name, opt_type, sym, ltp, leg_entry, other_sym, other_ltp, other_entry in leg_configs:
+                    if state[leg_name].get("status") != "OPEN" or leg_name in attempted_exit_legs:
+                        continue
+                    leg_label = leg_name.upper()
+                    other_label = other_name.upper()
+                    leg_sl = state[leg_name].get("sl_price")
+                    leg_target = state[leg_name].get("target_price")
 
-                    if use_leg_sl and ce_sl is not None and ce_ltp >= ce_sl:
-                        logger.warning("CE Stop-Loss hit! LTP: %.2f >= SL: %.2f. Exiting CE leg only.", ce_ltp, ce_sl)
-                        sl_retry = int(state["ce"].get("sl_retry_count") or 0)
-                        if self._safe_exit_leg("ce", ce_sym, qty, ce_ltp, "STOP_LOSS", order_type, limit_buffer_pct, state, min_buffer_rs=1.5, escalate_to_market=(sl_retry >= 1)):
-                            if trail_to_cost and state["pe"].get("status") == "OPEN":
-                                state["pe"]["cost_trail_pending"] = True
-                                if pe_ltp < pe_entry:
-                                    state["pe"]["sl_price"] = pe_entry
-                                    state["pe"]["cost_trail_pending"] = False
-                                    logger.info("Trailed PE stop-loss to cost/breakeven: %.2f", pe_entry)
+                    if use_leg_sl and leg_sl is not None and ltp >= leg_sl:
+                        logger.warning("%s Stop-Loss hit! LTP: %.2f >= SL: %.2f. Exiting %s leg only.", leg_label, ltp, leg_sl, leg_label)
+                        sl_retry = int(state[leg_name].get("sl_retry_count") or 0)
+                        if self._safe_exit_leg(leg_name, sym, qty, ltp, "STOP_LOSS", order_type, limit_buffer_pct, state, min_buffer_rs=1.5, escalate_to_market=(sl_retry >= 1)):
+                            if trail_to_cost and state[other_name].get("status") == "OPEN":
+                                # Refresh other_entry if the sibling leg was just rolled earlier on this tick.
+                                if state[other_name].get("symbol") != other_sym:
+                                    other_entry = float(state[other_name].get("entry_price") or other_entry)
+                                    other_ltp = float(state[other_name].get("last_ltp") or other_entry)
+                                state[other_name]["cost_trail_pending"] = True
+                                if other_ltp < other_entry:
+                                    state[other_name]["sl_price"] = other_entry
+                                    state[other_name]["cost_trail_pending"] = False
+                                    logger.info("Trailed %s stop-loss to cost/breakeven: %.2f", other_label, other_entry)
                                 self.save_state(state)
                             if self.notifier:
-                                ce_fin = float(state["ce"]["exit_price"]) if state["ce"].get("exit_price") is not None else ce_ltp
-                                leg_pnl = (ce_entry - ce_fin) * qty
+                                leg_fin = float(state[leg_name]["exit_price"]) if state[leg_name].get("exit_price") is not None else ltp
+                                leg_pnl = (leg_entry - leg_fin) * qty
                                 total_day_pnl = self._get_current_day_pnl(state, qty)
-                                trail_note = f"\nPE leg stop loss trailed to cost (₹{pe_entry:.2f})." if (trail_to_cost and state['pe'].get('status') == 'OPEN' and state['pe'].get('sl_price') == pe_entry) else ""
+                                trail_note = (
+                                    f"\n{other_label} leg stop loss trailed to cost (₹{other_entry:.2f})."
+                                    if (trail_to_cost and state[other_name].get("status") == "OPEN" and state[other_name].get("sl_price") == other_entry)
+                                    else ""
+                                )
                                 self.notifier.send_message(
-                                    f"🛑 <b>STOP LOSS HIT</b>: CE <code>{ce_sym}</code> exited @ ₹{ce_fin:.2f} (SL: ₹{ce_sl:.2f})\n"
-                                    f"PE leg remains <b>OPEN</b> to harvest theta decay!{trail_note}\n"
+                                    f"🛑 <b>STOP LOSS HIT</b>: {leg_label} <code>{sym}</code> exited @ ₹{leg_fin:.2f} (SL: ₹{leg_sl:.2f})\n"
+                                    f"{other_label} leg remains <b>OPEN</b> to harvest theta decay!{trail_note}\n"
                                     f"Leg Realized P&L: <b>₹{leg_pnl:+,.2f}</b>\n\n"
                                     f"📊 <b>Current Day P&L: ₹{total_day_pnl:+,.2f}</b>"
                                 )
                         else:
-                            state["ce"]["sl_retry_count"] = sl_retry + 1
+                            state[leg_name]["sl_retry_count"] = sl_retry + 1
                             self.save_state(state)
 
-                    elif ce_target is not None and ce_ltp <= ce_target:
-                        logger.info("CE Decay Target reached! LTP: %.2f <= Target: %.2f.", ce_ltp, ce_target)
-                        if self._safe_exit_leg("ce", ce_sym, qty, ce_ltp, "DECAY_TARGET", order_type, limit_buffer_pct, state, min_buffer_rs=1.5):
-                            ce_fin = float(state["ce"]["exit_price"]) if state["ce"].get("exit_price") is not None else ce_ltp
-                            if state["pe"].get("status") == "OPEN":
-                                comb_pnl = ((ce_entry - ce_fin) + (pe_entry - pe_ltp)) * qty + float(state.get("rolled_realized_pnl") or 0.0)
+                    elif leg_target is not None and ltp <= leg_target:
+                        logger.info("%s Decay Target reached! LTP: %.2f <= Target: %.2f.", leg_label, ltp, leg_target)
+                        if self._safe_exit_leg(leg_name, sym, qty, ltp, "DECAY_TARGET", order_type, limit_buffer_pct, state, min_buffer_rs=1.5):
+                            # Preserve the closed leg's entry before _roll_untested_leg replaces state[leg_name].
+                            closed_leg_entry = leg_entry
+                            leg_fin = float(state[leg_name]["exit_price"]) if state[leg_name].get("exit_price") is not None else ltp
+                            if state[other_name].get("status") == "OPEN":
+                                comb_pnl = ((closed_leg_entry - leg_fin) + (other_entry - other_ltp)) * qty + float(state.get("rolled_realized_pnl") or 0.0)
                                 if roll_untested and comb_pnl <= 0 and not state.get("rolled"):
-                                    if not self._roll_untested_leg("ce", "CE", qty, kite, state, order_type, limit_buffer_pct, order_timeout, leg_sl_pct=leg_sl_pct) and not use_leg_sl:
-                                        self._safe_exit_leg("pe", pe_sym, qty, pe_ltp, "CO_TARGET_EXIT", order_type, limit_buffer_pct, state, min_buffer_rs=1.5)
+                                    if not self._roll_untested_leg(leg_name, opt_type, qty, kite, state, order_type, limit_buffer_pct, order_timeout, leg_sl_pct=leg_sl_pct) and not use_leg_sl:
+                                        self._safe_exit_leg(other_name, other_sym, qty, other_ltp, "CO_TARGET_EXIT", order_type, limit_buffer_pct, state, min_buffer_rs=1.5)
                                 elif not use_leg_sl:
-                                    self._safe_exit_leg("pe", pe_sym, qty, pe_ltp, "CO_TARGET_EXIT", order_type, limit_buffer_pct, state, min_buffer_rs=1.5)
+                                    self._safe_exit_leg(other_name, other_sym, qty, other_ltp, "CO_TARGET_EXIT", order_type, limit_buffer_pct, state, min_buffer_rs=1.5)
                             if self.notifier:
-                                ce_entry = float(state["ce"]["entry_price"])
-                                leg_pnl = (ce_entry - ce_fin) * qty
+                                leg_pnl = (closed_leg_entry - leg_fin) * qty
                                 total_day_pnl = self._get_current_day_pnl(state, qty)
                                 self.notifier.send_message(
-                                    f"🎯 <b>DECAY TARGET REACHED</b>: CE <code>{ce_sym}</code> exited @ ₹{ce_fin:.2f} (Target: ₹{ce_target:.2f})\n"
-                                    f"Leg Realized P&L: <b>₹{leg_pnl:+,.2f}</b>\n\n"
-                                    f"📊 <b>Total Day Realized P&L: ₹{total_day_pnl:+,.2f}</b>"
-                                )
-
-                # 4. Evaluate individual PE leg
-                if state["pe"].get("status") == "OPEN" and "pe" not in attempted_exit_legs:
-                    pe_sl = state["pe"].get("sl_price")
-                    pe_target = state["pe"].get("target_price")
-
-                    if use_leg_sl and pe_sl is not None and pe_ltp >= pe_sl:
-                        logger.warning("PE Stop-Loss hit! LTP: %.2f >= SL: %.2f. Exiting PE leg only.", pe_ltp, pe_sl)
-                        sl_retry = int(state["pe"].get("sl_retry_count") or 0)
-                        if self._safe_exit_leg("pe", pe_sym, qty, pe_ltp, "STOP_LOSS", order_type, limit_buffer_pct, state, min_buffer_rs=1.5, escalate_to_market=(sl_retry >= 1)):
-                            if trail_to_cost and state["ce"].get("status") == "OPEN":
-                                state["ce"]["cost_trail_pending"] = True
-                                if ce_ltp < ce_entry:
-                                    state["ce"]["sl_price"] = ce_entry
-                                    state["ce"]["cost_trail_pending"] = False
-                                    logger.info("Trailed CE stop-loss to cost/breakeven: %.2f", ce_entry)
-                                self.save_state(state)
-                            if self.notifier:
-                                pe_fin = float(state["pe"]["exit_price"]) if state["pe"].get("exit_price") is not None else pe_ltp
-                                leg_pnl = (pe_entry - pe_fin) * qty
-                                total_day_pnl = self._get_current_day_pnl(state, qty)
-                                trail_note = f"\nCE leg stop loss trailed to cost (₹{ce_entry:.2f})." if (trail_to_cost and state['ce'].get('status') == 'OPEN' and state['ce'].get('sl_price') == ce_entry) else ""
-                                self.notifier.send_message(
-                                    f"🛑 <b>STOP LOSS HIT</b>: PE <code>{pe_sym}</code> exited @ ₹{pe_fin:.2f} (SL: ₹{pe_sl:.2f})\n"
-                                    f"CE leg remains <b>OPEN</b> to harvest theta decay!{trail_note}\n"
-                                    f"Leg Realized P&L: <b>₹{leg_pnl:+,.2f}</b>\n\n"
-                                    f"📊 <b>Current Day P&L: ₹{total_day_pnl:+,.2f}</b>"
-                                )
-                        else:
-                            state["pe"]["sl_retry_count"] = sl_retry + 1
-                            self.save_state(state)
-
-                    elif pe_target is not None and pe_ltp <= pe_target:
-                        logger.info("PE Decay Target reached! LTP: %.2f <= Target: %.2f.", pe_ltp, pe_target)
-                        if self._safe_exit_leg("pe", pe_sym, qty, pe_ltp, "DECAY_TARGET", order_type, limit_buffer_pct, state, min_buffer_rs=1.5):
-                            pe_fin = float(state["pe"]["exit_price"]) if state["pe"].get("exit_price") is not None else pe_ltp
-                            if state["ce"].get("status") == "OPEN":
-                                comb_pnl = ((ce_entry - ce_ltp) + (pe_entry - pe_fin)) * qty + float(state.get("rolled_realized_pnl") or 0.0)
-                                if roll_untested and comb_pnl <= 0 and not state.get("rolled"):
-                                    if not self._roll_untested_leg("pe", "PE", qty, kite, state, order_type, limit_buffer_pct, order_timeout, leg_sl_pct=leg_sl_pct) and not use_leg_sl:
-                                        self._safe_exit_leg("ce", ce_sym, qty, ce_ltp, "CO_TARGET_EXIT", order_type, limit_buffer_pct, state, min_buffer_rs=1.5)
-                                elif not use_leg_sl:
-                                    self._safe_exit_leg("ce", ce_sym, qty, ce_ltp, "CO_TARGET_EXIT", order_type, limit_buffer_pct, state, min_buffer_rs=1.5)
-                            if self.notifier:
-                                pe_entry = float(state["pe"]["entry_price"])
-                                leg_pnl = (pe_entry - pe_fin) * qty
-                                total_day_pnl = self._get_current_day_pnl(state, qty)
-                                self.notifier.send_message(
-                                    f"🎯 <b>DECAY TARGET REACHED</b>: PE <code>{pe_sym}</code> exited @ ₹{pe_fin:.2f} (Target: ₹{pe_target:.2f})\n"
+                                    f"🎯 <b>DECAY TARGET REACHED</b>: {leg_label} <code>{sym}</code> exited @ ₹{leg_fin:.2f} (Target: ₹{leg_target:.2f})\n"
                                     f"Leg Realized P&L: <b>₹{leg_pnl:+,.2f}</b>\n\n"
                                     f"📊 <b>Total Day Realized P&L: ₹{total_day_pnl:+,.2f}</b>"
                                 )
@@ -2322,7 +2377,14 @@ class StrangleDesk:
 
                 if should_reconcile:
                     kite = self._ensure_kite_session(kite, check_market_hours=True, ignore_holidays=ignore_holidays)
-                    state = self.reconcile_with_broker(kite, state, underlying=underlying)
+                    kite, state = self._reconcile_broker_safely(
+                        kite,
+                        state,
+                        underlying=underlying,
+                        leg_sl_pct=leg_sl_pct,
+                        check_market_hours=True,
+                        ignore_holidays=ignore_holidays,
+                    )
                     last_idle_reconcile_time = time.time()
                     if state is not None and state.get("date") == today_str and state.get("status") == "OPEN":
                         continue

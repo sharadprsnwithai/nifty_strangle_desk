@@ -121,6 +121,8 @@ class DirectionalOrbDesk:
         self.mode = order_manager.mode
         self.notifier = notifier
         self.lot_size = lot_size
+        if isinstance(self.order_manager, OrderManager):
+            self.order_manager.lot_size = max(1, int(lot_size))
         self._last_checked_bar_start: Optional[datetime] = None
         self._last_reconcile_ts: float = 0.0
         self._last_state_save_ts: float = 0.0
@@ -499,6 +501,8 @@ class DirectionalOrbDesk:
         try:
             net = kite.positions().get("net", [])
         except Exception as e:
+            if is_token_error(e):
+                raise
             logger.error("[ORB] Could not read broker positions while resolving %s: %s", tsym, e)
             return -1
         short_qty = 0
@@ -616,6 +620,8 @@ class DirectionalOrbDesk:
             instruments,
             **resolve_kwargs,
         )
+        if isinstance(self.order_manager, OrderManager):
+            self.order_manager.lot_size = max(1, int(inst_lot_size))
         qty = lots * inst_lot_size
         ltp = self._fetch_ltp(kite, symbol)
         if ltp <= 0:
@@ -715,6 +721,74 @@ class DirectionalOrbDesk:
         )
         return True
 
+    def _recover_exit_slice_fills(
+        self,
+        exc: Exception,
+        symbol: str,
+        entry_px: float,
+        fallback_px: float,
+        reason: str,
+        call_pnl: float,
+        total_filled: int,
+        total_val: float,
+    ) -> Tuple[bool, float, int, float, int]:
+        """
+        Inspect partial freeze-slice fills on buy_to_cover failure.
+        Returns (completed, call_pnl, total_filled, total_val, rem_qty), persisting
+        partial realized P&L and remaining quantity before callers re-raise when incomplete.
+        """
+        cur_open = int(self.state.get("quantity") or 0)
+        placed = list(getattr(exc, "placed_order_ids", None) or [])
+        newly_filled = 0
+        slice_val = 0.0
+        for failed_oid in placed:
+            try:
+                st = self.order_manager.get_order_status(str(failed_oid))
+            except Exception as st_err:
+                logger.warning("[ORB] Could not inspect slice %s status during exit recovery: %s", failed_oid, st_err)
+                continue
+            fq = int(st.get("filled_quantity") or 0)
+            if fq <= 0:
+                continue
+            px = float(st.get("average_price") or 0.0) or fallback_px
+            newly_filled += fq
+            slice_val += fq * px
+
+        if newly_filled <= 0:
+            return False, call_pnl, total_filled, total_val, cur_open
+
+        avg_slice_px = round(slice_val / newly_filled, 2)
+        recorded_qty = min(newly_filled, cur_open) if cur_open > 0 else newly_filled
+        slice_pnl = round((entry_px - avg_slice_px) * recorded_qty, 2)
+        rem_qty = max(0, cur_open - recorded_qty)
+        total_filled += recorded_qty
+        total_val += recorded_qty * avg_slice_px
+        call_pnl = round(call_pnl + slice_pnl, 2)
+
+        self.state["realized_pnl"] = round(float(self.state.get("realized_pnl", 0.0)) + slice_pnl, 2)
+        self.state["quantity"] = rem_qty
+        if rem_qty == 0:
+            return True, call_pnl, total_filled, total_val, 0
+
+        record_exit_diagnostic(self.state_file.parent, {
+            "desk": "ORB", "mode": self.mode, "date": self.state.get("date"),
+            "symbol": symbol, "quantity": recorded_qty, "entry_price": entry_px,
+            "entry_time": self.state.get("entry_time"), "exit_price": avg_slice_px,
+            "reason": reason, "active_stop": self.state.get("active_stop"),
+            "observed_high": self.state.get("observed_high"), "observed_low": self.state.get("observed_low"),
+            "trigger_time": self.state.get("sample_time"), "trigger_quote": self.state.get("sample_quote"),
+        })
+        self.save_state()
+        logger.critical(
+            "[%s] Exit for %s partially filled %d qty across slices (%d remaining) before failing. Saved remainder.",
+            self.mode, symbol, total_filled, rem_qty,
+        )
+        self._notify(
+            f"🚨 <b>[ORB-{self.mode}] PARTIAL EXIT RECORDED</b>\n"
+            f"<code>{symbol}</code> closed {recorded_qty} qty before slice failure ({rem_qty} remaining). Retrying remainder."
+        )
+        return False, call_pnl, total_filled, total_val, rem_qty
+
     def exit_position(
         self,
         kite: Any,
@@ -799,56 +873,92 @@ class DirectionalOrbDesk:
                     raise
                 logger.warning("[LIVE] Pre-exit broker check failed for %s (%s); proceeding with exit.", symbol, e)
 
-        buy_res = self.order_manager.buy_to_cover(
-            symbol=symbol,
-            quantity=qty,
-            price=cur_ltp,
-            reason=reason,
-            order_type=order_type,
-            buffer_pct=limit_buffer_pct,
-        )
-        _, filled_qty, exit_px, _ = self._verify_order_fill(
-            order_id=str(buy_res.get("order_id") or ""),
-            fallback_price=cur_ltp,
-            expected_qty=qty,
-            timeout_sec=15,
-        )
-        rem_qty = max(0, qty - filled_qty)
-        if rem_qty > 0:
-            esc_res = self.order_manager.buy_to_cover(
+        call_pnl = 0.0
+        total_filled = 0
+        total_val = 0.0
+        rem_qty = qty
+
+        try:
+            buy_res = self.order_manager.buy_to_cover(
                 symbol=symbol,
-                quantity=rem_qty,
+                quantity=qty,
                 price=cur_ltp,
-                reason=f"{reason}_MARKET_ESC",
-                order_type="MARKET",
+                reason=reason,
+                order_type=order_type,
+                buffer_pct=limit_buffer_pct,
             )
-            _, esc_fq, esc_px, _ = self._verify_order_fill(
-                order_id=str(esc_res.get("order_id") or ""),
+            _, filled_qty, first_px, _ = self._verify_order_fill(
+                order_id=str(buy_res.get("order_id") or ""),
                 fallback_price=cur_ltp,
-                expected_qty=rem_qty,
-                timeout_sec=10,
+                expected_qty=qty,
+                timeout_sec=15,
             )
-            if esc_fq > 0:
-                total_f = filled_qty + esc_fq
-                exit_px = round((filled_qty * exit_px + esc_fq * esc_px) / total_f, 2)
-                filled_qty = total_f
-                rem_qty = max(0, qty - filled_qty)
+        except Exception as e:
+            done, call_pnl, total_filled, total_val, rem_qty = self._recover_exit_slice_fills(
+                e, symbol, entry_px, cur_ltp, reason, call_pnl, total_filled, total_val
+            )
+            if not done:
+                raise
+            filled_qty = 0
+            first_px = cur_ltp
 
         if filled_qty > 0:
+            first_pnl = round((entry_px - first_px) * filled_qty, 2)
+            call_pnl = round(call_pnl + first_pnl, 2)
+            total_filled += filled_qty
+            total_val += filled_qty * first_px
+            rem_qty = max(0, qty - filled_qty)
+            self.state["realized_pnl"] = round(float(self.state.get("realized_pnl", 0.0)) + first_pnl, 2)
+            self.state["quantity"] = rem_qty
+            if rem_qty > 0:
+                self.save_state()
+
+        if rem_qty > 0:
+            try:
+                esc_res = self.order_manager.buy_to_cover(
+                    symbol=symbol,
+                    quantity=rem_qty,
+                    price=cur_ltp,
+                    reason=f"{reason}_MARKET_ESC",
+                    order_type="MARKET",
+                )
+                _, esc_fq, esc_px, _ = self._verify_order_fill(
+                    order_id=str(esc_res.get("order_id") or ""),
+                    fallback_price=cur_ltp,
+                    expected_qty=rem_qty,
+                    timeout_sec=10,
+                )
+            except Exception as e:
+                done, call_pnl, total_filled, total_val, rem_qty = self._recover_exit_slice_fills(
+                    e, symbol, entry_px, cur_ltp, reason, call_pnl, total_filled, total_val
+                )
+                if not done:
+                    raise
+                esc_fq = 0
+                esc_px = cur_ltp
+            if esc_fq > 0:
+                esc_pnl = round((entry_px - esc_px) * esc_fq, 2)
+                call_pnl = round(call_pnl + esc_pnl, 2)
+                total_filled += esc_fq
+                total_val += esc_fq * esc_px
+                rem_qty = max(0, rem_qty - esc_fq)
+                self.state["realized_pnl"] = round(float(self.state.get("realized_pnl", 0.0)) + esc_pnl, 2)
+                self.state["quantity"] = rem_qty
+
+        exit_px = round(total_val / total_filled, 2) if total_filled > 0 else cur_ltp
+        if total_filled > 0:
             record_exit_diagnostic(self.state_file.parent, {
                 "desk": "ORB", "mode": self.mode, "date": self.state.get("date"),
-                "symbol": symbol, "quantity": filled_qty, "entry_price": entry_px,
+                "symbol": symbol, "quantity": total_filled, "entry_price": entry_px,
                 "entry_time": self.state.get("entry_time"), "exit_price": exit_px,
                 "reason": reason, "active_stop": self.state.get("active_stop"),
                 "observed_high": self.state.get("observed_high"), "observed_low": self.state.get("observed_low"),
                 "trigger_time": self.state.get("sample_time"), "trigger_quote": self.state.get("sample_quote"),
             })
-        pnl = round((entry_px - exit_px) * filled_qty, 2) if filled_qty > 0 else 0.0
-        self.state["realized_pnl"] = round(float(self.state.get("realized_pnl", 0.0)) + pnl, 2)
         if rem_qty > 0:
             self.state["quantity"] = rem_qty
             self.save_state()
-            return pnl
+            return call_pnl
 
         self.state.update({
             "status": "CLOSED",
@@ -867,24 +977,24 @@ class DirectionalOrbDesk:
                 "direction": self.state.get("direction", ""),
                 "instrument": symbol,
                 "lots": self.state.get("lots", ""),
-                "quantity": filled_qty,
+                "quantity": total_filled,
                 "entry_time": self.state.get("entry_time", ""),
                 "exit_time": self.state.get("exit_time", ""),
                 "entry_price": entry_px,
                 "exit_price": exit_px,
                 "why_taken": self.state.get("why_taken", ""),
                 "exit_reason": reason,
-                "realized_pnl": pnl,
+                "realized_pnl": call_pnl,
             },
             ledger_path=self.state_file.parent / "trade_ledger.csv",
         )
 
         self._notify(
             f"<b>[ORB-{self.mode}] EXIT ({reason})</b>\n"
-            f"Bought <code>{symbol}</code> x {filled_qty} @ ₹{exit_px:.2f} (Entry: ₹{entry_px:.2f})\n"
-            f"Realized P&amp;L: <b>₹{pnl:+,.2f}</b>"
+            f"Bought <code>{symbol}</code> x {total_filled} @ ₹{exit_px:.2f} (Entry: ₹{entry_px:.2f})\n"
+            f"Realized P&amp;L: <b>₹{call_pnl:+,.2f}</b>"
         )
-        return pnl
+        return call_pnl
 
     def step(
         self,

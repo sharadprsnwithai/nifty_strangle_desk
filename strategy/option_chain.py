@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Set
@@ -14,13 +15,22 @@ def _strip_exchange_prefix(sym: str) -> str:
     return str(sym).split(":")[-1].strip()
 
 
+def _resolve_peer_state_path(state_dir: Optional[Path], default_filename: str, env_var: str) -> Path:
+    if state_dir is not None:
+        return Path(state_dir) / default_filename
+    env_file = os.getenv(env_var)
+    if env_file:
+        return Path(env_file).resolve()
+    data_dir = os.getenv("DATA_DIR")
+    return (Path(data_dir).resolve() if data_dir else Path("data")) / default_filename
+
+
 def get_active_orb_symbols(
     state_dir: Optional[Path] = None,
     today_str: Optional[str] = None,
 ) -> Set[str]:
     """Return active/pending NIFTY option tradingsymbols currently held by DirectionalOrbDesk."""
-    base = Path(state_dir) if state_dir is not None else Path("data")
-    orb_file = base / "directional_orb_state.json"
+    orb_file = _resolve_peer_state_path(state_dir, "directional_orb_state.json", "ORB_STATE_FILE")
     if not orb_file.exists():
         return set()
     ref_day = today_str or datetime.now().strftime("%Y-%m-%d")
@@ -42,8 +52,7 @@ def get_active_strangle_symbols(
     today_str: Optional[str] = None,
 ) -> Set[str]:
     """Return active/pending NIFTY option tradingsymbols currently held by StrangleDesk."""
-    base = Path(state_dir) if state_dir is not None else Path("data")
-    str_file = base / "trades_today.json"
+    str_file = _resolve_peer_state_path(state_dir, "trades_today.json", "STRANGLE_STATE_FILE")
     if not str_file.exists():
         return set()
     ref_day = today_str or datetime.now().strftime("%Y-%m-%d")

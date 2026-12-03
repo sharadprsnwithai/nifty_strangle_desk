@@ -1,5 +1,6 @@
 import logging
 import threading
+import time
 from typing import Dict, Any, Optional
 from kiteconnect import KiteConnect
 
@@ -16,7 +17,7 @@ def _round_to_nse_tick(price: float, tick: float = 0.05) -> float:
 class OrderManager:
     """Manages order execution for both PAPER simulation and LIVE trading."""
 
-    def __init__(self, mode: str = "PAPER", kite: Optional[KiteConnect] = None, product: str = "MIS"):
+    def __init__(self, mode: str = "PAPER", kite: Optional[KiteConnect] = None, product: str = "MIS", lot_size: int = 65):
         self.mode = mode.upper()
         if self.mode not in ("PAPER", "LIVE"):
             raise ValueError(f"Invalid mode: {self.mode}")
@@ -26,9 +27,20 @@ class OrderManager:
         self.product = product.upper()
         if self.product not in ("MIS", "NRML", "CNC"):
             raise ValueError(f"Invalid product type: {self.product}. Must be MIS, NRML, or CNC.")
+        self.lot_size = max(1, int(lot_size or 65))
         self._paper_orders: Dict[str, Dict[str, Any]] = {}
         self._sliced_orders: Dict[str, list] = {}
         self._kite_lock = threading.RLock()
+
+    def _await_order_terminal(self, order_id: str, max_polls: int = 5, poll_interval: float = 0.2) -> Dict[str, Any]:
+        """Poll get_order_status briefly after cancel until exchange order state settles."""
+        st = self.get_order_status(order_id)
+        for _ in range(max_polls):
+            if st.get("status") in ("COMPLETE", "CANCELLED", "REJECTED", "UNKNOWN", "ERROR"):
+                break
+            time.sleep(poll_interval)
+            st = self.get_order_status(order_id)
+        return st
 
     @staticmethod
     def _strip_exchange_prefix(symbol: str) -> str:
@@ -115,6 +127,7 @@ class OrderManager:
         min_buffer_rs: float = 0.0,
         product: Optional[str] = None,
         tick_size: float = 0.05,
+        lot_size: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Sells an option leg (entry).
@@ -164,7 +177,8 @@ class OrderManager:
             product=product,
         )
 
-        slices = self._split_freeze_quantities(quantity, symbol)
+        eff_lot_size = lot_size or getattr(self, "lot_size", 65)
+        slices = self._split_freeze_quantities(quantity, symbol, lot_size=eff_lot_size)
         order_ids = []
         try:
             for idx, slice_qty in enumerate(slices):
@@ -204,11 +218,14 @@ class OrderManager:
                 for placed_oid in order_ids:
                     try:
                         self.cancel_order(placed_oid)
-                        st = self.get_order_status(placed_oid)
+                        st = self._await_order_terminal(placed_oid)
                         filled = int(st.get("filled_quantity") or 0)
                         if filled > 0:
                             logger.warning("[LIVE] Slice %s filled %d qty before slice failure. Squaring off via MARKET...", placed_oid, filled)
-                            self.buy_to_cover(symbol, filled, price, reason="ABORT_SLICE_ROLLBACK", order_type="MARKET", product=product or self.product)
+                            self.buy_to_cover(
+                                symbol, filled, price, reason="ABORT_SLICE_ROLLBACK",
+                                order_type="MARKET", product=product or self.product, lot_size=eff_lot_size,
+                            )
                     except Exception as rb_err:
                         logger.error("[LIVE] Rollback failed for slice %s: %s", placed_oid, rb_err)
             logger.exception("[LIVE] Failed to place SELL order for %s (qty: %d, type: %s): %s", symbol, quantity, order_type_norm, e)
@@ -225,6 +242,7 @@ class OrderManager:
         min_buffer_rs: float = 0.0,
         product: Optional[str] = None,
         tick_size: float = 0.05,
+        lot_size: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Buys an option leg (e.g. protective spread wing)."""
         return self.buy_to_cover(
@@ -237,6 +255,7 @@ class OrderManager:
             min_buffer_rs=min_buffer_rs,
             product=product,
             tick_size=tick_size,
+            lot_size=lot_size,
         )
 
     def buy_to_cover(
@@ -250,6 +269,7 @@ class OrderManager:
         min_buffer_rs: float = 0.0,
         product: Optional[str] = None,
         tick_size: float = 0.05,
+        lot_size: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Buys back an open short option leg (exit on SL, target, or cutoff).
@@ -300,7 +320,8 @@ class OrderManager:
             product=product,
         )
 
-        slices = self._split_freeze_quantities(quantity, symbol)
+        eff_lot_size = lot_size or getattr(self, "lot_size", 65)
+        slices = self._split_freeze_quantities(quantity, symbol, lot_size=eff_lot_size)
         order_ids = []
         try:
             for idx, slice_qty in enumerate(slices):
@@ -341,6 +362,7 @@ class OrderManager:
                 for placed_oid in order_ids:
                     try:
                         self.cancel_order(placed_oid)
+                        self._await_order_terminal(placed_oid)
                     except Exception as c_err:
                         logger.warning("[LIVE] Failed to cancel slice order %s during exit rollback: %s", placed_oid, c_err)
                 e.placed_order_ids = list(order_ids)
