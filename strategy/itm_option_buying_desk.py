@@ -70,6 +70,7 @@ class ITMOptionBuyingDesk:
         self._last_checked_bar_start: Optional[datetime] = None
         self._last_trail_bar_start: Optional[datetime] = None
         self._last_reconcile_ts: float = 0.0
+        self._warned_missing_orb: set = set()
         self._last_state_save_ts: float = 0.0
         self.state: Dict[str, Any] = self._load_or_init_state()
 
@@ -91,6 +92,7 @@ class ITMOptionBuyingDesk:
             "lot_size": DEFAULT_LOT_SIZE,
             "quantity": 0,
             "entry_order_id": None,
+            "exit_order_id": None,
             "entry_counted": False,
             "exiting_reason": None,
             "entry_price": 0.0,
@@ -165,10 +167,11 @@ class ITMOptionBuyingDesk:
 
     @staticmethod
     def evaluate_signal(
-        bars_df: pd.DataFrame,
+        bars_df: Optional[pd.DataFrame] = None,
         target_date: Optional[date] = None,
         now_dt: Optional[datetime] = None,
         entry_cutoff_time: time = time(15, 0),
+        day_df: Optional[pd.DataFrame] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Evaluate completed 5m NIFTY bars for the opening 5m candle (09:15) breakout:
@@ -177,13 +180,13 @@ class ITMOptionBuyingDesk:
           - SHORT: latest completed low < orb_low and close < open   -> Buy ITM PE
           - Initial SL: 3-bar swing low (LONG) or 3-bar swing high (SHORT).
         """
-        day_df = ITMOptionBuyingDesk._prepare_completed_today_bars(bars_df, target_date=target_date, now_dt=now_dt)
+        if day_df is None:
+            day_df = ITMOptionBuyingDesk._prepare_completed_today_bars(bars_df, target_date=target_date, now_dt=now_dt)
         if day_df.empty or len(day_df) < 2:
             return None
 
         first_bar = day_df.iloc[0]
         if first_bar["dt"].time() != time(9, 15):
-            logger.warning("[ITM] First bar of day is %s, expected 09:15; cannot determine 5m ORB.", first_bar["dt"].strftime("%H:%M"))
             return None
 
         orb_high = float(first_bar["high"])
@@ -227,17 +230,19 @@ class ITMOptionBuyingDesk:
 
     @staticmethod
     def compute_trailing_sl(
-        bars_df: pd.DataFrame,
-        side: str,
-        current_sl: float,
+        bars_df: Optional[pd.DataFrame] = None,
+        side: str = "LONG",
+        current_sl: float = 0.0,
         target_date: Optional[date] = None,
         now_dt: Optional[datetime] = None,
+        day_df: Optional[pd.DataFrame] = None,
     ) -> Tuple[float, Optional[datetime]]:
         """
         Compute updated 3-bar swing trailing SL from completed 5m bars.
         Returns (new_sl, latest_completed_bar_dt).
         """
-        day_df = ITMOptionBuyingDesk._prepare_completed_today_bars(bars_df, target_date=target_date, now_dt=now_dt)
+        if day_df is None:
+            day_df = ITMOptionBuyingDesk._prepare_completed_today_bars(bars_df, target_date=target_date, now_dt=now_dt)
         if day_df.empty or len(day_df) < 3:
             latest_dt = day_df.iloc[-1]["dt"] if not day_df.empty else None
             return current_sl, latest_dt
@@ -263,7 +268,8 @@ class ITMOptionBuyingDesk:
         target_expiry = resolve_target_expiry(instruments, today_date=today_date, underlying="NIFTY")
         opt_type = "CE" if side.upper() == "LONG" else "PE"
         base_strike = float(select_itm_strike(spot, side, itm_offset=itm_offset, step=50))
-        step_dir = 50.0 if opt_type == "CE" else -50.0
+        # On collision, step DEEPER ITM (-50 for CE, +50 for PE) so delta stays >= 0.80
+        step_dir = -50.0 if opt_type == "CE" else 50.0
         excluded = {str(s).split(":")[-1].strip() for s in (exclude_symbols or set())}
 
         fallback_match = None
@@ -295,7 +301,7 @@ class ITMOptionBuyingDesk:
         raise ValueError(f"Could not find NIFTY {int(base_strike)} {opt_type} for expiry {target_expiry}")
 
     def _fetch_today_5m_bars(self, kite: Any, now_dt: datetime) -> pd.DataFrame:
-        from_dt = datetime.combine(now_dt.date(), time(9, 15))
+        from_dt = datetime.combine(now_dt.date(), time(9, 15)) - timedelta(minutes=5)
         records = kite.historical_data(NIFTY_INDEX_TOKEN, from_dt, now_dt, "5minute")
         return pd.DataFrame(records) if records else pd.DataFrame()
 
@@ -306,6 +312,30 @@ class ITMOptionBuyingDesk:
             return float(payload.get("last_price") or 0.0)
         except (TypeError, ValueError):
             return 0.0
+
+    def _fetch_ltp_and_spread(self, kite: Any, symbol: str) -> Tuple[float, Optional[float]]:
+        """Fetch LTP and top-of-book bid-ask spread (None if order depth is unavailable)."""
+        if hasattr(kite, "quote"):
+            try:
+                q_data = kite.quote([symbol])
+                if isinstance(q_data, dict) and symbol in q_data and isinstance(q_data[symbol], dict):
+                    payload = q_data[symbol]
+                    ltp = float(payload.get("last_price") or 0.0)
+                    depth = payload.get("depth") or {}
+                    buys = depth.get("buy") or []
+                    sells = depth.get("sell") or []
+                    if buys and sells:
+                        bid = float(buys[0].get("price") or 0.0)
+                        ask = float(sells[0].get("price") or 0.0)
+                        if bid > 0 and ask >= bid:
+                            return ltp, round(ask - bid, 2)
+                    if ltp > 0:
+                        return ltp, None
+            except Exception as e:
+                if is_token_error(e):
+                    raise
+                logger.debug("[ITM] quote() fallback to ltp() for %s: %s", symbol, e)
+        return self._fetch_ltp(kite, symbol), None
 
     def _read_broker_long_qty(self, kite: Any, symbol: str) -> Optional[int]:
         """Return net broker quantity for symbol, or None if unavailable."""
@@ -367,7 +397,9 @@ class ITMOptionBuyingDesk:
         final_status = str(st.get("status") or "UNKNOWN")
         if final_status == "COMPLETE":
             return (fq > 0), fq, ap, "COMPLETE"
-        return (fq > 0), fq, ap, (f"TIMEOUT_PARTIAL_{final_status}" if fq > 0 else f"TIMEOUT_{final_status}")
+        prefix = "TIMEOUT_PARTIAL_" if fq > 0 else "TIMEOUT_"
+        tag = final_status if final_status in TERMINAL_ORDER_STATES else f"NONTERMINAL_{final_status}"
+        return (fq > 0), fq, ap, f"{prefix}{tag}"
 
     def _adopt_broker_long(self, kite: Any, symbol: Optional[str]) -> int:
         """
@@ -399,23 +431,18 @@ class ITMOptionBuyingDesk:
                 self.state["entry_price"] = avg_px
         return long_qty
 
-    def _record_closed_trade(
+    def _write_ledger_and_diag(
         self,
         exit_px: float,
         qty: int,
         reason: str,
         now_dt: Optional[datetime] = None,
-        max_trades_per_day: int = 2,
     ) -> float:
         now_dt = now_dt or datetime.now()
         entry_px = float(self.state.get("entry_price") or 0.0)
         symbol = self.state.get("symbol") or ""
         pnl = round((exit_px - entry_px) * qty, 2) if (entry_px > 0 and qty > 0) else 0.0
         self.state["realized_pnl"] = round(float(self.state.get("realized_pnl", 0.0)) + pnl, 2)
-
-        trades_done = int(self.state.get("trades_today", 0))
-        next_status = "CLOSED" if trades_done >= max_trades_per_day else "IDLE"
-
         exit_time_str = now_dt.strftime("%H:%M:%S")
         append_trade_ledger(
             {
@@ -453,6 +480,23 @@ class ITMOptionBuyingDesk:
                 "observed_low": self.state.get("observed_low"),
             },
         )
+        return pnl
+
+    def _record_closed_trade(
+        self,
+        exit_px: float,
+        qty: int,
+        reason: str,
+        now_dt: Optional[datetime] = None,
+        max_trades_per_day: int = 2,
+    ) -> float:
+        now_dt = now_dt or datetime.now()
+        symbol = self.state.get("symbol") or ""
+        pnl = self._write_ledger_and_diag(exit_px=exit_px, qty=qty, reason=reason, now_dt=now_dt)
+
+        trades_done = int(self.state.get("trades_today", 0))
+        next_status = "CLOSED" if trades_done >= max_trades_per_day else "IDLE"
+        exit_time_str = now_dt.strftime("%H:%M:%S")
         self.state.update({
             "status": next_status,
             "quantity": 0,
@@ -462,6 +506,7 @@ class ITMOptionBuyingDesk:
             "exit_reason": reason,
             "symbol": None if next_status == "IDLE" else symbol,
             "entry_order_id": None,
+            "exit_order_id": None,
             "entry_counted": False,
             "exiting_reason": None,
         })
@@ -521,7 +566,9 @@ class ITMOptionBuyingDesk:
         lots: int = 10,
         itm_offset: int = DEFAULT_ITM_OFFSET,
         order_type: str = "LIMIT",
-        limit_buffer_pct: float = 0.05,
+        limit_buffer_pct: float = 0.015,
+        max_spread_pts: float = 5.0,
+        max_spread_pct: float = 0.02,
         now_dt: Optional[datetime] = None,
     ) -> bool:
         """Buy the directional deep-ITM option leg and persist state."""
@@ -540,10 +587,18 @@ class ITMOptionBuyingDesk:
             exclude_symbols=peer_syms or None,
         )
         qty = lots * inst_lot_size
-        ltp = self._fetch_ltp(kite, symbol)
+        ltp, spread = self._fetch_ltp_and_spread(kite, symbol)
         if ltp <= 0:
             logger.warning("[ITM] Skipping entry: %s LTP is %.2f", symbol, ltp)
             return False
+        if spread is not None:
+            allowed_spread = max(max_spread_pts, ltp * max_spread_pct)
+            if spread > allowed_spread:
+                logger.warning(
+                    "[ITM] Skipping entry: %s bid-ask spread Rs %.2f exceeds max Rs %.2f (LTP=%.2f).",
+                    symbol, spread, allowed_spread, ltp,
+                )
+                return False
 
         # Persist ENTRY_PENDING BEFORE sending order to prevent duplicate buys on crash/timeout
         self.state.update({
@@ -614,14 +669,14 @@ class ITMOptionBuyingDesk:
                 )
                 filled_qty = adopted
                 fill_px = float(self.state.get("entry_price") or ltp)
-            elif adopted < 0:
+            elif adopted < 0 or "NONTERMINAL_" in fill_msg:
                 logger.critical(
-                    "[%s] Entry status for %s is UNKNOWN (%s) and broker book unreadable; keeping ENTRY_PENDING.",
+                    "[%s] Entry status for %s unresolved (%s); keeping ENTRY_PENDING.",
                     self.mode, symbol, fill_msg,
                 )
                 self._notify(
                     f"<b>[ITM-{self.mode}] ENTRY UNRESOLVED</b>\n<code>{symbol}</code>: {fill_msg}\n"
-                    f"Broker book unreadable - holding ENTRY_PENDING."
+                    f"Holding ENTRY_PENDING until confirmed terminal or adopted."
                 )
                 return False
             else:
@@ -683,23 +738,46 @@ class ITMOptionBuyingDesk:
         if cur_ltp <= 0:
             cur_ltp = float(self.state.get("current_ltp") or entry_px)
 
+        # 1. Resolve/cancel any still-working prior exit order BEFORE reading broker net qty
+        prev_exit_px = 0.0
+        prev_exit_oid = self.state.get("exit_order_id")
+        if self.mode == "LIVE" and prev_exit_oid:
+            st = self.order_manager.get_order_status(str(prev_exit_oid))
+            if st.get("status") not in TERMINAL_ORDER_STATES:
+                try:
+                    self.order_manager.cancel_order(str(prev_exit_oid))
+                except Exception as e:
+                    logger.warning("[ITM] Cancel working exit %s failed: %s", prev_exit_oid, e)
+                st = self.order_manager.get_order_status(str(prev_exit_oid))
+                if st.get("status") not in TERMINAL_ORDER_STATES:
+                    self.state["exiting_reason"] = reason
+                    self.save_state()
+                    return 0.0
+            if st.get("status") == "COMPLETE" and float(st.get("average_price") or 0.0) > 0:
+                prev_exit_px = float(st["average_price"])
+            self.state["exit_order_id"] = None
+            self.save_state()
+
+        # 2. Check broker position AFTER prior exit order is terminal so a late fill never double-sells
         broker_qty = self._read_broker_long_qty(kite, symbol)
         if broker_qty is not None:
             if broker_qty <= 0:
+                final_px = prev_exit_px if prev_exit_px > 0 else cur_ltp
+                close_reason = reason if prev_exit_px > 0 else "BROKER_RECONCILED"
                 logger.warning(
-                    "[LIVE] Pre-exit check: %s already flat/non-long at broker (qty=%d); skipping SELL.",
-                    symbol, broker_qty,
+                    "[LIVE] Pre-exit check: %s already flat/non-long at broker (qty=%d); closing (%s).",
+                    symbol, broker_qty, close_reason,
                 )
                 pnl = self._record_closed_trade(
-                    exit_px=cur_ltp,
+                    exit_px=final_px,
                     qty=qty,
-                    reason="BROKER_RECONCILED",
+                    reason=close_reason,
                     now_dt=now_dt,
                     max_trades_per_day=max_trades_per_day,
                 )
                 self._notify(
                     f"<b>[ITM-LIVE] ALREADY FLAT AT BROKER</b>\n<code>{symbol}</code> has {broker_qty} qty in Kite. "
-                    f"Skipped {reason} exit; est P&amp;L ₹{pnl:+,.2f}."
+                    f"Closed ({close_reason}); P&amp;L ₹{pnl:+,.2f}."
                 )
                 return pnl
             if broker_qty < qty:
@@ -709,30 +787,45 @@ class ITMOptionBuyingDesk:
                 )
                 qty = broker_qty
 
-        try:
-            sell_res = self.order_manager.sell(
-                symbol=symbol,
-                quantity=qty,
-                price=cur_ltp,
-                order_type=order_type,
-                buffer_pct=limit_buffer_pct,
-            )
-            _, filled_qty, exit_px, _ = self._verify_order_fill(
-                order_id=str(sell_res.get("order_id") or ""),
-                fallback_price=cur_ltp,
-                expected_qty=qty,
-                timeout_sec=15,
-            )
-        except Exception as e:
-            if is_token_error(e):
-                raise
-            logger.error("[ITM-%s] Exit SELL raised error for %s (%s); checking broker book.", self.mode, symbol, e)
-            filled_qty = 0
-            exit_px = cur_ltp
+        def _place_exit(q_exit: int, otype: str) -> Tuple[int, float, str, str]:
+            try:
+                res = self.order_manager.sell(
+                    symbol=symbol,
+                    quantity=q_exit,
+                    price=cur_ltp,
+                    order_type=otype,
+                    buffer_pct=limit_buffer_pct,
+                )
+                oid = str(res.get("order_id") or "")
+                _, fq, ap, fmsg = self._verify_order_fill(
+                    order_id=oid,
+                    fallback_price=cur_ltp,
+                    expected_qty=q_exit,
+                    timeout_sec=15 if otype != "MARKET" else 10,
+                )
+                return fq, ap, fmsg, oid
+            except Exception as e:
+                if is_token_error(e):
+                    raise
+                logger.error("[ITM-%s] Exit SELL raised error for %s (%s); checking broker book.", self.mode, symbol, e)
+                return 0, cur_ltp, "EXCEPTION", ""
 
+        filled_qty, exit_px, fill_msg, exit_oid = _place_exit(qty, order_type)
         rem_qty = max(0, qty - filled_qty)
+
+        if rem_qty > 0 and "NONTERMINAL_" in fill_msg:
+            logger.critical(
+                "[ITM-%s] Exit order %s stayed non-terminal (%s); withholding escalation to prevent short.",
+                self.mode, exit_oid, fill_msg,
+            )
+            part_pnl = self._write_ledger_and_diag(exit_px, filled_qty, f"{reason}_PARTIAL", now_dt) if filled_qty > 0 else 0.0
+            self.state["quantity"] = rem_qty
+            self.state["exiting_reason"] = reason
+            self.state["exit_order_id"] = exit_oid
+            self.save_state()
+            return part_pnl
+
         if rem_qty > 0:
-            # Verify broker long qty before escalating so late fills cannot create an accidental short
             post_broker_qty = self._read_broker_long_qty(kite, symbol)
             if post_broker_qty is not None:
                 if post_broker_qty <= 0:
@@ -745,39 +838,22 @@ class ITMOptionBuyingDesk:
         if rem_qty > 0:
             logger.warning("[ITM-%s] Exit partial/unfilled for %s: filled=%d, escalating %d via MARKET.",
                            self.mode, symbol, filled_qty, rem_qty)
-            try:
-                esc_res = self.order_manager.sell(
-                    symbol=symbol,
-                    quantity=rem_qty,
-                    price=cur_ltp,
-                    order_type="MARKET",
-                )
-                _, esc_fq, esc_px, _ = self._verify_order_fill(
-                    order_id=str(esc_res.get("order_id") or ""),
-                    fallback_price=cur_ltp,
-                    expected_qty=rem_qty,
-                    timeout_sec=10,
-                )
-            except Exception as e:
-                if is_token_error(e):
-                    raise
-                logger.error("[ITM-%s] Escalation MARKET SELL raised error for %s (%s).", self.mode, symbol, e)
-                esc_fq, esc_px = 0, cur_ltp
-
+            esc_fq, esc_px, esc_msg, esc_oid = _place_exit(rem_qty, "MARKET")
             if esc_fq > 0:
                 total_f = filled_qty + esc_fq
                 exit_px = round((filled_qty * exit_px + esc_fq * esc_px) / total_f, 2)
                 filled_qty = total_f
                 rem_qty = max(0, qty - filled_qty)
-            elif self.mode == "LIVE":
+            elif self.mode == "LIVE" and "NONTERMINAL_" not in esc_msg:
                 after_esc_qty = self._read_broker_long_qty(kite, symbol)
                 if after_esc_qty is not None and after_esc_qty <= 0:
                     filled_qty = qty
                     rem_qty = 0
+            if rem_qty > 0 and "NONTERMINAL_" in esc_msg:
+                self.state["exit_order_id"] = esc_oid
 
         if rem_qty > 0:
-            part_pnl = round((exit_px - entry_px) * filled_qty, 2) if filled_qty > 0 else 0.0
-            self.state["realized_pnl"] = round(float(self.state.get("realized_pnl", 0.0)) + part_pnl, 2)
+            part_pnl = self._write_ledger_and_diag(exit_px, filled_qty, f"{reason}_PARTIAL", now_dt) if filled_qty > 0 else 0.0
             self.state["quantity"] = rem_qty
             self.state["exiting_reason"] = reason
             self.save_state()
@@ -812,7 +888,9 @@ class ITMOptionBuyingDesk:
         exit_cutoff_time: time = time(15, 10),
         candle_buffer_sec: int = 5,
         order_type: str = "LIMIT",
-        limit_buffer_pct: float = 0.05,
+        limit_buffer_pct: float = 0.015,
+        max_spread_pts: float = 5.0,
+        max_spread_pct: float = 0.02,
         now_dt: Optional[datetime] = None,
     ) -> str:
         """Run one monitoring/execution cycle. Returns current state status."""
@@ -835,6 +913,15 @@ class ITMOptionBuyingDesk:
                 self.save_state()
                 logger.critical("[ITM] Adopted unconfirmed entry: %s long %d at broker.", self.state.get("symbol"), adopted)
             else:
+                pending_oid = self.state.get("entry_order_id")
+                if self.mode == "LIVE" and pending_oid:
+                    st = self.order_manager.get_order_status(str(pending_oid))
+                    if st.get("status") not in TERMINAL_ORDER_STATES:
+                        try:
+                            self.order_manager.cancel_order(str(pending_oid))
+                        except Exception as e:
+                            logger.warning("[ITM] Cancel pending entry %s failed: %s", pending_oid, e)
+                        return "ENTRY_PENDING"
                 logger.warning("[ITM] Pending entry for %s never filled; broker confirms flat.", self.state.get("symbol"))
                 self.state.update({"status": "IDLE", "symbol": None, "quantity": 0, "entry_order_id": None})
                 self.save_state()
@@ -882,11 +969,17 @@ class ITMOptionBuyingDesk:
             # Wait until Kite actually publishes the just-completed 5m bar before consuming cur_bar_start
             if day_df.empty or day_df.iloc[-1]["dt"] < expected_last_completed:
                 return "IDLE"
+            if day_df.iloc[0]["dt"].time() != time(9, 15):
+                warn_day = now_dt.date()
+                if warn_day not in self._warned_missing_orb:
+                    self._warned_missing_orb.add(warn_day)
+                    logger.warning(
+                        "[ITM] First bar of day is %s, expected 09:15; skipping 5m ORB entries today.",
+                        day_df.iloc[0]["dt"].strftime("%H:%M"),
+                    )
 
             signal = self.evaluate_signal(
-                bars_df,
-                target_date=now_dt.date(),
-                now_dt=now_dt,
+                day_df=day_df,
                 entry_cutoff_time=entry_cutoff_time,
             )
             self._last_checked_bar_start = cur_bar_start
@@ -899,6 +992,8 @@ class ITMOptionBuyingDesk:
                     itm_offset=itm_offset,
                     order_type=order_type,
                     limit_buffer_pct=limit_buffer_pct,
+                    max_spread_pts=max_spread_pts,
+                    max_spread_pct=max_spread_pct,
                     now_dt=now_dt,
                 )
             return self.state["status"]
@@ -978,7 +1073,7 @@ class ITMOptionBuyingDesk:
                     return self.state["status"]
 
                 new_sl, _ = self.compute_trailing_sl(
-                    bars_df, side=side, current_sl=sl_spot, target_date=now_dt.date(), now_dt=now_dt,
+                    side=side, current_sl=sl_spot, day_df=day_df,
                 )
                 if new_sl != sl_spot:
                     logger.info("[ITM-%s] Trailed %s spot SL: %.2f -> %.2f", self.mode, side, sl_spot, new_sl)

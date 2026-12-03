@@ -110,9 +110,9 @@ services:
       - ./data:/app/data
       - ./logs:/app/logs
       - ./.env:/app/.env
-    entrypoint: ["python", "scripts/run_gold_trend_desk.py"]
-    # Live Production (2 GOLDM lots = 200g, NRML swing):
-    command: ["--live", "--lots", "2", "--product", "NRML", "--otm-atr-mult", "1.25", "--wing-width", "1500", "--tp-fraction", "0.50", "--sl-multiple", "1.00", "--ema-exit", "--min-dte", "10", "--max-dte", "25", "--force-exit-dte", "3", "--max-hold-days", "10", "--poll", "15"]
+    entrypoint: ["python", "scripts/run_mcx_orb_desk.py"]
+    # Live Production (GOLDM + SILVERM 5m US-Open ORB Futures, 2 lots each, 19:00 -> 23:15 IST):
+    command: ["--live", "--commodities", "GOLDM,SILVERM", "--lots", "2", "--max-trades", "2", "--orb-start", "auto", "--entry-cutoff", "23:00", "--exit-time", "23:15", "--order-type", "LIMIT", "--limit-buffer-pct", "0.005", "--product", "MIS", "--poll", "5"]
 
   itm-buying-desk:
     build:
@@ -140,7 +140,7 @@ services:
       - ./.env:/app/.env
     entrypoint: ["python", "scripts/run_itm_option_buying_desk.py"]
     # Live Production (10 lots, 200 ITM, max 2 trades/day, all trading days, 15:10 exit):
-    command: ["--live", "--lots", "10", "--itm-offset", "200", "--max-trades", "2", "--order-type", "LIMIT", "--limit-buffer-pct", "0.05", "--entry-cutoff", "15:00", "--exit-time", "15:10", "--poll", "5"]
+    command: ["--live", "--lots", "10", "--itm-offset", "200", "--max-trades", "2", "--order-type", "LIMIT", "--limit-buffer-pct", "0.015", "--entry-cutoff", "15:00", "--exit-time", "15:10", "--poll", "5"]
 
 
 

@@ -29,6 +29,14 @@ def _mock_instruments():
         {
             "name": "NIFTY",
             "instrument_type": "CE",
+            "strike": 25550.0,
+            "expiry": date(2099, 12, 1),
+            "tradingsymbol": "NIFTY26DEC0125550CE",
+            "lot_size": 65,
+        },
+        {
+            "name": "NIFTY",
+            "instrument_type": "CE",
             "strike": 25600.0,
             "expiry": date(2099, 12, 1),
             "tradingsymbol": "NIFTY26DEC0125600CE",
@@ -77,8 +85,9 @@ def test_select_itm_strike_and_contract_resolution():
         insts, spot=25800, side="LONG", itm_offset=200, today_date=date(2026, 11, 27),
         exclude_symbols={"NIFTY26DEC0125600CE"},
     )
-    assert sym == "NFO:NIFTY26DEC0125650CE"
-    assert strike == 25650.0
+    # Shifts deeper ITM (25600 -> 25550), never toward ATM/OTM
+    assert sym == "NFO:NIFTY26DEC0125550CE"
+    assert strike == 25550.0
     assert lot_sz == 65
 
 
@@ -306,3 +315,104 @@ def test_max_two_trades_per_day_and_cli_live_once_refused(tmp_path):
         skip_event_days=False, now_dt=datetime(2026, 11, 27, 11, 5, 10),
     )
     assert status == "CLOSED"
+
+
+def test_unconfirmed_entry_cancel_keeps_entry_pending_until_terminal(tmp_path):
+    kite = _make_live_kite(ltp_map={"NFO:NIFTY26DEC0125650CE": 310.0, "NSE:NIFTY 50": 25835.0}, net_positions=[])
+    kite.place_order.return_value = "OID_BUY_HANG"
+    kite.order_history.return_value = [{"status": "OPEN", "filled_quantity": 0, "pending_quantity": 650, "average_price": 0.0}]
+    bars = _make_bars([(25800, 25820, 25790, 25810), (25810, 25840, 25805, 25835)])
+    kite.historical_data.return_value = bars.to_dict("records")
+
+    om = OrderManager(mode="LIVE", kite=kite, product="MIS")
+    desk = ITMOptionBuyingDesk(order_manager=om, state_file=tmp_path / "state.json")
+    desk._verify_order_fill = lambda **kw: (False, 0, 310.0, "TIMEOUT_NONTERMINAL_OPEN")
+
+    # Step 1: non-terminal entry stays ENTRY_PENDING
+    assert desk.step(kite=kite, instruments=_mock_instruments(), lots=10,
+                     skip_event_days=False, now_dt=datetime(2026, 11, 27, 9, 25, 10)) == "ENTRY_PENDING"
+    assert kite.place_order.call_count == 1
+
+    # Step 2: still OPEN on next poll -> calls cancel_order, keeps ENTRY_PENDING (no duplicate buy!)
+    assert desk.step(kite=kite, instruments=_mock_instruments(), lots=10,
+                     skip_event_days=False, now_dt=datetime(2026, 11, 27, 9, 25, 15)) == "ENTRY_PENDING"
+    assert kite.place_order.call_count == 1
+    assert kite.cancel_order.call_count >= 1
+
+
+def test_nonterminal_exit_withholds_escalation_logs_partial_and_handles_late_fill(tmp_path):
+    kite = _make_live_kite(
+        ltp_map={"NFO:NIFTY26DEC0125600CE": 280.0, "NSE:NIFTY 50": 25785.0},
+        net_positions=[{"tradingsymbol": "NIFTY26DEC0125600CE", "quantity": 650, "average_price": 300.0}],
+    )
+    kite.place_order.return_value = "OID_SELL_1"
+    kite.order_history.return_value = [{"status": "OPEN", "filled_quantity": 390, "pending_quantity": 260, "average_price": 280.0}]
+
+    om = OrderManager(mode="LIVE", kite=kite, product="MIS")
+    desk = ITMOptionBuyingDesk(order_manager=om, state_file=tmp_path / "state.json")
+    desk.state.update({
+        "status": "OPEN",
+        "symbol": "NFO:NIFTY26DEC0125600CE",
+        "direction": "LONG",
+        "lots": 10,
+        "quantity": 650,
+        "entry_price": 300.0,
+        "sl_spot": 25790.0,
+        "trades_today": 1,
+    })
+    desk._last_reconcile_ts = 1e12
+    desk._verify_order_fill = lambda **kw: (True, 390, 280.0, "TIMEOUT_PARTIAL_NONTERMINAL_OPEN")
+
+    # Partial exit stays non-terminal -> withholds 2nd MARKET order and writes 390-qty partial to ledger
+    status = desk.step(kite=kite, instruments=_mock_instruments(), lots=10,
+                       skip_event_days=False, now_dt=datetime(2026, 11, 27, 10, 0, 10))
+    assert status == "OPEN"
+    assert desk.state["quantity"] == 260
+    assert desk.state["exit_order_id"] == "OID_SELL_1"
+    assert kite.place_order.call_count == 1
+
+    # On next poll, OID_SELL_1 completes during cancel_order -> broker confirms flat -> NO duplicate sell!
+    kite.order_history.side_effect = [
+        [{"status": "OPEN", "filled_quantity": 390, "pending_quantity": 260, "average_price": 280.0}],
+        [{"status": "COMPLETE", "filled_quantity": 650, "pending_quantity": 0, "average_price": 282.0}],
+    ]
+    kite.positions.return_value = {"net": []}
+    status2 = desk.step(kite=kite, instruments=_mock_instruments(), lots=10,
+                        skip_event_days=False, now_dt=datetime(2026, 11, 27, 10, 0, 15))
+    assert status2 == "IDLE"
+    assert kite.place_order.call_count == 1
+    ledger_df = pd.read_csv(tmp_path / "trade_ledger.csv")
+    assert ledger_df["quantity"].sum() == 650
+
+
+def test_wide_bid_ask_spread_blocks_entry_and_tight_buffer_used(tmp_path):
+    kite = _make_live_kite(ltp_map={"NFO:NIFTY26DEC0125650CE": 300.0, "NSE:NIFTY 50": 25835.0})
+    bars = _make_bars([(25800, 25820, 25790, 25810), (25810, 25840, 25805, 25835)])
+    kite.historical_data.return_value = bars.to_dict("records")
+
+    # Wide spread (Rs 12 > max(5.0, 300 * 0.02 = 6.0)) -> blocks entry
+    kite.quote.return_value = {
+        "NFO:NIFTY26DEC0125650CE": {
+            "last_price": 300.0,
+            "depth": {"buy": [{"price": 294.0}], "sell": [{"price": 306.0}]},
+        }
+    }
+    om = OrderManager(mode="LIVE", kite=kite, product="MIS")
+    desk = ITMOptionBuyingDesk(order_manager=om, state_file=tmp_path / "state.json")
+    assert desk.step(kite=kite, instruments=_mock_instruments(), lots=10,
+                     skip_event_days=False, now_dt=datetime(2026, 11, 27, 9, 25, 10)) == "IDLE"
+    assert kite.place_order.call_count == 0
+
+    # Tight spread (Rs 1.50 <= 6.0) -> enters with 1.5% limit buffer (300 * 1.015 = 304.50)
+    kite.quote.return_value = {
+        "NFO:NIFTY26DEC0125650CE": {
+            "last_price": 300.0,
+            "depth": {"buy": [{"price": 299.25}], "sell": [{"price": 300.75}]},
+        }
+    }
+    kite.place_order.return_value = "OID_BUY_TIGHT"
+    kite.order_history.return_value = [{"status": "COMPLETE", "filled_quantity": 650, "pending_quantity": 0, "average_price": 300.5}]
+    desk._last_checked_bar_start = None
+    assert desk.step(kite=kite, instruments=_mock_instruments(), lots=10,
+                     skip_event_days=False, now_dt=datetime(2026, 11, 27, 9, 25, 15)) == "OPEN"
+    assert kite.place_order.call_args.kwargs["price"] == 304.5

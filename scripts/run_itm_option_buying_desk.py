@@ -50,7 +50,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--exit-time", type=str, default="15:10", help="Mandatory EOD exit IST HH:MM (default: 15:10)")
     parser.add_argument("--candle-buffer", type=int, default=5, help="Seconds buffer after 5m candle close (default: 5)")
     parser.add_argument("--order-type", choices=["LIMIT", "MARKET"], default="LIMIT")
-    parser.add_argument("--limit-buffer-pct", type=float, default=0.05)
+    parser.add_argument("--limit-buffer-pct", type=float, default=0.015, help="Marketable limit buffer fraction (default: 0.015 / 1.5%%)")
+    parser.add_argument("--max-spread-pts", type=float, default=5.0, help="Max allowed option bid-ask spread in Rs (default: 5.0)")
+    parser.add_argument("--max-spread-pct", type=float, default=0.02, help="Max allowed bid-ask spread as fraction of LTP (default: 0.02)")
     parser.add_argument("--product", choices=["MIS", "NRML"], default="MIS")
     parser.add_argument("--poll", type=int, default=5, help="Poll interval seconds (default: 5)")
     parser.add_argument("--ignore-holidays", action="store_true")
@@ -95,6 +97,8 @@ def main(args=None) -> int:
         candle_buffer_sec=parsed.candle_buffer,
         order_type=parsed.order_type,
         limit_buffer_pct=parsed.limit_buffer_pct,
+        max_spread_pts=parsed.max_spread_pts,
+        max_spread_pct=parsed.max_spread_pct,
     )
 
     logger.info(
