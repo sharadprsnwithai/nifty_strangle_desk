@@ -5,6 +5,7 @@ from datetime import date
 
 from notifications.formatters import (
     format_daily_desk_plan,
+    format_nifty_regime_classified,
     format_orb_entry,
     format_orb_exit,
     format_orb_skipped_event,
@@ -79,3 +80,11 @@ def test_strangle_and_orb_trade_formatters():
     assert "ENTRY BEAR" in orb_entry
     orb_exit = format_orb_exit("LIVE", "TARGET_DECAY", "NIFTY26DEC25750CE", 130, 50.0, 100.0, 6500.0)
     assert "₹+6,500.00" in orb_exit
+
+    regime_msg = format_nifty_regime_classified(
+        regime="DIRECTIONAL", direction="BULLISH", conviction="HIGH",
+        confidence=0.85, source="OPENING_RANGE_V1", range_pct=0.72,
+        india_vix=14.1, rationale="ADX > 20 & <br> test",
+    )
+    assert "DIRECTIONAL" in regime_msg
+    assert "&lt;br&gt;" in regime_msg

@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 
+from notifications.formatters import format_nifty_regime_classified
 from notifications.telegram import TelegramNotifier
 from strategy.directional_orb_desk import compute_adx14, compute_mtf_rsi
 from strategy.option_chain import NIFTY_INDEX_TOKEN
@@ -387,13 +388,17 @@ class NiftyRegimeClassifier:
         # Telegram Alert
         if self.notifier:
             try:
-                emoji = "🚀" if decision.regime == "DIRECTIONAL" else ("📊" if decision.regime == "NON_DIRECTIONAL" else "🛡️")
                 self.notifier.send_message(
-                    f"{emoji} <b>[NIFTY 09:45 AM Regime Classified]</b>\n"
-                    f"Regime: <b>{decision.regime}</b> ({decision.direction})\n"
-                    f"Conviction: <b>{decision.conviction}</b> (Conf: {decision.confidence:.2f}) | Source: <code>{decision.source}</code>\n"
-                    f"Morning Range: {decision.features.get('range_pct', 0.0):.2f}% | India VIX: {decision.features.get('india_vix', 0.0)}\n"
-                    f"<i>Rationale:</i> {decision.rationale}"
+                    format_nifty_regime_classified(
+                        regime=decision.regime,
+                        direction=decision.direction,
+                        conviction=decision.conviction,
+                        confidence=decision.confidence,
+                        source=decision.source,
+                        range_pct=decision.features.get("range_pct", 0.0),
+                        india_vix=decision.features.get("india_vix", 0.0),
+                        rationale=decision.rationale,
+                    )
                 )
             except Exception as te:
                 logger.warning("Failed to dispatch regime Telegram alert: %s", te)

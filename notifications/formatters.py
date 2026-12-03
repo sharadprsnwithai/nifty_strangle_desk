@@ -319,3 +319,24 @@ def format_orb_exit(
         f"Bought <code>{symbol}</code> x {total_filled} @ ₹{exit_px:.2f} (Entry: ₹{entry_px:.2f})\n"
         f"Realized P&amp;L: <b>₹{pnl:+,.2f}</b>"
     )
+
+
+def format_nifty_regime_classified(
+    regime: str,
+    direction: str,
+    conviction: str,
+    confidence: float,
+    source: str,
+    range_pct: Any,
+    india_vix: Any,
+    rationale: str,
+) -> str:
+    emoji = "🚀" if regime == "DIRECTIONAL" else ("📊" if regime == "NON_DIRECTIONAL" else "🛡️")
+    return (
+        f"{emoji} <b>[NIFTY 09:45 AM Regime Classified]</b>\n"
+        f"Regime: <b>{html.escape(regime)}</b> ({html.escape(direction)})\n"
+        f"Conviction: <b>{html.escape(conviction)}</b> (Conf: {confidence:.2f}) | "
+        f"Source: <code>{html.escape(source)}</code>\n"
+        f"Morning Range: {float(range_pct):.2f}% | India VIX: {html.escape(str(india_vix))}\n"
+        f"<i>Rationale:</i> {html.escape(rationale)}"
+    )
