@@ -16,9 +16,6 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from strategy.order_manager import OrderManager
-from strategy.stock_swing.config import StockSwingConfig
-from strategy.stock_swing.desk import StockSwingDesk
-from strategy.stock_swing.order_manager import StockOrderManager
 from strategy.strangle_desk import StrangleDesk
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -115,6 +112,91 @@ def test_strangle_scheduler_accepts_cli_flags():
     assert "regime" not in inspect.signature(StrangleDesk.run_scheduler).parameters
 
 
+def test_strangle_roll_untested_matches_date_expiry_and_rolls_atm(tmp_path):
+    """_roll_untested_leg must match date expiry objects from Kite against string state['expiry']."""
+    from datetime import date
+
+    kite = MagicMock()
+    kite.ltp.side_effect = lambda syms: (
+        {"NSE:NIFTY 50": {"last_price": 25610.0}}
+        if syms == ["NSE:NIFTY 50"]
+        else {"NFO:NIFTY26D0825600CE": {"last_price": 120.0}}
+    )
+    kite.instruments.return_value = [
+        {"name": "NIFTY", "instrument_type": "CE", "strike": 25600.0, "expiry": date(2026, 12, 8), "tradingsymbol": "NIFTY26D0825600CE"}
+    ]
+    om = OrderManager(mode="PAPER")
+    desk = StrangleDesk(order_manager=om, state_file=tmp_path / "s.json", notifier=None)
+    state = {
+        "status": "OPEN",
+        "date": _today(),
+        "expiry": "2026-12-08",
+        "quantity": 650,
+        "ce": {"symbol": "NIFTY26D0826000CE", "strike": 26000.0, "entry_price": 40.0, "exit_price": 8.0, "status": "CLOSED", "product": "MIS"},
+        "pe": {"symbol": "NIFTY26D0825200PE", "strike": 25200.0, "entry_price": 45.0, "status": "OPEN", "product": "MIS"},
+    }
+
+    ok = desk._roll_untested_leg("ce", "CE", 650, kite, state, "LIMIT", 0.05, 5, leg_sl_pct=0.70)
+
+    assert ok is True
+    assert state["rolled"] is True
+    assert state["ce"]["status"] == "OPEN"
+    assert state["ce"]["symbol"] == "NIFTY26D0825600CE"
+    assert state["ce"]["strike"] == 25600.0
+    assert state["rolled_realized_pnl"] == (40.0 - 8.0) * 650
+
+
+def test_strangle_roll_untested_live_timeout_cancels_and_does_not_double_book_pnl(tmp_path):
+    """If a LIVE roll sell order stays incomplete/rejected, state must keep leg CLOSED and rolled_realized_pnl untouched."""
+    from datetime import date
+
+    kite = MagicMock()
+    kite.ltp.side_effect = lambda syms: (
+        {"NSE:NIFTY 50": {"last_price": 25610.0}}
+        if syms == ["NSE:NIFTY 50"]
+        else {"NFO:NIFTY26D0825600CE": {"last_price": 120.0}}
+    )
+    kite.instruments.return_value = [
+        {"name": "NIFTY", "instrument_type": "CE", "strike": 25600.0, "expiry": date(2026, 12, 8), "tradingsymbol": "NIFTY26D0825600CE"}
+    ]
+    om = MagicMock()
+    om.mode = "LIVE"
+    om.product = "MIS"
+    om.sell.return_value = {"order_id": "ROLL_OID_1"}
+    om.get_order_status.side_effect = [
+        {"status": "OPEN", "filled_quantity": 0, "pending_quantity": 650},
+        {"status": "CANCELLED", "filled_quantity": 130, "average_price": 119.5},
+    ]
+    om.buy_to_cover.return_value = {"order_id": "RB_OID_1"}
+
+    desk = StrangleDesk(order_manager=om, state_file=tmp_path / "s.json", notifier=None)
+    desk.wait_for_order_completion = MagicMock(
+        side_effect=[
+            {"status": "OPEN", "filled_quantity": 0, "pending_quantity": 650},
+            {"status": "CANCELLED", "filled_quantity": 130, "average_price": 119.5},
+        ]
+    )
+    state = {
+        "status": "OPEN",
+        "date": _today(),
+        "expiry": "2026-12-08",
+        "quantity": 650,
+        "ce": {"symbol": "NIFTY26D0826000CE", "strike": 26000.0, "entry_price": 40.0, "exit_price": 8.0, "status": "CLOSED", "product": "MIS"},
+        "pe": {"symbol": "NIFTY26D0825200PE", "strike": 25200.0, "entry_price": 45.0, "status": "OPEN", "product": "MIS"},
+    }
+
+    ok = desk._roll_untested_leg("ce", "CE", 650, kite, state, "LIMIT", 0.05, 5, leg_sl_pct=0.70)
+
+    assert ok is False
+    om.cancel_order.assert_called_once_with("ROLL_OID_1")
+    om.buy_to_cover.assert_called_once_with(
+        "NIFTY26D0825600CE", 130, 120.0, reason="ROLL_PARTIAL_ABORT", order_type="MARKET", product="MIS"
+    )
+    assert state["ce"]["status"] == "CLOSED"
+    assert state.get("rolled") is not True
+    assert float(state.get("rolled_realized_pnl") or 0.0) == 0.0
+
+
 # --------------------------------------------------------------------------- ORB desk
 
 
@@ -172,87 +254,6 @@ def test_unknown_paper_order_is_unknown_not_complete():
     status = om.get_order_status("NOT_AN_ORDER")
     assert status["status"] == "UNKNOWN"
     assert status["filled_quantity"] == 0
-
-
-# --------------------------------------------------------------------------- stock swing desk
-
-
-def _swing_desk_with_exit(tmp_path) -> StockSwingDesk:
-    cfg = StockSwingConfig(
-        total_capital=1_000_000.0,
-        risk_pct=0.02,
-        max_positions=3,
-        state_file=str(tmp_path / "state.json"),
-        universe_file=str(tmp_path / "universe.json"),
-    )
-    (tmp_path / "universe.json").write_text(json.dumps(["AAA"]), encoding="utf-8")
-    desk = StockSwingDesk(config=cfg)
-    desk._reconcile_live_holdings = MagicMock(return_value=[])
-    desk.scanner = MagicMock()
-    desk.scanner.scan.return_value = {
-        "regime_ok": True,
-        "nifty_close": 24000.0,
-        "nifty_ema50": 23500.0,
-        "exits": [{"symbol": "AAA", "ltp": 100.0, "exit_reason": "STOP_LOSS", "days_held": 2}],
-        "holds": [],
-        "candidates": [],
-    }
-    desk.state["positions"] = {
-        "AAA": {
-            "symbol": "AAA",
-            "quantity": 100,
-            "entry_price": 110.0,
-            "sl_price": 100.0,
-            "risk_per_share": 10.0,
-            "entry_date": "2026-11-20",
-            "days_held": 2,
-            "gtt_id": "111",
-        }
-    }
-    desk.state["cash"] = 500_000.0
-    return desk
-
-
-def test_swing_failed_sell_keeps_gtt_stop(tmp_path):
-    """The broker stop must survive a failed sell, otherwise the position is naked."""
-    desk = _swing_desk_with_exit(tmp_path)
-    om = MagicMock()
-    om.execute_sell.return_value = {"status": "FAILED", "reason": "rejected by exchange"}
-    desk.order_manager = om
-
-    res = desk.execute_daily_rebalance()
-
-    om.delete_gtt_sl.assert_not_called()
-    assert any("SELL AAA" in e for e in res["errors"])
-
-
-def test_swing_partial_sell_rearms_gtt_for_remainder(tmp_path):
-    desk = _swing_desk_with_exit(tmp_path)
-    om = MagicMock()
-    om.execute_sell.return_value = {"status": "PARTIAL", "price": 100.0, "quantity": 40}
-    om.place_gtt_sl.return_value = "222"
-    desk.order_manager = om
-
-    res = desk.execute_daily_rebalance()
-
-    om.delete_gtt_sl.assert_called_once_with("111")
-    om.place_gtt_sl.assert_called_once()
-    assert desk.state["positions"]["AAA"]["quantity"] == 60
-    assert desk.state["positions"]["AAA"]["gtt_id"] == "222"
-    assert res["errors"]
-
-
-def test_swing_sell_refuses_when_symbol_absent_from_holdings(tmp_path):
-    """Absent from holdings means zero held - never send the unverified quantity."""
-    cfg = StockSwingConfig(state_file=str(tmp_path / "s.json"), universe_file=str(tmp_path / "u.json"), mode="LIVE")
-    kite = MagicMock()
-    kite.holdings.return_value = []
-    kite.place_order = MagicMock()
-    om = StockOrderManager(cfg, kite_client=kite)
-
-    res = om.execute_sell("AAA", 100, 50.0)
-
-    assert res["status"] == "FAILED"
 
 
 def test_orb_exit_skips_order_when_broker_already_flat(tmp_path):
@@ -344,19 +345,6 @@ def test_orb_pending_entry_reverts_to_idle_when_broker_confirms_flat():
 
     assert desk.step(kite=kite, instruments=[], now_dt=datetime(2026, 11, 30, 11, 0)) == "IDLE"
     assert desk.state["status"] == "IDLE"
-
-
-def test_swing_zero_fill_complete_is_not_treated_as_filled(tmp_path):
-    """A COMPLETE row with 0 filled qty must not be turned into a phantom position."""
-    cfg = StockSwingConfig(state_file=str(tmp_path / "s.json"), universe_file=str(tmp_path / "u.json"), mode="LIVE")
-    kite = MagicMock()
-    kite.holdings.return_value = [{"tradingsymbol": "AAA", "quantity": 100, "t1_quantity": 0}]
-    kite.orders.return_value = [{"order_id": "O1", "status": "COMPLETE", "filled_quantity": 0, "average_price": 0.0}]
-    om = StockOrderManager(cfg, kite_client=kite)
-
-    res = om.execute_sell("AAA", 100, 50.0)
-
-    assert res["status"] == "FAILED"
 
 
 def test_orb_exit_skips_order_when_broker_already_flat(tmp_path):

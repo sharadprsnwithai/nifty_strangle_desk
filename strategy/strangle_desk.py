@@ -496,6 +496,7 @@ class StrangleDesk:
 
             atm_strike = round(spot_ltp / 50.0) * 50.0
             target_expiry = state.get("expiry")
+            norm_target_expiry = _normalize_date(target_expiry)
             instruments = kite.instruments("NFO")
             peer_orb_syms = get_active_orb_symbols(self.state_file.parent, today_str=state.get("date"))
             step_dir = 50.0 if opt_type.upper() == "CE" else -50.0
@@ -508,7 +509,14 @@ class StrangleDesk:
                     if inst.get("name") == "NIFTY"
                     and inst.get("instrument_type") == opt_type.upper()
                     and float(inst.get("strike") or 0) == float(try_strike)
-                    and (not target_expiry or _normalize_date(inst.get("expiry")) == str(target_expiry))
+                    and (
+                        not target_expiry
+                        or (
+                            _normalize_date(inst.get("expiry")) == norm_target_expiry
+                            if norm_target_expiry is not None
+                            else str(inst.get("expiry"))[:10] == str(target_expiry)[:10]
+                        )
+                    )
                     and inst.get("tradingsymbol") not in peer_orb_syms
                 ]
                 if step_candidates:
@@ -534,7 +542,6 @@ class StrangleDesk:
             old_entry = float(old_leg.get("entry_price") or 0.0)
             old_exit = float(old_leg.get("exit_price") or 0.0)
             leg_realized = (old_entry - old_exit) * qty
-            state["rolled_realized_pnl"] = float(state.get("rolled_realized_pnl") or 0.0) + leg_realized
 
             leg_product = old_leg.get("product") or state.get("product") or getattr(self.order_manager, "product", "MIS")
             sell_res = self.order_manager.sell(
@@ -545,11 +552,29 @@ class StrangleDesk:
             mode = getattr(self.order_manager, "mode", "PAPER")
             if mode == "LIVE" and order_id:
                 st = self.wait_for_order_completion(order_id, timeout_seconds=order_timeout, poll_seconds=2)
-                if st.get("status") != "COMPLETE":
-                    logger.error("Roll sell order %s for %s did not complete (%s).", order_id, new_sym, st)
+                if st.get("status") not in ("COMPLETE", "REJECTED", "CANCELLED") or int(st.get("pending_quantity") or 0) > 0:
+                    try:
+                        self.order_manager.cancel_order(order_id)
+                    except Exception as cancel_err:
+                        logger.warning("Cancel timed-out roll order %s failed: %s", order_id, cancel_err)
+                    st = self.wait_for_order_completion(order_id, timeout_seconds=5, poll_seconds=1, execute_once=True)
+
+                filled_qty = int(st.get("filled_quantity") or 0)
+                if st.get("status") != "COMPLETE" or (0 < filled_qty < qty):
+                    logger.error(
+                        "Roll sell order %s for %s incomplete (%s, filled=%d/%d).",
+                        order_id, new_sym, st, filled_qty, qty,
+                    )
+                    if filled_qty > 0:
+                        logger.warning("Squaring off %d partial roll fill for %s immediately.", filled_qty, new_sym)
+                        self.order_manager.buy_to_cover(
+                            new_sym, filled_qty, new_ltp, reason="ROLL_PARTIAL_ABORT", order_type="MARKET", product=leg_product
+                        )
                     return False
                 if st.get("average_price") and float(st["average_price"]) > 0:
                     exec_px = float(st["average_price"])
+
+            state["rolled_realized_pnl"] = float(state.get("rolled_realized_pnl") or 0.0) + leg_realized
 
             state[leg_name] = {
                 "symbol": new_sym,
