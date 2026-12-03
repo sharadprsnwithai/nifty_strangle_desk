@@ -1,6 +1,6 @@
 import os
 import sys
-from datetime import datetime, time, timedelta
+from datetime import time, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 from tabulate import tabulate
@@ -88,7 +88,6 @@ def simulate_credit_spread_day(
     if morning_bars.empty:
         return None
 
-    m_open = float(morning_bars.iloc[0]["open"])
     m_high = float(morning_bars["high"].max())
     m_low = float(morning_bars["low"].min())
     m_range = m_high - m_low
@@ -166,7 +165,6 @@ def simulate_credit_spread_day(
     short_exit = short_entry
     long_exit = long_entry
     exit_reason = "TIME_EXIT"
-    exit_time = entry_time
 
     target_spread_val = round(net_credit * (1.0 - target_decay_pct), 2) if target_decay_pct is not None else -1.0
 
@@ -198,7 +196,6 @@ def simulate_credit_spread_day(
                 # Hit intra-bar at max_loss
                 short_exit, long_exit = short_worst, long_worst
             exit_reason = "MAX_LOSS_EXIT"
-            exit_time = curr_dt
             break
 
         # Profit target check (only if max loss didn't trigger first)
@@ -210,7 +207,6 @@ def simulate_credit_spread_day(
                 short_exit = short_best
                 long_exit = long_best
                 exit_reason = "TARGET_DECAY"
-                exit_time = curr_dt
                 break
     else:
         if not intraday_bars.empty:
@@ -219,7 +215,6 @@ def simulate_credit_spread_day(
             last_spot = float(last_bar["close"])
             short_exit = black_76_price(last_spot, short_strike, curr_dte, iv, r, opt_type)
             long_exit = black_76_price(last_spot, long_strike, curr_dte, iv, r, opt_type)
-            exit_time = last_bar["dt"]
 
     short_cost = calculate_trade_costs(short_entry, short_exit, total_qty, slippage_per_share=slippage)
     long_cost = calculate_long_option_costs(long_entry, long_exit, total_qty, slippage_per_share=slippage)

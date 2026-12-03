@@ -1,6 +1,4 @@
-from pathlib import Path
 from unittest.mock import MagicMock, patch
-import pytest
 from kite.auth import generate_totp_code, save_access_token_to_env, login_with_totp
 from config import KiteConfig
 

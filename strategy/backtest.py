@@ -234,8 +234,6 @@ def run_backtest_simulation(
         pe_exit_price = pe_entry
         ce_exit_reason = "TIME_EXIT"
         pe_exit_reason = "TIME_EXIT"
-        ce_exit_time = entry_dt
-        pe_exit_time = entry_dt
         rolled_today = False
         roll_gross_pnl = 0.0
         roll_taxes = 0.0
@@ -272,7 +270,6 @@ def run_backtest_simulation(
                                 ce_active = False
                                 ce_exit_price = round(ce_5m_price, 2)
                                 ce_exit_reason = "SINGLE_LEG_10K_EXIT"
-                                ce_exit_time = curr_dt
                                 single_leg_exited_this_bar = True
                                 if trail_opposite_to_cost and pe_active:
                                     pe_cost_trail_pending = True
@@ -282,7 +279,6 @@ def run_backtest_simulation(
                                 pe_active = False
                                 pe_exit_price = round(pe_5m_price, 2)
                                 pe_exit_reason = "SINGLE_LEG_10K_EXIT"
-                                pe_exit_time = curr_dt
                                 single_leg_exited_this_bar = True
                                 if trail_opposite_to_cost and ce_active:
                                     ce_cost_trail_pending = True
@@ -292,25 +288,21 @@ def run_backtest_simulation(
                             ce_active = False
                             ce_exit_price = round(ce_5m_price, 2)
                             ce_exit_reason = "STRATEGY_MAX_LOSS_10K"
-                            ce_exit_time = curr_dt
                             break
                         elif pe_active:
                             pe_active = False
                             pe_exit_price = round(pe_5m_price, 2)
                             pe_exit_reason = "STRATEGY_MAX_LOSS_10K"
-                            pe_exit_time = curr_dt
                             break
                     else:
                         if ce_active:
                             ce_active = False
                             ce_exit_price = round(ce_5m_price, 2)
                             ce_exit_reason = "STRATEGY_MAX_LOSS_10K"
-                            ce_exit_time = curr_dt
                         if pe_active:
                             pe_active = False
                             pe_exit_price = round(pe_5m_price, 2)
                             pe_exit_reason = "STRATEGY_MAX_LOSS_10K"
-                            pe_exit_time = curr_dt
                         break
 
             # Skip individual leg SL/target on same bar after SINGLE_LEG_10K_EXIT (matches live anti-cascade)
@@ -333,7 +325,6 @@ def run_backtest_simulation(
                             ce_active = False
                             ce_exit_price = ce_sl
                             ce_exit_reason = "STOP_LOSS"
-                            ce_exit_time = curr_dt
                             ce_stopped_this_bar = True
                             if trail_opposite_to_cost and pe_active:
                                 pe_cost_trail_pending = True
@@ -347,7 +338,6 @@ def run_backtest_simulation(
                             ce_active = False
                             ce_exit_price = ce_target
                             ce_exit_reason = "DECAY_TARGET"
-                            ce_exit_time = curr_dt
                             # Close opposite PE leg simultaneously or roll CE to ATM if underwater
                             if pe_active:
                                 pe_5m_price = black_76_price(bar_close_spot, pe_strike, curr_dte, iv, r, "PE")
@@ -369,7 +359,6 @@ def run_backtest_simulation(
                                     pe_active = False
                                     pe_exit_price = round(pe_5m_price, 2)
                                     pe_exit_reason = "CO_TARGET_EXIT"
-                                    pe_exit_time = curr_dt
 
                 # 3. Evaluate individual PE leg
                 if pe_active and not ce_stopped_this_bar:
@@ -379,7 +368,6 @@ def run_backtest_simulation(
                             pe_active = False
                             pe_exit_price = pe_sl
                             pe_exit_reason = "STOP_LOSS"
-                            pe_exit_time = curr_dt
                             if trail_opposite_to_cost and ce_active:
                                 ce_cost_trail_pending = True
                                 ce_cur_px = black_76_price(bar_close_spot, ce_strike, curr_dte, iv, r, "CE")
@@ -392,7 +380,6 @@ def run_backtest_simulation(
                             pe_active = False
                             pe_exit_price = pe_target
                             pe_exit_reason = "DECAY_TARGET"
-                            pe_exit_time = curr_dt
                             # Close opposite CE leg simultaneously or roll PE to ATM if underwater
                             if ce_active:
                                 ce_5m_price = black_76_price(bar_close_spot, ce_strike, curr_dte, iv, r, "CE")
@@ -414,7 +401,6 @@ def run_backtest_simulation(
                                     ce_active = False
                                     ce_exit_price = round(ce_5m_price, 2)
                                     ce_exit_reason = "CO_TARGET_EXIT"
-                                    ce_exit_time = curr_dt
 
             if not ce_active and not pe_active:
                 break
@@ -430,12 +416,10 @@ def run_backtest_simulation(
                         ce_active = False
                         ce_exit_price = round(ce_5m_price, 2)
                         ce_exit_reason = "STRATEGY_MAX_LOSS_10K"
-                        ce_exit_time = curr_dt
                     if pe_active:
                         pe_active = False
                         pe_exit_price = round(pe_5m_price, 2)
                         pe_exit_reason = "STRATEGY_MAX_LOSS_10K"
-                        pe_exit_time = curr_dt
                     break
 
             if not ce_active and not pe_active:
@@ -448,13 +432,11 @@ def run_backtest_simulation(
             exit_bar = intraday_bars.iloc[-1] if not intraday_bars.empty else entry_bar
             curr_dte = compute_fractional_dte(target_expiry, exit_bar["dt"])
             ce_exit_price = round(black_76_price(float(exit_bar["close"]), ce_strike, curr_dte, iv, r, "CE"), 2)
-            ce_exit_time = exit_bar["dt"]
 
         if pe_active:
             exit_bar = intraday_bars.iloc[-1] if not intraday_bars.empty else entry_bar
             curr_dte = compute_fractional_dte(target_expiry, exit_bar["dt"])
             pe_exit_price = round(black_76_price(float(exit_bar["close"]), pe_strike, curr_dte, iv, r, "PE"), 2)
-            pe_exit_time = exit_bar["dt"]
 
         ce_cost = calculate_trade_costs(ce_entry, ce_exit_price, total_qty, slippage_per_share=slippage)
         pe_cost = calculate_trade_costs(pe_entry, pe_exit_price, total_qty, slippage_per_share=slippage)

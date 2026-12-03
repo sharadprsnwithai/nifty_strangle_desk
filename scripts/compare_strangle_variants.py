@@ -1,7 +1,6 @@
 import sys, os
-from datetime import datetime, date, time, timedelta
-from typing import Dict, Any, List, Tuple, Optional
-import numpy as np
+from datetime import time
+from typing import Dict, Any, List, Optional
 import pandas as pd
 from tabulate import tabulate
 
@@ -127,7 +126,6 @@ def run_variant_simulation(
             pe_entry = pe_theo_price
 
         # Wings for Iron Condor (if enabled)
-        wing_cost_net = 0.0
         if use_iron_condor:
             ce_wing_strike = ce_strike + wing_offset_pts
             pe_wing_strike = pe_strike - wing_offset_pts
@@ -276,13 +274,9 @@ def run_variant_simulation(
     trades_df = pd.DataFrame(trade_logs)
     total_days = len(trades_df)
     win_days = int((trades_df["net_pnl"] > 0).sum())
-    loss_days = int((trades_df["net_pnl"] < 0).sum())
     win_rate = round((win_days / total_days) * 100.0, 1) if total_days else 0.0
 
-    total_gross = round(float(trades_df["gross_pnl"].sum()), 2)
     total_net = round(float(trades_df["net_pnl"].sum()), 2)
-    total_taxes = round(float(trades_df["taxes"].sum()), 2)
-    total_slip = round(float(trades_df["slippage"].sum()), 2)
 
     gross_wins = float(trades_df[trades_df["gross_pnl"] > 0]["gross_pnl"].sum())
     gross_losses = abs(float(trades_df[trades_df["gross_pnl"] < 0]["gross_pnl"].sum()))

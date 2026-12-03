@@ -1,11 +1,9 @@
 """Compare Desk 4 Baseline (100 OTM Naked Short) vs Debit Spread (+100 OTM / -200 OTM)."""
-import os
 import sys
 from datetime import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import numpy as np
 import pandas as pd
 from tabulate import tabulate
 
@@ -36,7 +34,7 @@ def load_nifty_with_vix(
         vdf = pd.read_parquet(vix_path)
         vts = "date" if "date" in vdf.columns else "timestamps"
         vdf["vdate"] = pd.to_datetime(vdf[vts]).dt.tz_localize(None).dt.date if pd.to_datetime(vdf[vts]).dt.tz is not None else pd.to_datetime(vdf[vts]).dt.date
-        vmap = dict(zip(vdf["vdate"], vdf["close"].astype(float)))
+        vmap = dict(zip(vdf["vdate"], vdf["close"].astype(float), strict=True))
         df["vix"] = df["trade_date"].map(vmap).ffill().bfill().fillna(13.0)
     else:
         df["vix"] = 13.0

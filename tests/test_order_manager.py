@@ -1,4 +1,3 @@
-from pathlib import Path
 from unittest.mock import MagicMock
 import pytest
 from strategy.order_manager import OrderManager
@@ -312,7 +311,7 @@ def test_order_manager_strips_exchange_prefix_for_live_place_order_and_freeze_sp
 
 
 def test_directional_orb_live_entry_and_exit_strip_nfo_prefix(tmp_path):
-    from datetime import date, datetime
+    from datetime import date
     from strategy.directional_orb_desk import DirectionalOrbDesk
 
     mock_kite = MagicMock()

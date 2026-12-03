@@ -62,15 +62,7 @@ def test_load_historical_nifty_data_filter_days(tmp_path, monkeypatch):
 def test_run_strategy_cli_paper_mode():
     with patch("run_strategy.load_config"), \
          patch("run_strategy.get_kite_client"), \
-         patch("run_strategy.find_strangle_strikes") as mock_find, \
          patch("run_strategy.StrangleDesk"):
-        
-        mock_find.return_value = {
-            "expiry": "2026-11-03", "lot_size": 65, "total_lots": 10, "total_quantity": 650,
-            "ce": {"symbol": "NIFTY26NOV24200CE", "strike": 24200, "ltp": 32.0, "sl_price": 48.0, "target_price": 6.4},
-            "pe": {"symbol": "NIFTY26NOV23700PE", "strike": 23700, "ltp": 31.0, "sl_price": 46.5, "target_price": 6.2}
-        }
-        
         # Test dry-run flag
         exit_code = run_strategy_cli(["--paper", "--dry-run"])
         assert exit_code == 0
@@ -79,17 +71,10 @@ def test_run_strategy_cli_paper_mode():
 def test_run_strategy_cli_live_mode():
     with patch("run_strategy.load_config"), \
          patch("run_strategy.get_kite_client") as mock_kite_fn, \
-         patch("run_strategy.find_strangle_strikes") as mock_find, \
          patch("run_strategy.StrangleDesk"):
-        
         mock_kite = MagicMock()
         mock_kite_fn.return_value = mock_kite
-        mock_find.return_value = {
-            "expiry": "2026-11-03", "lot_size": 65, "total_lots": 10, "total_quantity": 650,
-            "ce": {"symbol": "NIFTY26NOV24200CE", "strike": 24200, "ltp": 32.0, "sl_price": 48.0, "target_price": 6.4},
-            "pe": {"symbol": "NIFTY26NOV23700PE", "strike": 23700, "ltp": 31.0, "sl_price": 46.5, "target_price": 6.2}
-        }
-        
+
         exit_code = run_strategy_cli(["--live", "--dry-run"])
         assert exit_code == 0
 
@@ -97,14 +82,7 @@ def test_run_strategy_cli_live_mode():
 def test_run_strategy_cli_execution_armed():
     with patch("run_strategy.load_config"), \
          patch("run_strategy.get_kite_client"), \
-         patch("run_strategy.find_strangle_strikes") as mock_find, \
          patch("run_strategy.StrangleDesk") as mock_desk_cls:
-        
-        mock_find.return_value = {
-            "expiry": "2026-11-03", "lot_size": 65, "total_lots": 10, "total_quantity": 650,
-            "ce": {"symbol": "NIFTY26NOV24200CE", "strike": 24200, "ltp": 32.0, "sl_price": 48.0, "target_price": 6.4},
-            "pe": {"symbol": "NIFTY26NOV23700PE", "strike": 23700, "ltp": 31.0, "sl_price": 46.5, "target_price": 6.2}
-        }
         mock_desk = MagicMock()
         mock_desk.load_state.return_value = {"ce": {}, "pe": {}}
         mock_desk.state_file = Path("data/trades_today.json")
@@ -769,7 +747,7 @@ def test_strangle_desk_run_scheduler_loop(tmp_path):
     with patch("strategy.strangle_desk.datetime") as mock_dt, \
          patch.object(desk, "run_session") as mock_session, \
          patch.object(desk, "perform_daily_morning_login", return_value=mock_kite) as mock_login, \
-         patch("strategy.strangle_desk.time.sleep") as mock_sleep:
+         patch("strategy.strangle_desk.time.sleep"):
 
         mock_dt.now.return_value = fake_now
         desk.run_scheduler(lots=1, kite=mock_kite, entry_time_str="10:00", idle_sleep_seconds=1, max_iterations=1)

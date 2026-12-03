@@ -2,7 +2,6 @@ import os
 import sys
 from pathlib import Path
 import pandas as pd
-import numpy as np
 
 # Ensure root directory is on sys.path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -138,11 +137,11 @@ def main():
 
     col_w = [32, 28, 28, 28]
     def print_table(headers, rows):
-        header_str = " | ".join(f"{h:<{w}}" for h, w in zip(headers, col_w))
+        header_str = " | ".join(f"{h:<{w}}" for h, w in zip(headers, col_w, strict=True))
         print(header_str)
         print("-" * len(header_str))
         for row in rows:
-            line = " | ".join(f"{str(c):<{w}}" for c, w in zip(row, col_w))
+            line = " | ".join(f"{str(c):<{w}}" for c, w in zip(row, col_w, strict=True))
             print(line)
 
     print_table(headers, rows)

@@ -1,7 +1,6 @@
-import os
 from pathlib import Path
 import pytest
-from config import load_config, KiteConfig
+from config import load_config
 
 def test_load_config_missing_env(monkeypatch):
     monkeypatch.delenv("KITE_API_KEY", raising=False)

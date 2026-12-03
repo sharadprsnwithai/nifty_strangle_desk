@@ -1,6 +1,5 @@
 import json
-from datetime import date, datetime, time
-from pathlib import Path
+from datetime import datetime
 from unittest.mock import MagicMock
 from zoneinfo import ZoneInfo
 
@@ -9,7 +8,6 @@ import pytest
 
 from strategy.nifty_regime import (
     NiftyRegimeClassifier,
-    NiftyRegimeDecision,
     extract_0945_features,
 )
 

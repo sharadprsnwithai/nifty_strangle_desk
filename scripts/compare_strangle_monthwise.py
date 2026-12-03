@@ -1,7 +1,5 @@
 import sys, os
-from datetime import datetime, date, time
 import pandas as pd
-import numpy as np
 from tabulate import tabulate
 
 sys.path.insert(0, os.path.abspath("."))
@@ -65,7 +63,6 @@ def main():
         # Baseline stats
         b_days = len(b_sub)
         b_wins = int((b_sub["net_pnl"] > 0).sum())
-        b_losses = int((b_sub["net_pnl"] < 0).sum())
         b_win_rate = (b_wins / b_days * 100.0) if b_days > 0 else 0.0
         b_net = float(b_sub["net_pnl"].sum())
         base_cum += b_net
@@ -74,7 +71,6 @@ def main():
         a_days = len(a_sub)
         skipped_days = market_days - a_days
         a_wins = int((a_sub["net_pnl"] > 0).sum())
-        a_losses = int((a_sub["net_pnl"] < 0).sum())
         a_win_rate = (a_wins / a_days * 100.0) if a_days > 0 else 0.0
         a_net = float(a_sub["net_pnl"].sum())
         adapt_cum += a_net
@@ -123,7 +119,6 @@ def main():
     # Overall Summary Comparison
     base_trades = len(t_base)
     base_wins = int((t_base["net_pnl"] > 0).sum())
-    base_losses = int((t_base["net_pnl"] < 0).sum())
     base_win_rate = (base_wins / base_trades * 100.0) if base_trades > 0 else 0.0
     base_net = float(t_base["net_pnl"].sum())
     base_gross_wins = float(t_base[t_base["gross_pnl"] > 0]["gross_pnl"].sum())
@@ -135,7 +130,6 @@ def main():
     adapt_trades = len(t_adapt)
     adapt_skipped = len(t_base) - adapt_trades
     adapt_wins = int((t_adapt["net_pnl"] > 0).sum())
-    adapt_losses = int((t_adapt["net_pnl"] < 0).sum())
     adapt_win_rate = (adapt_wins / adapt_trades * 100.0) if adapt_trades > 0 else 0.0
     adapt_net = float(t_adapt["net_pnl"].sum())
     adapt_gross_wins = float(t_adapt[t_adapt["gross_pnl"] > 0]["gross_pnl"].sum())

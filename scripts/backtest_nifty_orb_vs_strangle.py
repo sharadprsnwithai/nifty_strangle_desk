@@ -28,7 +28,6 @@ from kite import get_kite_client
 from strategy.backtest import run_backtest_simulation
 from scripts.backtest_directional_orb import run_directional_orb_backtest
 from strategy.nifty_regime import (
-    NiftyRegimeClassifier,
     extract_0945_features,
 )
 
@@ -116,7 +115,6 @@ def run_combined_backtest(df_5m: pd.DataFrame, lots: int = 10, strategy_max_loss
     df["trade_date"] = df["dt"].dt.date
 
     trade_dates = sorted(df["trade_date"].unique())
-    classifier = NiftyRegimeClassifier(api_key="")  # deterministic-only; no LLM key
 
     orb_trades: List[Dict[str, Any]] = []
     strangle_trades: List[Dict[str, Any]] = []

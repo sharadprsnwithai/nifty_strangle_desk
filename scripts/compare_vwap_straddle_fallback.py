@@ -2,7 +2,7 @@ import math
 import os
 import sys
 from datetime import time, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 import pandas as pd
 from tabulate import tabulate
 

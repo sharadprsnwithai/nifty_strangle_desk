@@ -5,7 +5,6 @@ from pathlib import Path
 import logging
 from config import load_config
 from kite import get_kite_client
-from strategy.option_chain import find_strangle_strikes
 from strategy.order_manager import OrderManager
 from strategy.strangle_desk import StrangleDesk
 from strategy.logger import setup_logging

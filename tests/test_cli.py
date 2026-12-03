@@ -1,7 +1,7 @@
 import json
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 import pytest
-from main import run_cli, build_parser
+from main import run_cli
 
 @pytest.fixture
 def mock_kite_summary():
@@ -13,7 +13,7 @@ def mock_kite_summary():
 
 def test_cli_json_output(capsys, mock_kite_summary):
     with patch("main.load_config"), \
-         patch("main.get_kite_client") as mock_client, \
+         patch("main.get_kite_client"), \
          patch("main.fetch_positions") as mock_fetch, \
          patch("main.summarize_positions", return_value=mock_kite_summary):
         
@@ -28,7 +28,7 @@ def test_cli_json_output(capsys, mock_kite_summary):
 
 def test_cli_table_output(capsys, mock_kite_summary):
     with patch("main.load_config"), \
-         patch("main.get_kite_client") as mock_client, \
+         patch("main.get_kite_client"), \
          patch("main.fetch_positions") as mock_fetch, \
          patch("main.summarize_positions", return_value=mock_kite_summary):
         
@@ -43,7 +43,7 @@ def test_cli_table_output(capsys, mock_kite_summary):
 
 def test_cli_day_view_output(capsys, mock_kite_summary):
     with patch("main.load_config"), \
-         patch("main.get_kite_client") as mock_client, \
+         patch("main.get_kite_client"), \
          patch("main.fetch_positions") as mock_fetch, \
          patch("main.summarize_positions", return_value=mock_kite_summary):
         
@@ -73,7 +73,7 @@ def test_cli_config_error(capsys):
 
 def test_cli_open_only_and_net_flags(capsys, mock_kite_summary):
     with patch("main.load_config"), \
-         patch("main.get_kite_client") as mock_client, \
+         patch("main.get_kite_client"), \
          patch("main.fetch_positions") as mock_fetch, \
          patch("main.summarize_positions", return_value=mock_kite_summary), \
          patch("main.format_positions_table", return_value="FORMATTED_TABLE") as mock_fmt:
