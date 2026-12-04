@@ -62,9 +62,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      target: runtime
+      target: etf-rotation
     container_name: etf_rotation_desk
-    image: ${DOCKER_USER:-sharadprsn}/nifty_strangle_desk:latest
+    image: ${DOCKER_USER:-sharadprsn}/etf_rotation_desk:latest
     restart: unless-stopped
     env_file:
       - .env

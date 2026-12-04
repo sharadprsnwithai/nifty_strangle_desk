@@ -57,3 +57,8 @@ COPY --from=builder-runtime /app/.venv /app/.venv
 FROM runtime AS directional-orb
 ENTRYPOINT ["python", "scripts/run_directional_orb_desk.py"]
 CMD ["--paper", "--lots", "5", "--orb-end", "09:45", "--poll", "5", "--otm-offset", "100", "--leg-sl-pct", "0.50", "--max-loss", "15000", "--min-adx", "20", "--max-orb-width-pct", "0.65", "--exit-time", "15:15"]
+
+
+FROM runtime AS etf-rotation
+ENTRYPOINT ["python", "run_etf_rotation.py"]
+CMD ["--daemon", "--hour", "20"]
