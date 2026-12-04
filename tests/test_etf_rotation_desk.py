@@ -1,0 +1,104 @@
+"""Unit tests for the Sector ETF Rotation Desk."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+from etf_rotation_desk import (
+    DEFAULT_SECTOR_ETFS,
+    EtfMomentumScore,
+    JsonStateStore,
+    RotationConfig,
+    RotationState,
+    aggregate_daily_to_weekly_closes,
+    build_alert_actions,
+    compute_rebalance_actions,
+    format_rotation_report,
+    format_telegram_alert,
+    is_rebalance_due,
+    run_rotation_check,
+    select_top_picks,
+)
+
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+
+class _FakeFeed:
+    def __init__(self, data: dict[str, list[float]]) -> None:
+        self._data = data
+
+    def get_weekly_closes(self, symbol: str, range_str: str = "6mo") -> list[float]:
+        return self._data.get(symbol, [])
+
+
+def test_default_config_liquid_universe_and_4w_rebalance() -> None:
+    cfg = RotationConfig()
+    assert "INFRABEES" not in DEFAULT_SECTOR_ETFS
+    assert len(DEFAULT_SECTOR_ETFS) == 7
+    assert cfg.rebalance_weeks == 4
+
+
+def test_aggregate_daily_to_weekly_closes_collapses_same_week() -> None:
+    # Two weeks: Mon-Fri (Nov 23-27, 2026) and Mon+Fri (Nov 30, Dec 4, 2026)
+    dates = [
+        datetime(2026, 11, 23, 15, 30, tzinfo=_IST),
+        datetime(2026, 11, 27, 15, 30, tzinfo=_IST),
+        datetime(2026, 11, 30, 15, 30, tzinfo=_IST),
+        datetime(2026, 12, 4, 15, 30, tzinfo=_IST),
+    ]
+    ts = [int(d.timestamp()) for d in dates]
+    closes: list[float | None] = [100.0, 105.0, 104.0, 107.39]
+    assert aggregate_daily_to_weekly_closes(ts, closes) == [105.0, 107.39]
+
+
+def test_rotation_state_lossless_round_trip() -> None:
+    raw = {"last_rebalance_date": "2026-12-04", "active_picks": ["PSUBNKBEES", "ITBEES"], "custom_tag": 42}
+    state = RotationState.from_dict(raw)
+    assert state.to_dict() == raw
+
+
+def test_select_top_picks_uses_hedge_when_negative() -> None:
+    cfg = RotationConfig(top_n=2, hedge_symbol="GOLDBEES")
+    scores = [
+        EtfMomentumScore("PSUBNKBEES", 107.0, 92.0, 16.3),
+        EtfMomentumScore("CPSEETF", 91.0, 95.0, -4.21),
+    ]
+    assert select_top_picks(scores, cfg) == ["PSUBNKBEES", "GOLDBEES"]
+
+
+def test_json_state_store_atomic_round_trip(tmp_path: Path) -> None:
+    store = JsonStateStore(tmp_path / "state.json")
+    assert store.load().last_rebalance_date is None
+
+    state = RotationState(last_rebalance_date="2026-12-04", active_picks=["PSUBNKBEES", "ITBEES"])
+    store.save(state)
+    loaded = store.load()
+    assert loaded.last_rebalance_date == "2026-12-04"
+    assert loaded.active_picks == ["PSUBNKBEES", "ITBEES"]
+
+
+def test_run_rotation_check_and_alert_actions(tmp_path: Path) -> None:
+    cfg = RotationConfig(universe=("AAA", "BBB", "CCC"), lookback_weeks=2, rebalance_weeks=4, top_n=2)
+    feed = _FakeFeed({"AAA": [100.0, 105.0, 110.0], "BBB": [100.0, 102.0, 104.0], "CCC": [100.0, 99.0, 98.0]})
+    store = JsonStateStore(tmp_path / "rot.json")
+
+    scores, picks, due = run_rotation_check(cfg, feed, store, as_of=date(2026, 12, 4), apply_rebalance=True)
+    assert due is True
+    assert picks == ["AAA", "BBB"]
+    assert [s.symbol for s in scores] == ["AAA", "BBB", "CCC"]
+
+    assert is_rebalance_due(store.load(), cfg, date(2026, 12, 18)) is False
+    assert is_rebalance_due(store.load(), cfg, date(2027, 1, 1)) is True
+
+    # Non-rebalance week must not emit BUY/EXIT even if rankings changed
+    buy_no, exit_no, hold_no = build_alert_actions(["BBB", "CCC"], picks, rebalance_due=False)
+    assert buy_no == [] and exit_no == [] and hold_no == ["BBB", "CCC"]
+
+    to_buy, to_exit, to_hold = compute_rebalance_actions(["BBB", "DDD"], picks)
+    assert to_buy == ["AAA"] and to_exit == ["DDD"] and to_hold == ["BBB"]
+
+    report = format_rotation_report(scores, picks, due, cfg)
+    assert "AAA" in report and "GOLDBEES" not in report
+    tg = format_telegram_alert(scores, to_buy, to_exit, to_hold, due, cfg)
+    assert "<b>BUY:</b> AAA" in tg and "<b>EXIT:</b> DDD" in tg
