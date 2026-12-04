@@ -11,6 +11,12 @@ from strategy.option_chain import resolve_target_expiry
 from strategy.backtest import run_backtest_simulation
 
 
+@pytest.fixture(autouse=True)
+def _mock_non_event_day(monkeypatch):
+    """Keep StrangleDesk CLI/session tests independent of wall-clock event calendar dates."""
+    monkeypatch.setattr("strategy.strangle_desk.event_day_name", lambda *_args, **_kwargs: None)
+
+
 def test_run_backtest_cli(tmp_path):
     output_csv = tmp_path / "trade_log.csv"
     with patch("run_backtest.load_historical_nifty_data") as mock_data:
