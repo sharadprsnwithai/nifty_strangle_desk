@@ -37,7 +37,8 @@ RUN apt-get update && \
 
 WORKDIR /app
 
-COPY config.py main.py run_strategy.py ./
+COPY config.py main.py run_strategy.py run_etf_rotation.py ./
+COPY etf_rotation_desk/ ./etf_rotation_desk/
 COPY kite/ ./kite/
 COPY notifications/ ./notifications/
 COPY strategy/ ./strategy/
