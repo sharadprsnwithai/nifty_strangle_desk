@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Any, Mapping, Optional
+from datetime import date, datetime
+from typing import Any, Mapping, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -14,6 +14,7 @@ from ml.kronos_intraday.contracts import SESSION_SPECS
 
 _IST = ZoneInfo("Asia/Kolkata")
 _OHLCV_COLUMNS = ["date", "open", "high", "low", "close", "volume"]
+_BAR_DURATION = pd.Timedelta(minutes=15)
 
 
 @dataclass(frozen=True)
@@ -25,12 +26,18 @@ class ExogBundle:
 
 
 def _normalize_trigger_dt(trigger_dt: datetime) -> datetime:
+    if isinstance(trigger_dt, pd.Timestamp):
+        trigger_dt = trigger_dt.to_pydatetime()
     if trigger_dt.tzinfo is not None:
         return trigger_dt.astimezone(_IST).replace(tzinfo=None)
     return trigger_dt
 
 
-def _cut_before(df: Optional[pd.DataFrame], trigger_dt: datetime, seq_len: int) -> pd.DataFrame:
+def _cut_before(
+    df: Optional[pd.DataFrame],
+    trigger_dt: datetime,
+    seq_len: Optional[int] = None,
+) -> pd.DataFrame:
     if df is None or df.empty:
         return pd.DataFrame(columns=_OHLCV_COLUMNS)
     tmp = df.copy()
@@ -39,9 +46,15 @@ def _cut_before(df: Optional[pd.DataFrame], trigger_dt: datetime, seq_len: int) 
         dt = dt.dt.tz_convert(_IST).dt.tz_localize(None)
     tmp["date"] = dt
     cutoff = _normalize_trigger_dt(trigger_dt)
-    # Strictly bars whose START < trigger_dt (completed bars only)
-    tmp = tmp[tmp["date"] < cutoff].sort_values("date").drop_duplicates("date", keep="last")
-    return tmp.tail(seq_len).reset_index(drop=True)
+    # Completed 15m bars only: bar end (start + 15m) must be <= cutoff.
+    tmp = (
+        tmp[tmp["date"] + _BAR_DURATION <= cutoff]
+        .sort_values("date")
+        .drop_duplicates("date", keep="last")
+    )
+    if seq_len is not None:
+        tmp = tmp.tail(seq_len)
+    return tmp.reset_index(drop=True)
 
 
 def _pad_1d(arr: np.ndarray, length: int) -> np.ndarray:
@@ -52,12 +65,62 @@ def _pad_1d(arr: np.ndarray, length: int) -> np.ndarray:
     return np.concatenate([pad, clean])
 
 
-def _log_ret_series(df: pd.DataFrame, length: int) -> np.ndarray:
+def _log_ret_array(closes: np.ndarray, length: int) -> np.ndarray:
+    if len(closes) < 2:
+        return np.zeros(length, dtype=np.float32)
+    valid = np.isfinite(closes)
+    safe = np.where(valid, np.maximum(closes, 1e-6), np.nan)
+    rets = np.concatenate([[0.0], np.diff(np.log(safe))])
+    return _pad_1d(rets, length)
+
+
+def _primary_log_ret_series(df: pd.DataFrame, length: int) -> np.ndarray:
     if df.empty or len(df) < 2:
         return np.zeros(length, dtype=np.float32)
-    closes = np.clip(df["close"].astype(float).to_numpy(), 1e-6, None)
-    rets = np.concatenate([[0.0], np.diff(np.log(closes))])
-    return _pad_1d(rets, length)
+    return _log_ret_array(df["close"].astype(float).to_numpy(), length)
+
+
+def _aligned_log_ret_from_cut(
+    aux_cut: pd.DataFrame,
+    primary_dates: pd.DatetimeIndex,
+    length: int,
+) -> np.ndarray:
+    if primary_dates.empty or aux_cut.empty:
+        return np.zeros(length, dtype=np.float32)
+    aux_close = aux_cut.set_index("date")["close"].astype(float)
+    aligned = aux_close.reindex(primary_dates).ffill()
+    return _log_ret_array(aligned.to_numpy(dtype=float), length)
+
+
+def _aligned_log_ret_series(
+    aux_df: Optional[pd.DataFrame],
+    primary_dates: pd.DatetimeIndex,
+    trigger_dt: datetime,
+    length: int,
+) -> np.ndarray:
+    if primary_dates.empty or aux_df is None or aux_df.empty:
+        return np.zeros(length, dtype=np.float32)
+    return _aligned_log_ret_from_cut(_cut_before(aux_df, trigger_dt), primary_dates, length)
+
+
+def _compute_nse_gap_and_orb(sym_all: pd.DataFrame, trade_date: date) -> Tuple[float, float]:
+    if sym_all.empty:
+        return 0.0, 0.0
+    bar_dates = sym_all["date"].dt.date
+    prior_bars = sym_all[bar_dates < trade_date]
+    today_bars = sym_all[bar_dates == trade_date]
+    if today_bars.empty:
+        return 0.0, 0.0
+
+    orb_bars = today_bars.iloc[:3]
+    orb_range = float(orb_bars["high"].astype(float).max() - orb_bars["low"].astype(float).min())
+    if prior_bars.empty:
+        return 0.0, orb_range
+
+    prev_close = float(prior_bars["close"].iloc[-1])
+    open_0915 = float(today_bars["open"].iloc[0])
+    gap = (open_0915 - prev_close) / max(prev_close, 1e-6)
+    return gap, orb_range
 
 
 def _volume_ratio_series(df: pd.DataFrame, length: int) -> np.ndarray:
@@ -97,28 +160,24 @@ def build_nse_exog_bundle(
 ) -> ExogBundle:
     """Builds point-in-time (28, 5) sequence and (7,) static vector for NSE equities/index."""
     seq_len = SESSION_SPECS["NSE"].exog_seq_len
-    sym = _cut_before(symbol_15m, trigger_dt, seq_len)
-    nif = _cut_before(nifty_15m, trigger_dt, seq_len)
-    vix = _cut_before(vix_15m, trigger_dt, seq_len)
+    cutoff = _normalize_trigger_dt(trigger_dt)
+    sym_all = _cut_before(symbol_15m, trigger_dt)
+    sym = sym_all.tail(seq_len).reset_index(drop=True)
+    primary_dates = pd.DatetimeIndex(sym["date"])
+    vix_all = _cut_before(vix_15m, trigger_dt)
 
-    sym_ret = _log_ret_series(sym, seq_len)
-    nif_ret = _log_ret_series(nif, seq_len)
+    sym_ret = _primary_log_ret_series(sym, seq_len)
+    nif_ret = _aligned_log_ret_series(nifty_15m, primary_dates, trigger_dt, seq_len)
     rel_ret = sym_ret - nif_ret
-    vix_ret = _log_ret_series(vix, seq_len)
+    vix_ret = _aligned_log_ret_from_cut(vix_all, primary_dates, seq_len)
     vol_ratio = _volume_ratio_series(sym, seq_len)
 
     seq_tensor = np.stack([sym_ret, nif_ret, rel_ret, vix_ret, vol_ratio], axis=1)
 
-    if len(sym) >= 4:
-        prev_close = float(sym["close"].iloc[-4])
-        open_0915 = float(sym["open"].iloc[-3])
-        gap = (open_0915 - prev_close) / max(prev_close, 1e-6)
-        orb_range = float(sym["high"].iloc[-3:].max() - sym["low"].iloc[-3:].min())
-    else:
-        gap = 0.0
-        orb_range = 0.0
+    gap, orb_range = _compute_nse_gap_and_orb(sym_all, cutoff.date())
     orb_atr_ratio = orb_range / max(float(atr14_daily), 1e-6)
-    vix_lvl = float(vix["close"].iloc[-1]) / 100.0 if not vix.empty else 0.15
+    vix_valid = vix_all["close"].dropna() if not vix_all.empty else pd.Series(dtype=float)
+    vix_lvl = float(vix_valid.iloc[-1]) / 100.0 if not vix_valid.empty else 0.15
     atm_iv = _opt_float(option_snapshot, "atm_iv", vix_lvl)
     skew_25d = _opt_float(option_snapshot, "skew_25d", 0.0)
     pcr = _opt_float(option_snapshot, "pcr", 1.0)
@@ -143,14 +202,12 @@ def build_mcx_exog_bundle(
     """Builds point-in-time (32, 5) sequence and (7,) static vector for MCX commodities."""
     seq_len = SESSION_SPECS["MCX_DAY"].exog_seq_len
     fut = _cut_before(futures_15m, trigger_dt, seq_len)
-    fx = _cut_before(usdinr_15m, trigger_dt, seq_len)
-    dxy = _cut_before(dxy_15m, trigger_dt, seq_len)
-    peer = _cut_before(peer_15m, trigger_dt, seq_len)
+    primary_dates = pd.DatetimeIndex(fut["date"])
 
-    fut_ret = _log_ret_series(fut, seq_len)
-    fx_ret = _log_ret_series(fx, seq_len)
-    dxy_ret = _log_ret_series(dxy, seq_len)
-    peer_spread_ret = fut_ret - _log_ret_series(peer, seq_len)
+    fut_ret = _primary_log_ret_series(fut, seq_len)
+    fx_ret = _aligned_log_ret_series(usdinr_15m, primary_dates, trigger_dt, seq_len)
+    dxy_ret = _aligned_log_ret_series(dxy_15m, primary_dates, trigger_dt, seq_len)
+    peer_spread_ret = fut_ret - _aligned_log_ret_series(peer_15m, primary_dates, trigger_dt, seq_len)
     vol_ratio = _volume_ratio_series(fut, seq_len)
 
     seq_tensor = np.stack([fut_ret, fx_ret, dxy_ret, peer_spread_ret, vol_ratio], axis=1)
