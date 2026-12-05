@@ -1,0 +1,342 @@
+"""Pure Telegram HTML message formatters for trading desks and runtime alerts."""
+from __future__ import annotations
+
+import html
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+
+def format_state_fallback_warning(primary: Path | str, err: Exception, fallback: Path | str) -> str:
+    return (
+        f"⚠️ <b>State Warning</b>: Primary state save failed at <code>{html.escape(str(primary))}</code> "
+        f"({html.escape(str(err))}). State saved to fallback <code>{html.escape(str(fallback))}</code>."
+    )
+
+
+def format_daily_desk_plan(today_d: date | str, adr14: float, max_adr14: float) -> str:
+    if adr14 > max_adr14:
+        return (
+            f"📊 <b>Daily Desk Plan ({today_d})</b>\n"
+            f"NIFTY 14D ADR: <b>{adr14:.1f} pts</b> (&gt; {max_adr14:.0f} pts)\n"
+            f"• <b>Desk 1 (Strangle):</b> PAUSED today\n"
+            f"• <b>Desk 4 (Directional ORB):</b> ACTIVE"
+        )
+    return (
+        f"📊 <b>Daily Desk Plan ({today_d})</b>\n"
+        f"NIFTY 14D ADR: <b>{adr14:.1f} pts</b> (&lt;= {max_adr14:.0f} pts)\n"
+        f"• <b>Desk 1 (Strangle):</b> ACTIVE\n"
+        f"• <b>Desk 4 (Directional ORB):</b> ACTIVE"
+    )
+
+
+def format_strangle_error(err_msg: str) -> str:
+    return f"🚨 <b>Strangle Desk Error</b>: {html.escape(err_msg)}"
+
+
+def format_strangle_skipped_event(event_name: str) -> str:
+    return (
+        f"🛡️ <b>[Strangle Skipped - Event Day]</b>\n"
+        f"Event: <b>{html.escape(event_name)}</b>\n"
+        f"Standing aside from new NIFTY strangle entries today."
+    )
+
+
+def format_strangle_skipped_adr(adr14: float, max_adr14: float) -> str:
+    return (
+        f"⚠️ <b>14-Day ADR Regime Filter</b>: NIFTY 14-day ADR is "
+        f"<b>{adr14:.1f} pts</b> &gt; max {max_adr14:.0f} pts. "
+        f"Skipping Desk 1 Strangle today (high-range regime)."
+    )
+
+
+def format_strangle_skipped_regime(regime: str, reason_msg: str) -> str:
+    emoji = "🚀" if regime == "DIRECTIONAL" else "🛡️"
+    return f"{emoji} <b>[Strangle Skipped - {regime} Regime]</b>\n{html.escape(reason_msg)}"
+
+
+def format_strangle_skipped_trend(range_pts: Any, range_pct: Any, morning_filter_pct: float) -> str:
+    return (
+        f"⚠️ <b>Morning Trend Filter Triggered</b>: NIFTY 09:15–10:00 range was "
+        f"<b>{range_pts} pts ({range_pct}%)</b> "
+        f">= threshold {morning_filter_pct}%. Strangle entry skipped today to avoid trending momentum."
+    )
+
+
+def format_strangle_entry(
+    mode: str,
+    underlying: str,
+    expiry: Any,
+    total_qty: int,
+    total_lots: Any,
+    order_type: str,
+    limit_buffer_pct: float,
+    ce_symbol: str,
+    ce_price: float,
+    ce_tgt: float,
+    pe_symbol: str,
+    pe_price: float,
+    pe_tgt: float,
+    exit_rule_desc: str,
+) -> str:
+    return (
+        f"🚀 <b>{underlying} 10:00 AM Strangle Opened [{mode}]</b>\n"
+        f"Expiry: <code>{expiry}</code> | Qty: {total_qty} ({total_lots} lots)\n"
+        f"Order Type: <code>{order_type}</code> (Buffer: {limit_buffer_pct*100:.0f}%)\n"
+        f"• <b>CALL</b>: <code>{ce_symbol}</code> @ Rs {ce_price:.2f} | Target: Rs {ce_tgt:.2f}\n"
+        f"• <b>PUT</b>: <code>{pe_symbol}</code> @ Rs {pe_price:.2f} | Target: Rs {pe_tgt:.2f}\n"
+        f"• <b>Exit Rules</b>: {exit_rule_desc}"
+    )
+
+
+def format_strangle_entry_abort(
+    mode: str,
+    order_timeout: int,
+    ce_symbol: str,
+    ce_status: Any,
+    ce_filled: int,
+    pe_symbol: str,
+    pe_status: Any,
+    pe_filled: int,
+    total_qty: int,
+) -> str:
+    return (
+        f"⚠️ <b>Entry Order Abort / Timeout [{mode}]</b>\n"
+        f"Entry orders failed to complete within {order_timeout}s.\n"
+        f"• <b>CALL ({ce_symbol})</b>: Status=<code>{ce_status}</code>, Filled={ce_filled}/{total_qty}\n"
+        f"• <b>PUT ({pe_symbol})</b>: Status=<code>{pe_status}</code>, Filled={pe_filled}/{total_qty}\n"
+        f"All pending orders cancelled. Any filled shares squared off immediately."
+    )
+
+
+def format_strangle_re_adopted(leg_name: str, symbol: str, broker_qty: int, sl_price: float) -> str:
+    return (
+        f"🚨 <b>Residual Short Re-Adopted</b>: {leg_name.upper()} <code>{symbol}</code> "
+        f"qty {broker_qty} was still open at the broker after the session ended. "
+        f"It is now managed (SL ₹{sl_price:.2f})."
+    )
+
+
+def format_strangle_already_flat(leg_name: str, symbol: str, reason: str) -> str:
+    return (
+        f"ℹ️ <b>[STRANGLE-LIVE] ALREADY FLAT AT BROKER</b>: {leg_name.upper()} <code>{symbol}</code> "
+        f"is already flat in Kite. Skipped {reason} exit order."
+    )
+
+
+def format_strangle_exit_rejected(leg_name: str, symbol: str, reason: str, order_status: str, err_msg: str) -> str:
+    return (
+        f"🚨 <b>Exit Order {order_status}</b>: Failed to exit {leg_name.upper()} "
+        f"<code>{symbol}</code> ({reason}): {err_msg}"
+    )
+
+
+def format_strangle_exit_failed(leg_name: str, symbol: str, reason: str, err: Exception) -> str:
+    return f"🚨 <b>Order Exit Failed</b>: Failed to exit {leg_name.upper()} <code>{symbol}</code> ({reason}): {err}"
+
+
+def format_strangle_incomplete_escalated_exit(leg_name: str, symbol: str, filled_qty: int, total_qty: int) -> str:
+    return (
+        f"🚨 <b>Incomplete Escalated Exit</b>: {leg_name.upper()} <code>{symbol}</code> "
+        f"filled {filled_qty}/{total_qty}. Retrying next tick!"
+    )
+
+
+def format_strangle_partial_exit(leg_name: str, symbol: str, filled_qty: int, total_qty: int, recorded: bool = False) -> str:
+    if recorded:
+        return (
+            f"🚨 <b>Partial Exit Recorded</b>: {leg_name.upper()} <code>{symbol}</code> "
+            f"filled {filled_qty}/{total_qty} before the order failed. Remainder retries next tick."
+        )
+    return (
+        f"⚠️ <b>Partial Exit Fill</b>: {leg_name.upper()} <code>{symbol}</code> "
+        f"filled {filled_qty}/{total_qty}. Remaining {total_qty - filled_qty} will retry next tick."
+    )
+
+
+def format_strangle_exit_timeout(leg_name: str, symbol: str) -> str:
+    return (
+        f"⚠️ <b>Exit Order Timeout</b>: Limit order for {leg_name.upper()} <code>{symbol}</code> "
+        f"did not fill within 10s. Order cancelled. Retrying next tick."
+    )
+
+
+def format_strangle_roll(leg_name: str, new_sym: str, exec_px: float, target_price: float) -> str:
+    return (
+        f"🔄 <b>ROLLED {leg_name.upper()} LEG TO ATM</b>: Sold <code>{new_sym}</code> @ ₹{exec_px:.2f} "
+        f"(Target: ₹{target_price:.2f})"
+    )
+
+
+def format_strangle_portfolio_single_leg(
+    total_loss: float,
+    max_loss: float,
+    exit_leg_label: str,
+    exit_px: float,
+    leg_pnl: float,
+    other_label: str,
+    other_entry: float,
+    day_pnl: float,
+) -> str:
+    return (
+        f"🚨 <b>PORTFOLIO 10K THRESHOLD HIT</b>: Total loss ₹{abs(total_loss):,.2f} >= ₹{max_loss:,.2f}.\n"
+        f"Exited losing {exit_leg_label} leg @ ₹{exit_px:.2f} (Loss: ₹{leg_pnl:+,.2f}).\n"
+        f"{other_label} leg remains <b>OPEN</b> (cost trail armed at ₹{other_entry:.2f}) to harvest decay!\n\n"
+        f"📊 <b>Current Day P&L: ₹{day_pnl:+,.2f}</b>"
+    )
+
+
+def format_strangle_portfolio_stop(total_loss: float, max_loss: float, scope_desc: str, day_pnl: float) -> str:
+    return (
+        f"🚨 <b>PORTFOLIO STOP LOSS HIT</b>: Total loss ₹{abs(total_loss):,.2f} >= ₹{max_loss:,.2f}. {scope_desc}\n\n"
+        f"📊 <b>Total Day Realized P&L: ₹{day_pnl:+,.2f}</b>"
+    )
+
+
+def format_strangle_leg_sl(
+    leg_label: str,
+    sym: str,
+    exit_px: float,
+    sl_px: float,
+    other_label: str,
+    trail_note: str,
+    leg_pnl: float,
+    day_pnl: float,
+) -> str:
+    return (
+        f"🛑 <b>STOP LOSS HIT</b>: {leg_label} <code>{sym}</code> exited @ ₹{exit_px:.2f} (SL: ₹{sl_px:.2f})\n"
+        f"{other_label} leg remains <b>OPEN</b> to harvest theta decay!{trail_note}\n"
+        f"Leg Realized P&L: <b>₹{leg_pnl:+,.2f}</b>\n\n"
+        f"📊 <b>Current Day P&L: ₹{day_pnl:+,.2f}</b>"
+    )
+
+
+def format_strangle_decay_target(
+    leg_label: str,
+    sym: str,
+    exit_px: float,
+    target_px: float,
+    leg_pnl: float,
+    day_pnl: float,
+) -> str:
+    return (
+        f"🎯 <b>DECAY TARGET REACHED</b>: {leg_label} <code>{sym}</code> exited @ ₹{exit_px:.2f} (Target: ₹{target_px:.2f})\n"
+        f"Leg Realized P&L: <b>₹{leg_pnl:+,.2f}</b>\n\n"
+        f"📊 <b>Total Day Realized P&L: ₹{day_pnl:+,.2f}</b>"
+    )
+
+
+def format_strangle_cutoff_exit(exit_time_str: str, ce_px: float, pe_px: float, day_pnl: float) -> str:
+    return (
+        f"🏁 <b>{exit_time_str} Cutoff Exit</b>: Closed open legs (CE @ ₹{ce_px:.2f}, PE @ ₹{pe_px:.2f})\n\n"
+        f"📊 <b>Total Day Realized P&L: ₹{day_pnl:+,.2f}</b>"
+    )
+
+
+def format_strangle_completed(ce_reason: Any, ce_pnl: float, pe_reason: Any, pe_pnl: float, total_pnl: float) -> str:
+    return (
+        f"📊 <b>Strangle Session Completed</b>\n\n"
+        f"• CE ({ce_reason}): ₹{ce_pnl:+,.2f}\n"
+        f"• PE ({pe_reason}): ₹{pe_pnl:+,.2f}\n\n"
+        f"📊 <b>Total Day Realized P&L: ₹{total_pnl:+,.2f}</b>"
+    )
+
+
+def format_orb_skipped_event(event_name: str) -> str:
+    return (
+        f"🛡️ <b>[ORB Skipped - Event Day]</b>\n"
+        f"Event: <b>{html.escape(event_name)}</b>\n"
+        f"Standing aside from new NIFTY ORB entries today."
+    )
+
+
+def format_orb_entry_unresolved(mode: str, symbol: str, fill_msg: str) -> str:
+    return (
+        f"<b>[ORB-{mode}] ENTRY UNRESOLVED</b>\n<code>{symbol}</code>: {fill_msg}\n"
+        f"Broker book unreadable - not trading until resolved."
+    )
+
+
+def format_orb_entry_failed(mode: str, symbol: str, fill_msg: str) -> str:
+    return f"<b>[ORB-{mode}] ENTRY FAILED</b>\n<code>{symbol}</code>: {fill_msg}"
+
+
+def format_orb_entry(
+    mode: str,
+    direction: str,
+    symbol: str,
+    filled_qty: int,
+    fill_px: float,
+    distance: float,
+    spot: float,
+    orb_low: float,
+    orb_high: float,
+    adx14: float,
+    rsi5: float,
+    rsi15: float,
+) -> str:
+    return (
+        f"<b>[ORB-{mode}] ENTRY {direction}</b>\n"
+        f"Sold <code>{symbol}</code> x {filled_qty} @ ₹{fill_px:.2f}\n"
+        f"Effective initial stop: {fill_px + distance:.2f} (+{distance:.2f} points)\n"
+        f"Spot: {spot:.1f} | ORB: [{orb_low:.1f}, {orb_high:.1f}]\n"
+        f"ADX14: {adx14:.1f} | RSI5: {rsi5:.1f} | RSI15: {rsi15:.1f}"
+    )
+
+
+def format_orb_broker_reconciled(symbol: str, pnl: float) -> str:
+    return (
+        f"<b>[ORB-LIVE] BROKER RECONCILED</b>\n<code>{symbol}</code> has 0 qty in Kite. "
+        f"Marked CLOSED (estimated P&amp;L ₹{pnl:+,.2f})."
+    )
+
+
+def format_orb_already_flat(symbol: str, reason: str, pnl: float) -> str:
+    return (
+        f"<b>[ORB-LIVE] ALREADY FLAT AT BROKER</b>\n<code>{symbol}</code> is already flat in Kite. "
+        f"Skipped {reason} exit order; marked CLOSED (estimated P&amp;L ₹{pnl:+,.2f})."
+    )
+
+
+def format_orb_partial_exit(mode: str, symbol: str, recorded_qty: int, rem_qty: int) -> str:
+    return (
+        f"🚨 <b>[ORB-{mode}] PARTIAL EXIT RECORDED</b>\n"
+        f"<code>{symbol}</code> closed {recorded_qty} qty before slice failure ({rem_qty} remaining). Retrying remainder."
+    )
+
+
+def format_orb_exit(
+    mode: str,
+    reason: str,
+    symbol: str,
+    total_filled: int,
+    exit_px: float,
+    entry_px: float,
+    pnl: float,
+) -> str:
+    return (
+        f"<b>[ORB-{mode}] EXIT ({reason})</b>\n"
+        f"Bought <code>{symbol}</code> x {total_filled} @ ₹{exit_px:.2f} (Entry: ₹{entry_px:.2f})\n"
+        f"Realized P&amp;L: <b>₹{pnl:+,.2f}</b>"
+    )
+
+
+def format_nifty_regime_classified(
+    regime: str,
+    direction: str,
+    conviction: str,
+    confidence: float,
+    source: str,
+    range_pct: Any,
+    india_vix: Any,
+    rationale: str,
+) -> str:
+    emoji = "🚀" if regime == "DIRECTIONAL" else ("📊" if regime == "NON_DIRECTIONAL" else "🛡️")
+    return (
+        f"{emoji} <b>[NIFTY 09:45 AM Regime Classified]</b>\n"
+        f"Regime: <b>{html.escape(regime)}</b> ({html.escape(direction)})\n"
+        f"Conviction: <b>{html.escape(conviction)}</b> (Conf: {confidence:.2f}) | "
+        f"Source: <code>{html.escape(source)}</code>\n"
+        f"Morning Range: {float(range_pct):.2f}% | India VIX: {html.escape(str(india_vix))}\n"
+        f"<i>Rationale:</i> {html.escape(rationale)}"
+    )

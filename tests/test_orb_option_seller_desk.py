@@ -1,0 +1,598 @@
+"""Unit tests for OrbOptionSellerDesk and run_orb_option_seller_desk CLI."""
+from __future__ import annotations
+
+import json
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List
+from unittest.mock import patch
+
+import pandas as pd
+import pytest
+
+from scripts.run_orb_option_seller_desk import build_parser, main as cli_main
+from strategy.orb_option_seller_desk import OrbOptionSellerDesk, OrbSellerState
+from strategy.order_manager import OrderManager
+
+
+class _FakeKite:
+    def __init__(
+        self,
+        bars: List[Dict[str, Any]] | None = None,
+        ltps: Dict[str, float] | None = None,
+        net_positions: List[Dict[str, Any]] | None = None,
+        raise_positions: bool = False,
+    ) -> None:
+        self._bars = bars or []
+        self._ltps = ltps or {}
+        self._net_positions = net_positions or []
+        self._raise_positions = raise_positions
+        self.orders: List[Dict[str, Any]] = []
+        self.cancelled: List[str] = []
+        self._histories: Dict[str, List[Dict[str, Any]]] = {}
+        self._seq = 0
+        self.last_hist_window: tuple[datetime, datetime] | None = None
+        self.instruments_calls = 0
+
+    def instruments(self, exchange: str = "NFO") -> List[Dict[str, Any]]:
+        self.instruments_calls += 1
+        return _instruments()
+
+    def historical_data(self, token: int, from_dt: datetime, to_dt: datetime, interval: str) -> List[Dict[str, Any]]:
+        self.last_hist_window = (from_dt, to_dt)
+        return self._bars
+
+    def ltp(self, symbols: List[str]) -> Dict[str, Dict[str, float]]:
+        return {s: {"last_price": self._ltps[s]} for s in symbols if s in self._ltps}
+
+    def positions(self) -> Dict[str, List[Dict[str, Any]]]:
+        if self._raise_positions:
+            raise RuntimeError("positions API timeout")
+        return {"net": self._net_positions}
+
+    def place_order(self, **kwargs: Any) -> str:
+        self._seq += 1
+        oid = f"ORD_{self._seq}"
+        self.orders.append({"order_id": oid, **kwargs})
+        self._histories[oid] = [{
+            "status": "COMPLETE",
+            "filled_quantity": int(kwargs["quantity"]),
+            "average_price": float(kwargs.get("price") or 100.0),
+        }]
+        return oid
+
+    def cancel_order(self, variety: str = "regular", order_id: str = "") -> bool:
+        self.cancelled.append(order_id)
+        return True
+
+    def order_history(self, order_id: str) -> List[Dict[str, Any]]:
+        return self._histories.get(order_id, [])
+
+
+def _instruments() -> List[Dict[str, Any]]:
+    exp = date.today().strftime("%Y-%m-%d")
+    return [
+        {"name": "NIFTY", "instrument_type": "PE", "strike": 25050.0, "expiry": exp, "tradingsymbol": "NIFTY25050PE", "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "CE", "strike": 25050.0, "expiry": exp, "tradingsymbol": "NIFTY25050CE", "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "PE", "strike": 25000.0, "expiry": exp, "tradingsymbol": "NIFTY25000PE", "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "CE", "strike": 25000.0, "expiry": exp, "tradingsymbol": "NIFTY25000CE", "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "CE", "strike": 24950.0, "expiry": exp, "tradingsymbol": "NIFTY24950CE", "lot_size": 65},
+    ]
+
+
+def _trending_bars(day: date) -> List[Dict[str, Any]]:
+    prev = day - timedelta(days=1)
+    rows: List[Dict[str, Any]] = []
+    cur = datetime(prev.year, prev.month, prev.day, 9, 15)
+    for i in range(75):
+        b = 25000.0 + (i % 3) * 2.0
+        rows.append({"date": cur, "open": b, "high": b + 5.0, "low": b - 5.0, "close": b + 1.0})
+        cur += timedelta(minutes=5)
+    cur = datetime(day.year, day.month, day.day, 9, 15)
+    for i in range(10):
+        t = cur.time()
+        if (t.hour, t.minute) == (9, 15):
+            o, h, l, c = 25010.0, 25030.0, 24990.0, 25015.0
+        elif (t.hour, t.minute) in ((9, 20), (9, 25)):
+            o, h, l, c = 25010.0, 25050.0, 25000.0, 25025.0
+        else:
+            k = i - 2
+            c = 25025.0 + k * 18.0
+            o = c - 14.0
+            h, l = c + 4.0, o - 4.0
+        rows.append({"date": cur, "open": o, "high": h, "low": l, "close": c})
+        cur += timedelta(minutes=5)
+    return rows
+
+
+def test_state_dataclass_round_trip_preserves_extra() -> None:
+    raw = {"date": "2026-12-03", "mode": "LIVE", "status": "OPEN", "trades_today": 1, "custom_tag": "x"}
+    restored = OrbSellerState.from_dict(raw).to_dict()
+    assert restored["custom_tag"] == "x"
+    assert restored["trades_today"] == 1
+
+
+def test_entry_stop_single_reversal_and_max_two_trades(tmp_path: Path) -> None:
+    today = datetime.now().date()
+    bars = _trending_bars(today)
+    kite = _FakeKite(
+        bars=bars,
+        ltps={
+            "NFO:NIFTY25050PE": 120.0,
+            "NFO:NIFTY25000CE": 110.0,
+            "NSE:NIFTY 50": 25060.0,
+        },
+    )
+    om = OrderManager(mode="PAPER")
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "state.json", event_file=tmp_path / "no_events.json")
+    insts = _instruments()
+
+    # 1. Breakout entry at 09:42 (after 09:35-09:40 bar closes > 25050)
+    status = desk.step(kite, insts, lots=10, exit_cutoff_time=time(15, 10), skip_event_days=False, now_dt=datetime.combine(today, time(9, 42)))
+    assert status == "OPEN"
+    assert desk.state["opt_type"] == "PE"
+    assert desk.state["trades_today"] == 1
+    assert desk.state["quantity"] == 650
+
+    # 2. Spot drops to range_low (25000) -> exits PE and reverses to CE
+    kite._ltps["NSE:NIFTY 50"] = 24998.0
+    status = desk.step(kite, insts, lots=10, exit_cutoff_time=time(15, 10), skip_event_days=False, now_dt=datetime.combine(today, time(10, 10)))
+    assert status == "OPEN"
+    assert desk.state["opt_type"] == "CE"
+    assert desk.state["trades_today"] == 2
+
+    # 3. Spot rallies to range_high (25050) -> exits CE and stays CLOSED (no 3rd trade)
+    kite._ltps["NSE:NIFTY 50"] = 25052.0
+    status = desk.step(kite, insts, lots=10, exit_cutoff_time=time(15, 10), skip_event_days=False, now_dt=datetime.combine(today, time(10, 30)))
+    assert status == "CLOSED"
+    assert desk.state["trades_today"] == 2
+    assert desk.state["exit_reason"] == "SPOT_STOP_RH"
+
+
+def test_eod_1510_square_off_fires_without_quotes(tmp_path: Path) -> None:
+    today = datetime.now().date()
+    kite = _FakeKite(ltps={})  # Missing quotes
+    om = OrderManager(mode="PAPER")
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "state.json", event_file=tmp_path / "no_events.json")
+    desk.state.update({
+        "status": "OPEN",
+        "symbol": "NFO:NIFTY25050PE",
+        "opt_type": "PE",
+        "direction": "BULL",
+        "quantity": 650,
+        "entry_price": 120.0,
+        "current_ltp": 95.0,
+        "trades_today": 1,
+        "range_high": 25050.0,
+        "range_low": 25000.0,
+    })
+    status = desk.step(kite, _instruments(), exit_cutoff_time=time(15, 10), now_dt=datetime.combine(today, time(15, 10)))
+    assert status == "CLOSED"
+    assert desk.state["exit_reason"] == "EOD_CUTOFF"
+
+
+def test_live_entry_pending_recovery_adopts_or_resets(tmp_path: Path) -> None:
+    today = datetime.now().date()
+    kite_short = _FakeKite(net_positions=[{"tradingsymbol": "NIFTY25050PE", "quantity": -650, "average_price": 115.0}])
+    om = OrderManager(mode="LIVE", kite=kite_short)
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "live_state.json")
+    desk.state.update({"status": "ENTRY_PENDING", "symbol": "NFO:NIFTY25050PE", "trades_today": 1, "quantity": 650})
+
+    # Unreadable broker -> stays ENTRY_PENDING
+    kite_short._raise_positions = True
+    assert desk.step(kite_short, _instruments(), now_dt=datetime.combine(today, time(10, 0))) == "ENTRY_PENDING"
+
+    # Broker confirms short -> adopts OPEN without re-selling
+    kite_short._raise_positions = False
+    kite_short._ltps = {"NFO:NIFTY25050PE": 110.0, "NSE:NIFTY 50": 25060.0}
+    desk.state["range_high"] = 25050.0
+    desk.state["range_low"] = 25000.0
+    desk.state["opt_type"] = "PE"
+    assert desk.step(kite_short, _instruments(), now_dt=datetime.combine(today, time(10, 1))) == "OPEN"
+    assert desk.state["entry_price"] == 115.0
+    assert len(kite_short.orders) == 0
+
+
+def test_cli_defaults_and_refuses_once_with_live() -> None:
+    parsed = build_parser().parse_args([])
+    assert parsed.lots == 10
+    assert parsed.exit_time == "15:10"
+    assert parsed.candle_buffer == 5
+    assert cli_main(["--live", "--once"]) == 2
+
+
+def test_five_sec_buffer_and_ignores_current_forming_candle(tmp_path: Path) -> None:
+    today = datetime.now().date()
+    bars = _trending_bars(today)
+    # Remove post-09:35 bars; make 09:30 bar stay inside range [25000, 25050],
+    # while 09:35 (still forming during 09:35:00-09:39:59) has broken above 25050.
+    filtered = [b for b in bars if b["date"] <= datetime.combine(today, time(9, 35))]
+    for b in filtered:
+        if b["date"] == datetime.combine(today, time(9, 30)):
+            b.update({"open": 25020.0, "high": 25045.0, "low": 25010.0, "close": 25030.0})
+        elif b["date"] == datetime.combine(today, time(9, 35)):
+            b.update({"open": 25030.0, "high": 25070.0, "low": 25025.0, "close": 25065.0})
+
+    kite = _FakeKite(
+        bars=filtered,
+        ltps={"NFO:NIFTY25050PE": 120.0, "NSE:NIFTY 50": 25065.0},
+    )
+    om = OrderManager(mode="PAPER")
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "state.json", event_file=tmp_path / "no_events.json")
+    insts = _instruments()
+
+    # At 09:35:04 (< 5s buffer), step stays IDLE and does not even evaluate bars
+    status = desk.step(
+        kite, insts, lots=10, candle_buffer_sec=5, skip_event_days=False,
+        now_dt=datetime.combine(today, time(9, 35, 4)),
+    )
+    assert status == "IDLE"
+    assert desk._last_checked_bar_start is None
+
+    # At 09:35:05 (>= 5s buffer), 09:35 forming bar is ignored; only completed 09:30 (inside range) is checked -> IDLE
+    status = desk.step(
+        kite, insts, lots=10, candle_buffer_sec=5, skip_event_days=False,
+        now_dt=datetime.combine(today, time(9, 35, 5)),
+    )
+    assert status == "IDLE"
+    assert desk._last_checked_bar_start == datetime.combine(today, time(9, 35))
+
+    # At 09:40:04 (< 5s buffer after 09:35 close), still waits in IDLE
+    status = desk.step(
+        kite, insts, lots=10, candle_buffer_sec=5, skip_event_days=False,
+        now_dt=datetime.combine(today, time(9, 40, 4)),
+    )
+    assert status == "IDLE"
+
+    # At 09:40:05 (>= 5s buffer), 09:35 bar is now complete -> triggers BULL entry
+    status = desk.step(
+        kite, insts, lots=10, candle_buffer_sec=5, skip_event_days=False,
+        now_dt=datetime.combine(today, time(9, 40, 5)),
+    )
+    assert status == "OPEN"
+    assert desk.state["opt_type"] == "PE"
+
+
+def test_delayed_previous_bar_retries_instead_of_skipping(tmp_path: Path) -> None:
+    today = datetime.now().date()
+    bars = _trending_bars(today)
+    lagging_bars = [b for b in bars if b["date"] < datetime.combine(today, time(9, 35))]
+    complete_bars = [b for b in bars if b["date"] <= datetime.combine(today, time(9, 35))]
+    for b in complete_bars:
+        if b["date"] == datetime.combine(today, time(9, 35)):
+            b.update({"open": 25030.0, "high": 25070.0, "low": 25025.0, "close": 25065.0})
+
+    kite = _FakeKite(
+        bars=lagging_bars,
+        ltps={"NFO:NIFTY25050PE": 120.0, "NSE:NIFTY 50": 25065.0},
+    )
+    om = OrderManager(mode="PAPER")
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "state.json", event_file=tmp_path / "no_events.json")
+
+    # At 09:40:05, 09:35 bar hasn't arrived from Kite yet -> must NOT lock _last_checked_bar_start
+    assert desk.step(kite, _instruments(), skip_event_days=False, now_dt=datetime.combine(today, time(9, 40, 5))) == "IDLE"
+    assert desk._last_checked_bar_start is None
+
+    # At 09:40:10, 09:35 bar arrives -> immediately evaluates and enters
+    kite._bars = complete_bars
+    assert desk.step(kite, _instruments(), skip_event_days=False, now_dt=datetime.combine(today, time(9, 40, 10))) == "OPEN"
+    assert desk.state["opt_type"] == "PE"
+
+
+def test_reversal_failure_stays_closed_never_reverts_to_idle(tmp_path: Path) -> None:
+    today = datetime.now().date()
+    kite = _FakeKite(
+        ltps={
+            "NFO:NIFTY25050PE": 130.0,
+            "NSE:NIFTY 50": 24998.0,
+            # NFO:NIFTY25000CE omitted -> ltp <= 0 on reversal
+        }
+    )
+    om = OrderManager(mode="PAPER")
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "state.json", event_file=tmp_path / "no_events.json")
+    desk.state.update({
+        "status": "OPEN",
+        "symbol": "NFO:NIFTY25050PE",
+        "opt_type": "PE",
+        "direction": "BULL",
+        "quantity": 650,
+        "entry_price": 120.0,
+        "current_ltp": 125.0,
+        "trades_today": 1,
+        "range_high": 25050.0,
+        "range_low": 25000.0,
+    })
+
+    status = desk.step(kite, _instruments(), skip_event_days=False, now_dt=datetime.combine(today, time(10, 15)))
+    assert status == "CLOSED"
+    assert desk.state["trades_today"] == 1
+
+    # Also verify ENTRY_PENDING rollover for reversal (trades_today == 2) when broker confirms flat -> CLOSED
+    desk_live = OrbOptionSellerDesk(OrderManager(mode="LIVE", kite=kite), state_file=tmp_path / "live.json")
+    desk_live.state.update({"status": "ENTRY_PENDING", "symbol": "NFO:NIFTY25000CE", "trades_today": 2, "quantity": 650})
+    assert desk_live.step(kite, _instruments(), now_dt=datetime.combine(today, time(10, 16))) == "CLOSED"
+    assert desk_live.state["trades_today"] == 1
+
+
+def test_partial_spot_stop_exit_completes_even_if_spot_bounces_inside_range(tmp_path: Path) -> None:
+    today = datetime.now().date()
+    kite = _FakeKite(
+        ltps={
+            "NFO:NIFTY25050PE": 135.0,
+            "NFO:NIFTY25000CE": 115.0,
+            "NFO:NIFTY25050CE": 115.0,
+            "NSE:NIFTY 50": 24998.0,
+        }
+    )
+    om = OrderManager(mode="PAPER")
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "state.json", event_file=tmp_path / "no_events.json")
+    desk.state.update({
+        "status": "OPEN",
+        "symbol": "NFO:NIFTY25050PE",
+        "opt_type": "PE",
+        "direction": "BULL",
+        "quantity": 650,
+        "entry_price": 120.0,
+        "current_ltp": 130.0,
+        "trades_today": 1,
+        "range_high": 25050.0,
+        "range_low": 25000.0,
+    })
+
+    # First exit fills only 325/650
+    orig_buy = om.buy_to_cover
+    calls = {"n": 0}
+
+    def _partial_then_full(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+        calls["n"] += 1
+        res = orig_buy(*args, **kwargs)
+        if calls["n"] == 1:
+            om._paper_orders[res["order_id"]]["filled_quantity"] = 325
+        return res
+
+    with patch.object(om, "buy_to_cover", side_effect=_partial_then_full):
+        status = desk.step(kite, _instruments(), skip_event_days=False, now_dt=datetime.combine(today, time(10, 15)))
+        assert status == "OPEN"
+        assert desk.state["quantity"] == 325
+        assert desk.state["exit_pending_reason"] == "SPOT_STOP_RL"
+
+        # Spot bounces back inside range (25030 > 25000), yet exit MUST finish and reverse!
+        kite._ltps["NSE:NIFTY 50"] = 25030.0
+        status = desk.step(kite, _instruments(), skip_event_days=False, now_dt=datetime.combine(today, time(10, 15, 5)))
+        assert status == "OPEN"
+        assert desk.state["opt_type"] == "CE"
+        assert desk.state["trades_today"] == 2
+        assert desk.state["exit_pending_reason"] is None
+
+
+def test_reversal_fetches_fresh_post_exit_spot_for_strike(tmp_path: Path) -> None:
+    today = datetime.now().date()
+    kite = _FakeKite(
+        ltps={"NFO:NIFTY25050PE": 140.0, "NFO:NIFTY24950CE": 125.0, "NSE:NIFTY 50": 24998.0}
+    )
+    om = OrderManager(mode="PAPER")
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "state.json", event_file=tmp_path / "no_events.json")
+    desk.state.update({
+        "status": "OPEN",
+        "symbol": "NFO:NIFTY25050PE",
+        "opt_type": "PE",
+        "direction": "BULL",
+        "quantity": 650,
+        "entry_price": 120.0,
+        "current_ltp": 130.0,
+        "trades_today": 1,
+        "range_high": 25050.0,
+        "range_low": 25000.0,
+    })
+
+    # Simulate spot moving down to 24960 while Trade 1 exit executes -> post-exit ATM is 24950CE
+    orig_exit = desk.exit_position
+
+    def _exit_with_spot_move(*args: Any, **kwargs: Any) -> bool:
+        ok = orig_exit(*args, **kwargs)
+        kite._ltps["NSE:NIFTY 50"] = 24960.0
+        return ok
+
+    with patch.object(desk, "exit_position", side_effect=_exit_with_spot_move):
+        status = desk.step(kite, _instruments(), skip_event_days=False, now_dt=datetime.combine(today, time(10, 15)))
+        assert status == "OPEN"
+        assert desk.state["symbol"] == "NFO:NIFTY24950CE"
+        assert desk.state["strike"] == 24950.0
+
+
+def test_run_loop_respects_market_closed_and_midnight_rollover(tmp_path: Path) -> None:
+    kite = _FakeKite()
+    om = OrderManager(mode="PAPER")
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "state.json", event_file=tmp_path / "no_events.json")
+    desk.state["date"] = "2026-12-02"
+    desk.state["status"] = "CLOSED"
+
+    times = iter([
+        datetime(2026, 12, 3, 9, 0),   # Market closed (tuple False) -> sleeps 60s, no instruments/step
+        datetime(2026, 12, 3, 9, 31),  # New day open -> resets state, fetches instruments, runs step
+    ])
+    sleep_calls: List[int] = []
+
+    def _fake_sleep(secs: int) -> None:
+        sleep_calls.append(secs)
+        if len(sleep_calls) >= 2:
+            raise KeyboardInterrupt
+
+    def _fake_market_open(dt: datetime, ignore_holidays: bool = False) -> tuple[bool, str]:
+        if dt.hour < 9 or (dt.hour == 9 and dt.minute < 15):
+            return False, "Pre-market"
+        return True, "Open"
+
+    with (
+        patch("strategy.orb_option_seller_desk.datetime") as mock_dt,
+        patch("strategy.orb_option_seller_desk.is_market_open", side_effect=_fake_market_open),
+        patch("strategy.orb_option_seller_desk.py_time.sleep", side_effect=_fake_sleep),
+    ):
+        mock_dt.now.side_effect = lambda: next(times)
+        mock_dt.strptime = datetime.strptime
+        desk.run_loop(kite, poll_seconds=5, skip_event_days=False)
+
+    assert sleep_calls == [60, 5]
+    assert kite.instruments_calls == 1
+    assert desk.state["date"] == "2026-12-03"
+    assert desk.state["status"] == "IDLE"
+
+
+def test_live_verify_cancels_on_timeout_and_recovers_slice_exception(tmp_path: Path) -> None:
+    kite = _FakeKite()
+    kite._histories["OPEN_ORD"] = [{"status": "OPEN", "filled_quantity": 0, "average_price": 0.0}]
+    kite._histories["SLICE_1"] = [{"status": "COMPLETE", "filled_quantity": 325, "average_price": 130.0}]
+    om = OrderManager(mode="LIVE", kite=kite)
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "live.json")
+
+    ok, fq, _, msg = desk._verify_order_fill("OPEN_ORD", fallback_price=100.0, expected_qty=650, timeout_sec=0)
+    assert not ok
+    assert fq == 0
+    assert msg == "TIMEOUT_CANCELLED"
+    assert kite.cancelled == ["OPEN_ORD"]
+
+    # Simulate buy_to_cover raising with placed_order_ids on partial slice
+    desk.state.update({
+        "status": "OPEN",
+        "symbol": "NFO:NIFTY25050PE",
+        "quantity": 650,
+        "entry_price": 120.0,
+        "current_ltp": 130.0,
+        "exit_pending_reason": "SPOT_STOP_RL",
+    })
+    err = RuntimeError("slice 2 failed")
+    setattr(err, "placed_order_ids", ["SLICE_1"])
+    kite._net_positions = [{"tradingsymbol": "NIFTY25050PE", "quantity": -650, "average_price": 120.0}]
+
+    def _buy_fail_after_slice1(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+        kite._net_positions = [{"tradingsymbol": "NIFTY25050PE", "quantity": -325, "average_price": 120.0}]
+        raise err
+
+    with patch.object(om, "buy_to_cover", side_effect=_buy_fail_after_slice1):
+        closed = desk.exit_position(kite, "SPOT_STOP_RL", order_type="MARKET")
+    assert closed is False
+    assert desk.state["quantity"] == 325
+    assert desk.state["exit_pending_reason"] == "SPOT_STOP_RL"
+
+
+def test_half_up_rounding_peer_orb_exclusion_and_range_persistence(tmp_path: Path) -> None:
+    today = datetime.now().date()
+    # Half-up rounding: 25025 -> 25050 (not 25000)
+    sym, strike, _, _ = OrbOptionSellerDesk.resolve_option_contract(_instruments(), spot=25025.0, opt_type="PE", today_date=today)
+    assert strike == 25050.0
+    assert sym == "NFO:NIFTY25050PE"
+
+    # Peer directional_orb_state.json holds NIFTY25050PE -> excludes it and shifts to NIFTY25000PE
+    orb_state_path = tmp_path / "directional_orb_state.json"
+    orb_state_path.write_text(
+        json.dumps({"date": today.strftime("%Y-%m-%d"), "status": "OPEN", "symbol": "NFO:NIFTY25050PE"}),
+        encoding="utf-8",
+    )
+
+    bars = _trending_bars(today)
+    # Remove breakout bars past 09:30 and keep 09:30 inside range so IDLE persists range_high/low without entering
+    pre_break = [b for b in bars if b["date"] <= datetime.combine(today, time(9, 30))]
+    for b in pre_break:
+        if b["date"] == datetime.combine(today, time(9, 30)):
+            b.update({"open": 25020.0, "high": 25045.0, "low": 25010.0, "close": 25025.0})
+
+    kite = _FakeKite(bars=pre_break, ltps={"NFO:NIFTY25000PE": 100.0})
+    desk = OrbOptionSellerDesk(OrderManager(mode="PAPER"), state_file=tmp_path / "state.json", event_file=tmp_path / "no_events.json")
+    desk.step(kite, _instruments(), skip_event_days=False, now_dt=datetime.combine(today, time(9, 35, 5)))
+    assert kite.last_hist_window is not None
+    assert (kite.last_hist_window[1] - kite.last_hist_window[0]).days == 12
+    assert desk.state["range_high"] == 25050.0
+    assert desk.state["range_low"] == 25000.0
+
+    # Now enter BULL near 25050 -> skips peer NIFTY25050PE and picks NIFTY25000PE
+    entered = desk.enter_position(
+        kite,
+        _instruments(),
+        signal={"direction": "BULL", "opt_type": "PE", "spot": 25055.0, "orb_high": 25050.0, "orb_low": 25000.0},
+        now_dt=datetime.combine(today, time(9, 40, 5)),
+    )
+    assert entered is True
+    assert desk.state["symbol"] == "NFO:NIFTY25000PE"
+
+
+def test_normal_return_sliced_exit_does_not_double_count_and_reconciles_flipped_long(tmp_path: Path) -> None:
+    today = datetime.now().date()
+    kite = _FakeKite(
+        ltps={"NFO:NIFTY25050PE": 130.0},
+        net_positions=[{"tradingsymbol": "NIFTY25050PE", "quantity": -650, "average_price": 120.0}],
+    )
+    om = OrderManager(mode="LIVE", kite=kite)
+    om._sliced_orders["ORD_1"] = ["ORD_1", "ORD_2"]
+    kite._histories["ORD_1"] = [{"status": "OPEN", "filled_quantity": 0, "average_price": 0.0}]
+    kite._histories["ORD_2"] = [{"status": "COMPLETE", "filled_quantity": 325, "average_price": 130.0}]
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "live.json")
+    desk.state.update({
+        "status": "OPEN",
+        "symbol": "NFO:NIFTY25050PE",
+        "quantity": 650,
+        "entry_price": 120.0,
+        "current_ltp": 130.0,
+        "exit_pending_reason": "SPOT_STOP_RL",
+    })
+    # Return normal sliced dict where _verify_order_fill yields 0 on first check,
+    # then _recover_exit_slice_fills queries primary_id ONLY (325, not 325+325=650!).
+    with (
+        patch.object(om, "buy_to_cover", return_value={"order_id": "ORD_1", "order_ids": ["ORD_1", "ORD_2"]}),
+        patch.object(desk, "_verify_order_fill", side_effect=[
+            (False, 0, 130.0, "OPEN"),
+            (True, 325, 130.0, "COMPLETE"),
+        ]),
+    ):
+        closed = desk.exit_position(kite, "SPOT_STOP_RL", order_type="MARKET")
+    assert closed is False
+    assert desk.state["quantity"] == 325
+
+    # Manual close flipped broker net long (+650) + stale exit_pending_reason -> reconciles CLOSED & clears pending
+    kite._net_positions = [{"tradingsymbol": "NIFTY25050PE", "quantity": 650, "average_price": 130.0}]
+    desk._last_reconcile_ts = 0.0
+    assert desk.reconcile_positions(kite, now_dt=datetime.combine(today, time(10, 30))) is False
+    assert desk.state["status"] == "CLOSED"
+    assert desk.state["exit_pending_reason"] is None
+
+
+def test_timeout_partial_reconciles_late_broker_fill_and_aware_utc_converts_to_ist(tmp_path: Path) -> None:
+    today = datetime.now().date()
+    kite = _FakeKite(
+        ltps={"NFO:NIFTY25050PE": 120.0},
+        net_positions=[{"tradingsymbol": "NIFTY25050PE", "quantity": -650, "average_price": 118.0}],
+    )
+    om = OrderManager(mode="LIVE", kite=kite)
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "live.json")
+    with patch.object(desk, "_verify_order_fill", return_value=(True, 325, 120.0, "TIMEOUT_PARTIAL")):
+        entered = desk.enter_position(
+            kite,
+            _instruments(),
+            signal={"direction": "BULL", "opt_type": "PE", "spot": 25055.0, "orb_high": 25050.0, "orb_low": 25000.0},
+            lots=10,
+            now_dt=datetime.combine(today, time(9, 40, 5)),
+        )
+    assert entered is True
+    assert desk.state["quantity"] == 650
+    assert desk.state["entry_price"] == 118.0
+    assert desk.state["lots"] == 10
+
+    # UTC-aware 04:10:05 UTC == 09:40:05 IST -> evaluates completed 09:35 bar
+    bars = _trending_bars(today)
+    kite._bars = bars
+    utc_dt = datetime.combine(today, time(4, 10, 5), tzinfo=timezone.utc)
+    sig = OrbOptionSellerDesk.evaluate_signal(
+        pd.DataFrame(bars),
+        target_date=today,
+        now_dt=utc_dt,
+    )
+    assert sig is not None
+    assert sig["bar_time"] == "09:35"
+
+
+def test_cli_rejects_invalid_lots_poll_and_time() -> None:
+    with pytest.raises(SystemExit):
+        cli_main(["--lots", "0"])
+    with pytest.raises(SystemExit):
+        cli_main(["--poll", "0"])
+    with pytest.raises(SystemExit):
+        cli_main(["--exit-time", "not-a-time"])

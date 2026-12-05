@@ -30,13 +30,13 @@ services:
     # Live Production (10 Lots, 10:00 -> 15:10 IST, 70% Single-Leg SL, No Portfolio Max-Loss Cap, Roll Untested Leg, ATR Strikes; concurrent with ORB):
     command: ["--live", "--lots", "10", "--order-type", "LIMIT", "--limit-buffer-pct", "0.05", "--no-max-loss", "--single-leg-exit", "--leg-sl-pct", "0.70", "--no-trail-cost", "--roll-untested", "--entry-time", "10:00", "--exit-time", "15:10", "--no-morning-filter", "--max-adr14", "0", "--no-regime-filter", "--strike-mode", "ATR", "--atr-multiplier", "1.25"]
 
-  directional-orb-desk:
+  orb-option-seller-desk:
     build:
       context: .
       dockerfile: Dockerfile
-      target: directional-orb
-    container_name: nifty_directional_orb_desk
-    image: ${DOCKER_USER:-sharadprsn}/nifty_directional_orb_desk:latest
+      target: orb-option-seller
+    container_name: nifty_orb_option_seller_desk
+    image: ${DOCKER_USER:-sharadprsn}/nifty_orb_option_seller_desk:latest
     restart: unless-stopped
     env_file:
       - .env
@@ -54,9 +54,9 @@ services:
       - ./data:/app/data
       - ./logs:/app/logs
       - ./.env:/app/.env
-    entrypoint: ["python", "scripts/run_directional_orb_desk.py"]
-    # Live Production (10 Lots, 09:45 ORB, 5m/15m RSI>50 Entry Only, 100 OTM, 50% SL, ADX>=18, No Width Cap, No Regime Lock, 15:10 exit):
-    command: ["--live", "--lots", "10", "--orb-end", "09:45", "--poll", "5", "--otm-offset", "100", "--leg-sl-pct", "0.50", "--no-max-loss", "--min-adx", "18", "--max-orb-width-pct", "0", "--no-regime-filter", "--exit-time", "15:10"]
+    entrypoint: ["python", "scripts/run_orb_option_seller_desk.py"]
+    # Live Production (10 Lots, 09:20-09:30 Range Break + Single Reversal, TWAP/EMA/ADX/MTF-RSI, 5s candle buffer, 15:10 square-off):
+    command: ["--live", "--lots", "10", "--poll", "5", "--candle-buffer", "5", "--entry-cutoff", "15:00", "--exit-time", "15:10", "--min-adx", "20"]
 
   etf-rotation-desk:
     build:

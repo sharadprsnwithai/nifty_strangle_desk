@@ -42,7 +42,7 @@ COPY etf_rotation_desk/ ./etf_rotation_desk/
 COPY kite/ ./kite/
 COPY notifications/ ./notifications/
 COPY strategy/ ./strategy/
-COPY scripts/run_directional_orb_desk.py ./scripts/
+COPY scripts/run_directional_orb_desk.py scripts/run_orb_option_seller_desk.py ./scripts/
 
 RUN mkdir -p /app/data /app/logs
 
@@ -62,3 +62,8 @@ CMD ["--paper", "--lots", "5", "--orb-end", "09:45", "--poll", "5", "--otm-offse
 FROM runtime AS etf-rotation
 ENTRYPOINT ["python", "run_etf_rotation.py"]
 CMD ["--daemon", "--hour", "20"]
+
+
+FROM runtime AS orb-option-seller
+ENTRYPOINT ["python", "scripts/run_orb_option_seller_desk.py"]
+CMD ["--paper", "--lots", "10", "--poll", "5", "--entry-cutoff", "15:00", "--exit-time", "15:10", "--min-adx", "20"]
