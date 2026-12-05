@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
@@ -254,7 +255,14 @@ class ExogLstmFusionModel:
         torch = _require_torch()
         dest = Path(path)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(self._net.state_dict(), dest)
+        tmp_path = dest.with_suffix(f"{dest.suffix}.tmp")
+        try:
+            torch.save(self._net.state_dict(), tmp_path)
+            os.replace(tmp_path, dest)
+        except BaseException:
+            if tmp_path.exists():
+                tmp_path.unlink()
+            raise
 
     def load(self, path: Path) -> None:
         torch = _require_torch()

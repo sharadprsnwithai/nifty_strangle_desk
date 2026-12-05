@@ -5,6 +5,7 @@ import ast
 import importlib.util
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -186,6 +187,51 @@ def test_lgbm_flatten_features_and_class_alignment() -> None:
         _flatten_features(k_vecs, np.empty((4, 0, 5), dtype=np.float32), statics)
     with pytest.raises(ValueError, match="Batch sizes"):
         _flatten_features(k_vecs, seqs[:2], statics)
+
+
+def test_exog_lstm_save_writes_atomic_via_tmp_and_replaces_dest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_targets: list[Path] = []
+
+    def _fake_save(_state: object, target: Path) -> None:
+        p = Path(target)
+        seen_targets.append(p)
+        p.write_bytes(b"new-checkpoint")
+
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(save=_fake_save))
+    model = object.__new__(ExogLstmFusionModel)
+    model._net = SimpleNamespace(state_dict=lambda: {"layer": [1.0]})
+
+    dest = tmp_path / "nested" / "exog_lstm.pt"
+    model.save(dest)
+
+    expected_tmp = dest.with_suffix(".pt.tmp")
+    assert seen_targets == [expected_tmp]
+    assert dest.exists() and dest.read_bytes() == b"new-checkpoint"
+    assert not expected_tmp.exists()
+
+
+def test_exog_lstm_save_cleans_up_tmp_and_preserves_existing_dest_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _failing_save(_state: object, target: Path) -> None:
+        Path(target).write_bytes(b"partial-corrupt")
+        raise OSError("disk full")
+
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(save=_failing_save))
+    model = object.__new__(ExogLstmFusionModel)
+    model._net = SimpleNamespace(state_dict=lambda: {"layer": [1.0]})
+
+    dest = tmp_path / "exog_lstm.pt"
+    dest.write_bytes(b"existing-good-checkpoint")
+    expected_tmp = dest.with_suffix(".pt.tmp")
+
+    with pytest.raises(OSError, match="disk full"):
+        model.save(dest)
+
+    assert not expected_tmp.exists()
+    assert dest.read_bytes() == b"existing-good-checkpoint"
 
 
 @pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason="torch optional extra not installed")
