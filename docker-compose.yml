@@ -55,8 +55,8 @@ services:
       - ./logs:/app/logs
       - ./.env:/app/.env
     entrypoint: ["python", "scripts/run_orb_option_seller_desk.py"]
-    # Live Production (10 Lots, 09:20-09:30 Range Break + Single Reversal, TWAP/EMA/ADX/MTF-RSI, 5s candle buffer, 15:10 square-off):
-    command: ["--live", "--lots", "10", "--poll", "5", "--candle-buffer", "5", "--entry-cutoff", "15:00", "--exit-time", "15:10", "--min-adx", "20"]
+    # Live Production (10 Lots, 09:20-09:30 Range Break + Single Reversal, TWAP/EMA/ADX/MTF-RSI, 5s candle buffer, 30k daily max loss, 15:10 square-off):
+    command: ["--live", "--lots", "10", "--poll", "5", "--candle-buffer", "5", "--entry-cutoff", "15:00", "--exit-time", "15:10", "--min-adx", "20", "--max-loss", "30000"]
 
   etf-rotation-desk:
     build:
