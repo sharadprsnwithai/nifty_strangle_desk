@@ -38,6 +38,40 @@ def get_default_strangle_state_file(mode: str = "LIVE") -> Path:
 DEFAULT_STATE_FILE = get_default_strangle_state_file()
 
 
+def _candle_slot_key(now_dt: datetime, interval_minutes: int) -> str:
+    """Return the ISO start timestamp of the N-minute candle containing now_dt."""
+    total_minutes = now_dt.hour * 60 + now_dt.minute
+    slot = (total_minutes // interval_minutes) * interval_minutes
+    return now_dt.replace(hour=slot // 60, minute=slot % 60, second=0, microsecond=0, tzinfo=None).isoformat()
+
+
+def _has_pending_exit_retry(state: Dict[str, Any]) -> bool:
+    """True when a triggered exit failed or a leg is partially exited, so it must retry on the next poll."""
+    if state.get("exit_pending_retry"):
+        return True
+    for leg_key in ("ce", "pe"):
+        leg = state.get(leg_key)
+        if isinstance(leg, dict) and leg.get("status") == "OPEN":
+            if int(leg.get("exit_filled_qty") or 0) > 0 or int(leg.get("sl_retry_count") or 0) > 0:
+                return True
+    return False
+
+
+def _should_evaluate_candle_pnl(
+    state: Dict[str, Any], now_dt: datetime, candle_interval_minutes: int
+) -> Tuple[bool, Optional[str]]:
+    """Gate PnL/SL/target checks to once per completed candle, unless an exit retry is pending."""
+    if candle_interval_minutes <= 0:
+        return True, None
+    cur_slot = _candle_slot_key(now_dt, candle_interval_minutes)
+    if _has_pending_exit_retry(state):
+        return True, cur_slot
+    last_slot = state.get("last_pnl_eval_bar")
+    if last_slot and cur_slot <= str(last_slot):
+        return False, cur_slot
+    return True, cur_slot
+
+
 class StrangleDesk:
     """Manages strategy state, persistence, recovery, and intraday execution."""
 
@@ -1182,6 +1216,7 @@ class StrangleDesk:
         max_adr14: float = 0.0,
         enforce_regime: bool = True,
         skip_event_days: bool = True,
+        candle_interval_minutes: int = 5,
     ) -> Optional[Dict[str, Any]]:
         """
         Executes and monitors the 10:00 AM Short Strangle intraday session.
@@ -1698,6 +1733,7 @@ class StrangleDesk:
                 "portfolio_loss_trigger": strategy_max_loss,
                 "quantity": total_qty,
                 "entry_time": datetime.now().strftime("%H:%M:%S"),
+                **({"last_pnl_eval_bar": _candle_slot_key(datetime.now(), candle_interval_minutes)} if candle_interval_minutes > 0 else {}),
                 "why_taken": f"10:00 Strangle ({strike_mode} {atr_multiplier:.2f}x) | Spot={strikes.get('spot', 0):.1f}",
                 "ce": {
                     "symbol": ce_info["symbol"],
@@ -1800,6 +1836,14 @@ class StrangleDesk:
                 time.sleep(poll_seconds)
                 continue
 
+            # Evaluate PnL/SL/target only once per completed candle (cutoff above still fires every poll)
+            should_eval_pnl, cur_candle_slot = _should_evaluate_candle_pnl(state, datetime.now(), candle_interval_minutes)
+            if not should_eval_pnl:
+                if execute_once:
+                    break
+                time.sleep(poll_seconds)
+                continue
+
             # Fetch live quotes
             if kite is None:
                 raise ValueError("KiteConnect instance required to poll live quotes.")
@@ -1864,6 +1908,13 @@ class StrangleDesk:
                 total_strategy_pnl
             )
 
+            exit_results: List[bool] = []
+
+            def _tracked_exit(*exit_args: Any, **exit_kwargs: Any) -> bool:
+                ok = bool(self._safe_exit_leg(*exit_args, **exit_kwargs))
+                exit_results.append(ok)
+                return ok
+
             # 1. Evaluate strategy-level portfolio stop loss (circuit breaker)
             if strategy_max_loss is None:
                 effective_max_loss: Optional[float] = 10000.0
@@ -1883,7 +1934,7 @@ class StrangleDesk:
                                 abs(total_strategy_pnl), effective_max_loss, ce_pnl
                             )
                             attempted_exit_legs.add("ce")
-                            if self._safe_exit_leg("ce", ce_sym, qty, ce_ltp, "SINGLE_LEG_10K_EXIT", order_type, limit_buffer_pct, state, min_buffer_rs=1.5, escalate_to_market=True):
+                            if _tracked_exit("ce", ce_sym, qty, ce_ltp, "SINGLE_LEG_10K_EXIT", order_type, limit_buffer_pct, state, min_buffer_rs=1.5, escalate_to_market=True):
                                 single_leg_exited_this_tick = True
                                 if trail_to_cost and state["pe"].get("status") == "OPEN":
                                     state["pe"]["cost_trail_pending"] = True
@@ -1907,7 +1958,7 @@ class StrangleDesk:
                                 abs(total_strategy_pnl), effective_max_loss, pe_pnl
                             )
                             attempted_exit_legs.add("pe")
-                            if self._safe_exit_leg("pe", pe_sym, qty, pe_ltp, "SINGLE_LEG_10K_EXIT", order_type, limit_buffer_pct, state, min_buffer_rs=1.5, escalate_to_market=True):
+                            if _tracked_exit("pe", pe_sym, qty, pe_ltp, "SINGLE_LEG_10K_EXIT", order_type, limit_buffer_pct, state, min_buffer_rs=1.5, escalate_to_market=True):
                                 single_leg_exited_this_tick = True
                                 if trail_to_cost and state["ce"].get("status") == "OPEN":
                                     state["ce"]["cost_trail_pending"] = True
@@ -1927,7 +1978,7 @@ class StrangleDesk:
                                     )
                     elif state["ce"].get("status") == "OPEN":
                         attempted_exit_legs.add("ce")
-                        if self._safe_exit_leg("ce", ce_sym, qty, ce_ltp, "STRATEGY_MAX_LOSS_10K", order_type, limit_buffer_pct, state, min_buffer_rs=1.5, escalate_to_market=True):
+                        if _tracked_exit("ce", ce_sym, qty, ce_ltp, "STRATEGY_MAX_LOSS_10K", order_type, limit_buffer_pct, state, min_buffer_rs=1.5, escalate_to_market=True):
                             if self.notifier:
                                 total_day_pnl = self._get_current_day_pnl(state, qty)
                                 self.notifier.send_message(
@@ -1936,7 +1987,7 @@ class StrangleDesk:
                                 )
                     elif state["pe"].get("status") == "OPEN":
                         attempted_exit_legs.add("pe")
-                        if self._safe_exit_leg("pe", pe_sym, qty, pe_ltp, "STRATEGY_MAX_LOSS_10K", order_type, limit_buffer_pct, state, min_buffer_rs=1.5, escalate_to_market=True):
+                        if _tracked_exit("pe", pe_sym, qty, pe_ltp, "STRATEGY_MAX_LOSS_10K", order_type, limit_buffer_pct, state, min_buffer_rs=1.5, escalate_to_market=True):
                             if self.notifier:
                                 total_day_pnl = self._get_current_day_pnl(state, qty)
                                 self.notifier.send_message(
@@ -1952,10 +2003,10 @@ class StrangleDesk:
                     pe_closed_ok = True
                     if state["ce"].get("status") == "OPEN":
                         attempted_exit_legs.add("ce")
-                        ce_closed_ok = self._safe_exit_leg("ce", ce_sym, qty, ce_ltp, "STRATEGY_MAX_LOSS_10K", order_type, limit_buffer_pct, state, min_buffer_rs=1.5, escalate_to_market=True)
+                        ce_closed_ok = _tracked_exit("ce", ce_sym, qty, ce_ltp, "STRATEGY_MAX_LOSS_10K", order_type, limit_buffer_pct, state, min_buffer_rs=1.5, escalate_to_market=True)
                     if state["pe"].get("status") == "OPEN":
                         attempted_exit_legs.add("pe")
-                        pe_closed_ok = self._safe_exit_leg("pe", pe_sym, qty, pe_ltp, "STRATEGY_MAX_LOSS_10K", order_type, limit_buffer_pct, state, min_buffer_rs=1.5, escalate_to_market=True)
+                        pe_closed_ok = _tracked_exit("pe", pe_sym, qty, pe_ltp, "STRATEGY_MAX_LOSS_10K", order_type, limit_buffer_pct, state, min_buffer_rs=1.5, escalate_to_market=True)
                     if self.notifier and ce_closed_ok and pe_closed_ok:
                         total_day_pnl = self._get_current_day_pnl(state, qty)
                         self.notifier.send_message(
@@ -1984,7 +2035,7 @@ class StrangleDesk:
                     if use_leg_sl and ce_sl is not None and ce_ltp >= ce_sl:
                         logger.warning("CE Stop-Loss hit! LTP: %.2f >= SL: %.2f. Exiting CE leg only.", ce_ltp, ce_sl)
                         sl_retry = int(state["ce"].get("sl_retry_count") or 0)
-                        if self._safe_exit_leg("ce", ce_sym, qty, ce_ltp, "STOP_LOSS", order_type, limit_buffer_pct, state, min_buffer_rs=1.5, escalate_to_market=(sl_retry >= 1)):
+                        if _tracked_exit("ce", ce_sym, qty, ce_ltp, "STOP_LOSS", order_type, limit_buffer_pct, state, min_buffer_rs=1.5, escalate_to_market=(sl_retry >= 1)):
                             if trail_to_cost and state["pe"].get("status") == "OPEN":
                                 state["pe"]["cost_trail_pending"] = True
                                 if pe_ltp < pe_entry:
@@ -2009,15 +2060,15 @@ class StrangleDesk:
 
                     elif ce_target is not None and ce_ltp <= ce_target:
                         logger.info("CE Decay Target reached! LTP: %.2f <= Target: %.2f.", ce_ltp, ce_target)
-                        if self._safe_exit_leg("ce", ce_sym, qty, ce_ltp, "DECAY_TARGET", order_type, limit_buffer_pct, state, min_buffer_rs=1.5):
+                        if _tracked_exit("ce", ce_sym, qty, ce_ltp, "DECAY_TARGET", order_type, limit_buffer_pct, state, min_buffer_rs=1.5):
                             ce_fin = float(state["ce"]["exit_price"]) if state["ce"].get("exit_price") is not None else ce_ltp
                             if state["pe"].get("status") == "OPEN":
                                 comb_pnl = ((ce_entry - ce_fin) + (pe_entry - pe_ltp)) * qty + float(state.get("rolled_realized_pnl") or 0.0)
                                 if roll_untested and comb_pnl <= 0 and not state.get("rolled"):
                                     if not self._roll_untested_leg("ce", "CE", qty, kite, state, order_type, limit_buffer_pct, order_timeout, leg_sl_pct=leg_sl_pct) and not use_leg_sl:
-                                        self._safe_exit_leg("pe", pe_sym, qty, pe_ltp, "CO_TARGET_EXIT", order_type, limit_buffer_pct, state, min_buffer_rs=1.5)
+                                        _tracked_exit("pe", pe_sym, qty, pe_ltp, "CO_TARGET_EXIT", order_type, limit_buffer_pct, state, min_buffer_rs=1.5)
                                 elif not use_leg_sl:
-                                    self._safe_exit_leg("pe", pe_sym, qty, pe_ltp, "CO_TARGET_EXIT", order_type, limit_buffer_pct, state, min_buffer_rs=1.5)
+                                    _tracked_exit("pe", pe_sym, qty, pe_ltp, "CO_TARGET_EXIT", order_type, limit_buffer_pct, state, min_buffer_rs=1.5)
                             if self.notifier:
                                 ce_entry = float(state["ce"]["entry_price"])
                                 leg_pnl = (ce_entry - ce_fin) * qty
@@ -2036,7 +2087,7 @@ class StrangleDesk:
                     if use_leg_sl and pe_sl is not None and pe_ltp >= pe_sl:
                         logger.warning("PE Stop-Loss hit! LTP: %.2f >= SL: %.2f. Exiting PE leg only.", pe_ltp, pe_sl)
                         sl_retry = int(state["pe"].get("sl_retry_count") or 0)
-                        if self._safe_exit_leg("pe", pe_sym, qty, pe_ltp, "STOP_LOSS", order_type, limit_buffer_pct, state, min_buffer_rs=1.5, escalate_to_market=(sl_retry >= 1)):
+                        if _tracked_exit("pe", pe_sym, qty, pe_ltp, "STOP_LOSS", order_type, limit_buffer_pct, state, min_buffer_rs=1.5, escalate_to_market=(sl_retry >= 1)):
                             if trail_to_cost and state["ce"].get("status") == "OPEN":
                                 state["ce"]["cost_trail_pending"] = True
                                 if ce_ltp < ce_entry:
@@ -2061,15 +2112,15 @@ class StrangleDesk:
 
                     elif pe_target is not None and pe_ltp <= pe_target:
                         logger.info("PE Decay Target reached! LTP: %.2f <= Target: %.2f.", pe_ltp, pe_target)
-                        if self._safe_exit_leg("pe", pe_sym, qty, pe_ltp, "DECAY_TARGET", order_type, limit_buffer_pct, state, min_buffer_rs=1.5):
+                        if _tracked_exit("pe", pe_sym, qty, pe_ltp, "DECAY_TARGET", order_type, limit_buffer_pct, state, min_buffer_rs=1.5):
                             pe_fin = float(state["pe"]["exit_price"]) if state["pe"].get("exit_price") is not None else pe_ltp
                             if state["ce"].get("status") == "OPEN":
                                 comb_pnl = ((ce_entry - ce_ltp) + (pe_entry - pe_fin)) * qty + float(state.get("rolled_realized_pnl") or 0.0)
                                 if roll_untested and comb_pnl <= 0 and not state.get("rolled"):
                                     if not self._roll_untested_leg("pe", "PE", qty, kite, state, order_type, limit_buffer_pct, order_timeout, leg_sl_pct=leg_sl_pct) and not use_leg_sl:
-                                        self._safe_exit_leg("ce", ce_sym, qty, ce_ltp, "CO_TARGET_EXIT", order_type, limit_buffer_pct, state, min_buffer_rs=1.5)
+                                        _tracked_exit("ce", ce_sym, qty, ce_ltp, "CO_TARGET_EXIT", order_type, limit_buffer_pct, state, min_buffer_rs=1.5)
                                 elif not use_leg_sl:
-                                    self._safe_exit_leg("ce", ce_sym, qty, ce_ltp, "CO_TARGET_EXIT", order_type, limit_buffer_pct, state, min_buffer_rs=1.5)
+                                    _tracked_exit("ce", ce_sym, qty, ce_ltp, "CO_TARGET_EXIT", order_type, limit_buffer_pct, state, min_buffer_rs=1.5)
                             if self.notifier:
                                 pe_entry = float(state["pe"]["entry_price"])
                                 leg_pnl = (pe_entry - pe_fin) * qty
@@ -2099,6 +2150,12 @@ class StrangleDesk:
                         f"📊 <b>Total Day Realized P&L: ₹{gross_pnl:+,.2f}</b>"
                     )
                     self.notifier.send_message(summary_msg)
+
+            if candle_interval_minutes > 0:
+                exit_failed = not all(exit_results)
+                state["exit_pending_retry"] = exit_failed
+                if not exit_failed and cur_candle_slot is not None:
+                    state["last_pnl_eval_bar"] = cur_candle_slot
 
             self.save_state(state)
 
@@ -2141,6 +2198,7 @@ class StrangleDesk:
         check_market_hours: bool = False,
         enforce_regime: bool = True,
         skip_event_days: bool = True,
+        candle_interval_minutes: int = 5,
     ) -> None:
         """
         Runs the automated daily daemon scheduler for the 10:00 AM Short Strangle Desk.
@@ -2278,6 +2336,7 @@ class StrangleDesk:
                         check_market_hours=check_market_hours,
                         enforce_regime=enforce_regime,
                         skip_event_days=skip_event_days,
+                        candle_interval_minutes=candle_interval_minutes,
                     )
                 except Exception as e:
                     logger.exception("Error during active strangle session: %s", e)
@@ -2368,6 +2427,7 @@ class StrangleDesk:
                         check_market_hours=check_market_hours,
                         enforce_regime=enforce_regime,
                         skip_event_days=skip_event_days,
+                        candle_interval_minutes=candle_interval_minutes,
                     )
                     if isinstance(session_res, dict) and (
                         session_res.get("status") in ("ABORTED", "COMPLETED")

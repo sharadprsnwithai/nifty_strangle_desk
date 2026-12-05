@@ -74,6 +74,7 @@ def run_strategy_cli(args=None) -> int:
     parser.add_argument("--regime-file", type=str, default=None, help="Path to nifty regime JSON file (default: data/nifty_regime.json)")
     parser.add_argument("--skip-event-days", dest="skip_event_days", action="store_true", default=True, help="Skip new entries on NIFTY Budget/Election/RBI MPC event days (default: True)")
     parser.add_argument("--no-skip-event-days", dest="skip_event_days", action="store_false", help="Allow new entries on NIFTY event days")
+    parser.add_argument("--candle-interval", type=int, default=int(os.getenv("STRANGLE_CANDLE_INTERVAL", "5")), help="Candle close interval in minutes for PnL/SL/target checks (0 = every poll, default: 5)")
 
     parsed = parser.parse_args(args)
     if parsed.no_sl:
@@ -200,6 +201,8 @@ def run_strategy_cli(args=None) -> int:
             extra_time_kwargs["enforce_regime"] = False
         if not parsed.skip_event_days:
             extra_time_kwargs["skip_event_days"] = False
+        if parsed.candle_interval != 5:
+            extra_time_kwargs["candle_interval_minutes"] = parsed.candle_interval
         if mode == "LIVE" and (parsed.dry_run or parsed.once):
             extra_time_kwargs["check_market_hours"] = True
 

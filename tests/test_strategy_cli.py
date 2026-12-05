@@ -223,7 +223,9 @@ def test_strangle_desk_run_session_sl_removed_and_target_exit(tmp_path):
     desk = StrangleDesk(order_manager=om, state_file=state_file)
 
     with patch("strategy.strangle_desk.datetime") as mock_dt:
-        mock_dt.now.return_value = datetime(2026, 11, 3, 10, 15)
+        mock_dt.now.side_effect = (
+            lambda: datetime(2026, 11, 3, 10, 15, 0) if state_file.exists() else datetime(2026, 11, 3, 10, 10, 1)
+        )
         state = desk.run_session(enforce_regime=False, lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite, use_leg_sl=False)
 
     assert state is not None
@@ -257,7 +259,9 @@ def test_strangle_desk_run_session_single_leg_sl_exit(tmp_path):
     desk = StrangleDesk(order_manager=om, state_file=state_file)
 
     with patch("strategy.strangle_desk.datetime") as mock_dt:
-        mock_dt.now.return_value = datetime(2026, 11, 3, 10, 15)
+        mock_dt.now.side_effect = (
+            lambda: datetime(2026, 11, 3, 10, 15, 0) if state_file.exists() else datetime(2026, 11, 3, 10, 10, 1)
+        )
         state = desk.run_session(enforce_regime=False, lots=1, poll_seconds=0, dry_run=False, execute_once=True, kite=mock_kite, use_leg_sl=True, leg_sl_pct=0.50, trail_to_cost=True)
 
     assert state is not None
@@ -425,7 +429,9 @@ def test_strangle_desk_run_session_strategy_max_loss_exit(tmp_path):
     desk = StrangleDesk(order_manager=om, state_file=state_file)
 
     with patch("strategy.strangle_desk.datetime") as mock_dt:
-        mock_dt.now.return_value = datetime(2026, 11, 3, 10, 15)
+        mock_dt.now.side_effect = (
+            lambda: datetime(2026, 11, 3, 10, 15, 0) if state_file.exists() else datetime(2026, 11, 3, 10, 10, 1)
+        )
         state = desk.run_session(
             enforce_regime=False,
             lots=10,
@@ -466,7 +472,9 @@ def test_strangle_desk_run_session_single_leg_10k_loss_exit(tmp_path):
     desk = StrangleDesk(order_manager=om, state_file=state_file)
 
     with patch("strategy.strangle_desk.datetime") as mock_dt:
-        mock_dt.now.return_value = datetime(2026, 11, 3, 10, 15)
+        mock_dt.now.side_effect = (
+            lambda: datetime(2026, 11, 3, 10, 15, 0) if state_file.exists() else datetime(2026, 11, 3, 10, 10, 1)
+        )
         state = desk.run_session(
             enforce_regime=False,
             lots=10,

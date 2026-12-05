@@ -313,7 +313,6 @@ def test_strangle_exit_skips_order_when_broker_already_flat(tmp_path):
     assert state["ce"]["status"] == "CLOSED"
     assert state["ce"]["exit_reason"] == "BROKER_RECONCILED"
     kite.place_order.assert_not_called()
-    kite.place_order.assert_not_called()
 
 
 def test_orb_pending_entry_adopts_broker_short():
@@ -404,3 +403,176 @@ def test_strangle_exit_skips_order_when_broker_already_flat(tmp_path):
     assert state["ce"]["status"] == "CLOSED"
     assert state["ce"]["exit_reason"] == "BROKER_RECONCILED"
     kite.place_order.assert_not_called()
+
+
+def test_strangle_5m_candle_skips_mid_candle_sl_and_exits_at_5m_close(tmp_path):
+    """SL/target/max-loss must wait for the 5-minute candle close, not fire mid-candle."""
+    kite = MagicMock()
+    kite.instruments.return_value = [
+        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26N0324200CE", "expiry": "2099-12-31", "strike": 24200, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26N0323700PE", "expiry": "2099-12-31", "strike": 23700, "lot_size": 65},
+    ]
+    kite.ltp.side_effect = [
+        {"NFO:NIFTY26N0324200CE": {"last_price": 30.0}, "NFO:NIFTY26N0323700PE": {"last_price": 30.0}},
+        # Second LTP call only happens at 10:05:01 (after 10:04:55 mid-candle tick was skipped)
+        {"NFO:NIFTY26N0324200CE": {"last_price": 55.0}, "NFO:NIFTY26N0323700PE": {"last_price": 5.0}},
+    ]
+    state_file = tmp_path / "trades.json"
+    om = OrderManager(mode="PAPER", kite=kite)
+    desk = StrangleDesk(order_manager=om, state_file=state_file)
+
+    # 1. Enter at 10:00:02 and immediately run one mid-candle tick at 10:00:04 -> MUST NOT trigger SL/LTP poll
+    clock = {"now": datetime(2026, 11, 3, 10, 0, 2)}
+    with patch("strategy.strangle_desk.datetime") as mock_dt:
+        mock_dt.now.side_effect = lambda: clock["now"]
+        state = desk.run_session(
+            enforce_regime=False,
+            morning_filter=False,
+            skip_event_days=False,
+            ignore_holidays=True,
+            lots=1,
+            poll_seconds=0,
+            execute_once=True,
+            kite=kite,
+            use_leg_sl=True,
+            leg_sl_pct=0.50,
+        )
+    assert state["status"] == "OPEN"
+    assert state["last_pnl_eval_bar"] == "2026-11-03T10:00:00"
+    assert kite.ltp.call_count == 1  # strike discovery only; mid-candle monitoring skipped
+
+    # 2. Resume at 10:04:55 (still inside 10:00-10:05 forming bar) -> MUST STILL skip
+    clock["now"] = datetime(2026, 11, 3, 10, 4, 55)
+    with patch("strategy.strangle_desk.datetime") as mock_dt:
+        mock_dt.now.side_effect = lambda: clock["now"]
+        state = desk.run_session(
+            enforce_regime=False,
+            morning_filter=False,
+            skip_event_days=False,
+            ignore_holidays=True,
+            lots=1,
+            poll_seconds=0,
+            execute_once=True,
+            kite=kite,
+            use_leg_sl=True,
+            leg_sl_pct=0.50,
+        )
+    assert state["ce"]["status"] == "OPEN"
+    assert state["pe"]["status"] == "OPEN"
+    assert kite.ltp.call_count == 1
+
+    # 3. Poll at 10:05:01 (5m candle closed) -> MUST evaluate and trigger CE SL & PE target
+    clock["now"] = datetime(2026, 11, 3, 10, 5, 1)
+    with patch("strategy.strangle_desk.datetime") as mock_dt:
+        mock_dt.now.side_effect = lambda: clock["now"]
+        state = desk.run_session(
+            enforce_regime=False,
+            morning_filter=False,
+            skip_event_days=False,
+            ignore_holidays=True,
+            lots=1,
+            poll_seconds=0,
+            execute_once=True,
+            kite=kite,
+            use_leg_sl=True,
+            leg_sl_pct=0.50,
+        )
+    assert kite.ltp.call_count == 2
+    assert state["ce"]["status"] == "CLOSED"
+    assert state["ce"]["exit_reason"] == "STOP_LOSS"
+    assert state["pe"]["status"] == "CLOSED"
+    assert state["pe"]["exit_reason"] == "DECAY_TARGET"
+    assert state["status"] == "COMPLETED"
+
+
+def test_strangle_5m_candle_retries_immediately_when_exit_fails_or_partially_fills(tmp_path):
+    """A failed or partial leg exit at 10:05 must retry on the very next poll, not wait 5 minutes."""
+    state_file = tmp_path / "trades.json"
+    om = MagicMock()
+    om.mode = "LIVE"
+    om.product = "MIS"
+    desk = StrangleDesk(order_manager=om, state_file=state_file)
+    desk.save_state({
+        "date": "2026-11-03",
+        "status": "OPEN",
+        "mode": "LIVE",
+        "quantity": 65,
+        "last_pnl_eval_bar": "2026-11-03T10:00:00",
+        "ce": {"symbol": "NIFTY26N0324200CE", "entry_price": 30.0, "sl_price": 45.0, "target_price": 6.0, "status": "OPEN"},
+        "pe": {"symbol": "NIFTY26N0323700PE", "entry_price": 30.0, "sl_price": 45.0, "target_price": 6.0, "status": "OPEN"},
+    })
+    kite = MagicMock()
+    kite.positions.return_value = {
+        "net": [
+            {"tradingsymbol": "NIFTY26N0324200CE", "exchange": "NFO", "quantity": -65},
+            {"tradingsymbol": "NIFTY26N0323700PE", "exchange": "NFO", "quantity": -65},
+        ]
+    }
+    kite.ltp.return_value = {
+        "NFO:NIFTY26N0324200CE": {"last_price": 50.0},
+        "NFO:NIFTY26N0323700PE": {"last_price": 25.0},
+    }
+
+    # 10:05:01 exit fails -> exit_pending_retry=True; 10:05:06 (same 5m slot!) must immediately retry
+    with patch.object(desk, "_ensure_kite_session", return_value=kite), \
+         patch("strategy.strangle_desk.datetime") as mock_dt, \
+         patch.object(desk, "_safe_exit_leg", side_effect=[False, True]) as mock_exit:
+        mock_dt.now.return_value = datetime(2026, 11, 3, 10, 5, 1)
+        res1 = desk.run_session(
+            enforce_regime=False, morning_filter=False, skip_event_days=False,
+            ignore_holidays=True, lots=1, kite=kite, execute_once=True, use_leg_sl=True,
+        )
+        assert res1["exit_pending_retry"] is True
+        assert mock_exit.call_count == 1
+
+        mock_dt.now.return_value = datetime(2026, 11, 3, 10, 5, 6)
+        res2 = desk.run_session(
+            enforce_regime=False, morning_filter=False, skip_event_days=False,
+            ignore_holidays=True, lots=1, kite=kite, execute_once=True, use_leg_sl=True,
+        )
+        assert mock_exit.call_count == 2
+        assert res2["exit_pending_retry"] is False
+        assert res2["last_pnl_eval_bar"] == "2026-11-03T10:05:00"
+
+
+def test_strangle_5m_candle_cutoff_still_exits_mid_candle(tmp_path):
+    """Mandatory exit cutoff must fire mid-candle without waiting for a 5m bar boundary."""
+    state_file = tmp_path / "trades.json"
+    om = OrderManager(mode="PAPER")
+    desk = StrangleDesk(order_manager=om, state_file=state_file)
+    desk.save_state({
+        "date": "2026-11-03",
+        "status": "OPEN",
+        "mode": "PAPER",
+        "quantity": 65,
+        "last_pnl_eval_bar": "2026-11-03T15:10:00",
+        "ce": {"symbol": "NIFTY26N0324200CE", "entry_price": 30.0, "sl_price": 45.0, "target_price": 6.0, "status": "OPEN"},
+        "pe": {"symbol": "NIFTY26N0323700PE", "entry_price": 30.0, "sl_price": 45.0, "target_price": 6.0, "status": "OPEN"},
+    })
+    kite = MagicMock()
+    kite.ltp.return_value = {
+        "NFO:NIFTY26N0324200CE": {"last_price": 20.0},
+        "NFO:NIFTY26N0323700PE": {"last_price": 20.0},
+    }
+    with patch("strategy.strangle_desk.datetime") as mock_dt:
+        mock_dt.now.return_value = datetime(2026, 11, 3, 15, 11, 5)
+        res = desk.run_session(
+            enforce_regime=False, morning_filter=False, skip_event_days=False,
+            ignore_holidays=True, lots=1, kite=kite, execute_once=True, exit_time_str="15:11",
+        )
+    assert res["status"] == "COMPLETED"
+    assert res["ce"]["exit_reason"] == "TIME_EXIT"
+    assert res["pe"]["exit_reason"] == "TIME_EXIT"
+
+
+def test_run_strategy_cli_candle_interval_flag():
+    from run_strategy import run_strategy_cli
+
+    with patch("run_strategy.load_config"), \
+         patch("run_strategy.get_kite_client"), \
+         patch("run_strategy.StrangleDesk") as mock_desk_cls:
+        mock_desk = MagicMock()
+        mock_desk_cls.return_value = mock_desk
+        exit_code = run_strategy_cli(["--paper", "--candle-interval", "0", "--once"])
+        assert exit_code == 0
+        assert mock_desk.run_session.call_args.kwargs["candle_interval_minutes"] == 0
