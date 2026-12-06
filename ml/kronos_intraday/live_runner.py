@@ -33,8 +33,6 @@ from ml.kronos_intraday.formatter import format_forecast_telegram_chunks
 from ml.kronos_intraday.kite_adapter import (
     KiteClientPort,
     KiteHistoricalFeed,
-    fetch_nse_ban_symbols,
-    load_momentum_30_config,
 )
 from ml.kronos_intraday.kronos_engine import ChunkedBatchKronosSampler
 from ml.kronos_intraday.session_clock import resolve_session_window
@@ -175,20 +173,31 @@ def run_live_forecast_session(
     feed = KiteHistoricalFeed(kite, min_interval_seconds=min_request_interval)
 
     if spec.segment == "NSE":
-        m30_syms, m30_sectors = load_momentum_30_config()
-        syms = list(momentum_symbols) if momentum_symbols is not None else m30_syms
-        sectors = sector_map if sector_map is not None else m30_sectors
-        bans = ban_symbols if ban_symbols is not None else fetch_nse_ban_symbols()
         nse_insts = kite.instruments("NSE")
-        nfo_insts = kite.instruments("NFO")
-        instruments = filter_nse_universe(
-            momentum_symbols=syms,
-            nfo_instruments=nfo_insts,
-            nse_instruments=nse_insts,
-            ban_symbols=bans,
-            earnings_blackout=earnings_blackout or set(),
-            sector_map=sectors,
+        nifty_token = next(
+            (int(i["instrument_token"]) for i in nse_insts if str(i.get("tradingsymbol", "")).upper() == "NIFTY 50"),
+            NIFTY_INDEX_TOKEN,
         )
+        instruments = [
+            UniverseInstrument(
+                symbol="NIFTY 50",
+                segment="NSE",
+                underlying_contract="NSE:NIFTY 50",
+                instrument_token=nifty_token,
+                sector_or_group="INDEX",
+                execution_enabled=True,
+            )
+        ]
+        if momentum_symbols:
+            nfo_insts = kite.instruments("NFO")
+            instruments = filter_nse_universe(
+                momentum_symbols=list(momentum_symbols),
+                nfo_instruments=nfo_insts,
+                nse_instruments=nse_insts,
+                ban_symbols=ban_symbols or set(),
+                earnings_blackout=earnings_blackout or set(),
+                sector_map=sector_map or {},
+            )
         lookback_start = now - timedelta(days=38)
     else:
         mcx_insts = kite.instruments("MCX")

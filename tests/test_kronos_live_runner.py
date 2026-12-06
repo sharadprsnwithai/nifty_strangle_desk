@@ -148,10 +148,6 @@ def test_run_live_forecast_session_nse_writes_json_and_notifies_telegram(tmp_pat
         kite=fake_kite,
         now_ist=now_ist,
         notifier=notifier,
-        momentum_symbols=["TRENT"],
-        sector_map={"TRENT": "RETAIL"},
-        ban_symbols=set(),
-        earnings_blackout=set(),
         min_request_interval=0.0,
     )
     out_file = tmp_path / "kronos_forecast_nse.json"
@@ -159,9 +155,10 @@ def test_run_live_forecast_session_nse_writes_json_and_notifies_telegram(tmp_pat
     persisted = read_json_safe(out_file)
     assert persisted is not None
     assert persisted["session"] == "NSE"
-    assert len(snap.forecasts) == 2
-    assert len(notifier.messages) >= 1
+    assert [f.symbol for f in snap.forecasts] == ["NIFTY 50"]
+    assert len(notifier.messages) == 1
     assert "NIFTY 50" in notifier.messages[0]
+    assert "TRENT" not in notifier.messages[0]
 
 
 def test_run_live_forecast_session_mcx_eve_writes_json_and_notifies(tmp_path: Path):
