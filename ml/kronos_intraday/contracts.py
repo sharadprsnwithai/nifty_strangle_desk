@@ -20,6 +20,7 @@ class SessionSpec:
     pred_len: int
     k_max_range_atr: float
     exog_seq_len: int
+    k_strangle_max_atr: float = 1.25
     ttl_seconds: int = 90
     sample_count: int = 128
 
@@ -42,6 +43,7 @@ SESSION_SPECS: Dict[str, SessionSpec] = {
         lookback=512,
         pred_len=21,
         k_max_range_atr=1.6,
+        k_strangle_max_atr=1.25,
         exog_seq_len=28,
     ),
     "MCX_DAY": SessionSpec(
@@ -50,6 +52,7 @@ SESSION_SPECS: Dict[str, SessionSpec] = {
         lookback=512,
         pred_len=28,
         k_max_range_atr=1.4,
+        k_strangle_max_atr=1.20,
         exog_seq_len=32,
     ),
     "MCX_EVE": SessionSpec(
@@ -58,6 +61,7 @@ SESSION_SPECS: Dict[str, SessionSpec] = {
         lookback=512,
         pred_len=16,
         k_max_range_atr=1.8,
+        k_strangle_max_atr=1.40,
         exog_seq_len=32,
     ),
 }

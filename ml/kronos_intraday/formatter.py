@@ -16,8 +16,20 @@ def _format_header(snapshot: ForecastSnapshot) -> str:
     )
 
 
+_PLAN_TAGS = {
+    "BULLISH": "SELL_PE",
+    "BEARISH": "SELL_CE",
+    "NEUTRAL": "STRANGLE",
+}
+
+
 def _format_record_line(rec: ForecastRecord) -> str:
-    flag = "TRADE" if rec.trade_eligible else "WATCH"
+    if rec.trade_eligible:
+        flag = _PLAN_TAGS.get(rec.regime, "TRADE")
+    elif not rec.execution_enabled:
+        flag = "WATCH"
+    else:
+        flag = "NO_TRADE"
     probs = rec.probabilities
     prob_str = f"{probs.p_bull:.0%}/{probs.p_range:.0%}/{probs.p_bear:.0%}"
     anchor = f"{html.escape(rec.ref_anchor_type)}={rec.ref_anchor:.2f}"

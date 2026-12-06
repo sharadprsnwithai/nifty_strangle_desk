@@ -35,6 +35,8 @@ _BARS_PER_DAY: Dict[str, float] = {"NSE": 25.0, "MCX": 59.0}
 _TRADING_DAYS_PER_YEAR = 252.0
 _PROB_THRESHOLD_KRONOS_ONLY = 0.70
 _PROB_THRESHOLD_FUSION = 0.65
+_STRANGLE_MAX_DIR_PROB = 0.55
+_STRANGLE_MIN_RANGE_PROB = 0.45
 
 
 def _get_session_spec(session: str) -> Tuple[str, SessionSpec]:
@@ -47,9 +49,12 @@ def _get_session_spec(session: str) -> Tuple[str, SessionSpec]:
 def _classify_regime(
     range_to_atr: float,
     k_max_range_atr: float,
+    k_strangle_max_atr: float,
     p_bull: float,
+    p_range: float,
     p_bear: float,
     prob_threshold: float,
+    active_model: str,
     s0: float,
     ref_anchor: float,
 ) -> Tuple[str, List[str]]:
@@ -60,7 +65,21 @@ def _classify_regime(
         return "BULLISH", []
     if p_bear >= prob_threshold and s0 < ref_anchor:
         return "BEARISH", []
-    return "NEUTRAL", []
+
+    # Strangle-safe NEUTRAL requires balanced direction, tight ATR envelope,
+    # and strong range confidence for 3-class fusion models.
+    needs_range_prob = active_model in ("kronos_exog_lstm", "kronos_lgbm")
+    range_ok = (not needs_range_prob) or (p_range >= _STRANGLE_MIN_RANGE_PROB)
+    if (
+        range_to_atr <= k_strangle_max_atr
+        and max(p_bull, p_bear) < _STRANGLE_MAX_DIR_PROB
+        and range_ok
+    ):
+        return "NEUTRAL", []
+
+    if range_to_atr > k_strangle_max_atr:
+        return "NO_TRADE", [f"RANGE_WIDE_FOR_STRANGLE:{range_to_atr:.2f}>{k_strangle_max_atr:.2f}"]
+    return "NO_TRADE", ["UNCLEAR_DIRECTION_OR_ANCHOR"]
 
 
 def classify_and_build_record(
@@ -91,9 +110,12 @@ def classify_and_build_record(
     regime, atr_blocks = _classify_regime(
         range_to_atr=range_to_atr,
         k_max_range_atr=spec.k_max_range_atr,
+        k_strangle_max_atr=spec.k_strangle_max_atr,
         p_bull=fused.probs.p_bull,
+        p_range=fused.probs.p_range,
         p_bear=fused.probs.p_bear,
         prob_threshold=prob_threshold,
+        active_model=active_model,
         s0=prep.S0,
         ref_anchor=prep.ref_anchor,
     )
@@ -101,7 +123,7 @@ def classify_and_build_record(
 
     trade_eligible = bool(
         inst.execution_enabled
-        and regime in ("BULLISH", "BEARISH")
+        and regime in ("BULLISH", "BEARISH", "NEUTRAL")
         and not block_reasons
     )
     median_close = prep.S0 * (1.0 + raw.median_return)

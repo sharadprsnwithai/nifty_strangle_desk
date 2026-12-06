@@ -184,7 +184,7 @@ def test_classify_gating_twap_vwap_thresholds_exclusions_and_zero_atr() -> None:
     assert bear_rec.regime == "BEARISH"
     assert bear_rec.trade_eligible is True
 
-    # Anchor mismatch forces NEUTRAL even when directional probability is high
+    # Anchor mismatch forces NO_TRADE (unclear) even when directional probability is high
     mismatch_rec = classify_and_build_record(
         inst=inst,
         prep=_prepared("RELIANCE", s0=1200.0, anchor=1190.0, atr=30.0),
@@ -195,10 +195,10 @@ def test_classify_gating_twap_vwap_thresholds_exclusions_and_zero_atr() -> None:
         active_model="kronos_only",
         blackout_reasons=[],
     )
-    assert mismatch_rec.regime == "NEUTRAL"
+    assert mismatch_rec.regime == "NO_TRADE"
     assert mismatch_rec.trade_eligible is False
 
-    # 0.67 is NEUTRAL for kronos_only (0.70), BULLISH for kronos_lgbm (0.65)
+    # 0.67 is NO_TRADE for kronos_only (0.70), BULLISH for kronos_lgbm (0.65)
     borderline_bull = FusionPrediction(
         e_up_q85=0.004,
         e_up_q90=0.005,
@@ -228,9 +228,44 @@ def test_classify_gating_twap_vwap_thresholds_exclusions_and_zero_atr() -> None:
         active_model="kronos_lgbm",
         blackout_reasons=[],
     )
-    assert rec_k_only.regime == "NEUTRAL"
+    assert rec_k_only.regime == "NO_TRADE"
+    assert rec_k_only.trade_eligible is False
     assert rec_lgbm.regime == "BULLISH"
     assert rec_lgbm.trade_eligible is True
+
+    # Balanced probs + tight ATR -> NEUTRAL (eligible for Strangle); wide ATR -> NO_TRADE
+    balanced_fused = FusionPrediction(
+        e_up_q85=0.008,
+        e_up_q90=0.010,
+        e_down_q85=0.008,
+        e_down_q90=0.010,
+        predicted_rv=0.14,
+        probs=RegimeProbs(p_bull=0.35, p_range=0.35, p_bear=0.30),
+    )
+    strangle_rec = classify_and_build_record(
+        inst=inst,
+        prep=_prepared("RELIANCE", s0=1000.0, anchor=1000.0, atr=20.0),  # range=20, 1.0x ATR <= 1.25
+        raw=raw,
+        fused=balanced_fused,
+        calibrator=cal,
+        session="NSE",
+        active_model="baseline_orb_har",
+        blackout_reasons=[],
+    )
+    wide_unclear_rec = classify_and_build_record(
+        inst=inst,
+        prep=_prepared("RELIANCE", s0=1000.0, anchor=1000.0, atr=14.0),  # range=20, 1.43x ATR > 1.25
+        raw=raw,
+        fused=balanced_fused,
+        calibrator=cal,
+        session="NSE",
+        active_model="baseline_orb_har",
+        blackout_reasons=[],
+    )
+    assert strangle_rec.regime == "NEUTRAL"
+    assert strangle_rec.trade_eligible is True
+    assert wide_unclear_rec.regime == "NO_TRADE"
+    assert wide_unclear_rec.trade_eligible is False
 
     # Blackout or execution_enabled=False blocks trade eligibility while keeping regime
     blocked_inst = UniverseInstrument(
