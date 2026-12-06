@@ -207,7 +207,13 @@ class StrangleDesk:
         state["ledger_recorded"] = True
 
     @staticmethod
-    def _print_plan(strikes: Dict[str, Any], mode: str = "PAPER", exit_time_str: str = "15:15") -> None:
+    def _print_plan(
+        strikes: Dict[str, Any],
+        mode: str = "PAPER",
+        exit_time_str: str = "15:15",
+        use_leg_sl: bool = True,
+        strategy_max_loss: Optional[float] = 0.0,
+    ) -> None:
         ce_info = strikes["ce"]
         pe_info = strikes["pe"]
         print("\n" + "=" * 65)
@@ -217,7 +223,13 @@ class StrangleDesk:
         print(f"Order Sizing  : {strikes['total_lots']} lots ({strikes['total_quantity']} qty)")
         print(f"CALL Leg      : {ce_info['symbol']} @ Rs {ce_info['ltp']:.2f} | Target: Rs {ce_info['target_price']:.2f} (80% decay)")
         print(f"PUT Leg       : {pe_info['symbol']} @ Rs {pe_info['ltp']:.2f} | Target: Rs {pe_info['target_price']:.2f} (80% decay)")
-        print(f"Exit Rules    : Single-Leg SL (configurable, --leg-sl-pct) | Target: 80% decay | Cutoff: {exit_time_str} IST")
+        loss_rules = []
+        if use_leg_sl:
+            loss_rules.append("Per-leg SL")
+        if strategy_max_loss is not None and strategy_max_loss > 0:
+            loss_rules.append(f"Portfolio loss stop Rs {strategy_max_loss:,.0f}")
+        loss_rule_text = " + ".join(loss_rules) if loss_rules else "No loss stop"
+        print(f"Exit Rules    : {loss_rule_text} | Target: 80% decay | Cutoff: {exit_time_str} IST")
         print("=" * 65 + "\n")
 
     @staticmethod
@@ -1221,8 +1233,8 @@ class StrangleDesk:
         """
         Executes and monitors the 10:00 AM Short Strangle intraday session.
         Handles holiday skip, morning trend filter skip (>0.60% range), dynamic ATR strike discovery,
-        dual-leg entry, live quote polling, single-leg stop loss (50% SL / ₹10k exit on losing leg only),
-        breakeven trailing on winning leg, decay target, and 2:45 PM square-off.
+        dual-leg entry, live quote polling, optional per-leg and portfolio loss stops,
+        breakeven trailing on winning leg, decay target, and configured square-off cutoff.
         """
         if not ignore_holidays:
             is_holiday, reason = is_trading_holiday()
@@ -1419,7 +1431,13 @@ class StrangleDesk:
                     raise
 
             mode = getattr(self.order_manager, "mode", "PAPER")
-            self._print_plan(strikes, mode=mode, exit_time_str=exit_time_str)
+            self._print_plan(
+                strikes,
+                mode=mode,
+                exit_time_str=exit_time_str,
+                use_leg_sl=use_leg_sl,
+                strategy_max_loss=strategy_max_loss,
+            )
 
             if dry_run:
                 logger.info("Dry-run complete. Strike plan displayed above. No orders submitted.")
@@ -1706,12 +1724,13 @@ class StrangleDesk:
             pe_tgt = round(pe_exec_price * 0.20, 2)
 
             if self.notifier:
-                risk_cap_str = f"Max Rs {strategy_max_loss:,.0f} portfolio loss" if (strategy_max_loss is not None and strategy_max_loss > 0) else "None"
-                exit_rule_desc = (
-                    f"Single-Leg {leg_sl_pct*100:.0f}% SL | Target: 80% decay | Cutoff: {exit_time_str} IST"
-                    if use_leg_sl
-                    else f"Portfolio SL: {risk_cap_str} | Target: 80% decay (both exit) | Cutoff: {exit_time_str} IST"
-                )
+                active_loss_stops = []
+                if use_leg_sl:
+                    active_loss_stops.append(f"Per-leg {leg_sl_pct*100:.0f}% SL")
+                if strategy_max_loss is not None and strategy_max_loss > 0:
+                    active_loss_stops.append(f"Portfolio loss stop Rs {strategy_max_loss:,.0f}")
+                loss_rule_desc = " + ".join(active_loss_stops) if active_loss_stops else "No loss stop"
+                exit_rule_desc = f"{loss_rule_desc} | Target: 80% decay | Cutoff: {exit_time_str} IST"
                 entry_msg = (
                     f"🚀 <b>NIFTY 10:00 AM Strangle Opened [{mode}]</b>\n"
                     f"Expiry: <code>{strikes['expiry']}</code> | Qty: {total_qty} ({strikes['total_lots']} lots)\n"
@@ -1916,9 +1935,7 @@ class StrangleDesk:
                 return ok
 
             # 1. Evaluate strategy-level portfolio stop loss (circuit breaker)
-            if strategy_max_loss is None:
-                effective_max_loss: Optional[float] = 10000.0
-            elif strategy_max_loss <= 0:
+            if strategy_max_loss is None or strategy_max_loss <= 0:
                 effective_max_loss = None
             else:
                 effective_max_loss = strategy_max_loss
@@ -2207,7 +2224,7 @@ class StrangleDesk:
         - Skips weekends and official NSE trading holidays
         - If active trade exists for today: resumes monitoring until completion
         - At 10:00 AM IST: executes option chain scan, places dual-leg entry, and starts monitoring loop
-        - At 14:45 PM IST: closes any remaining open positions (avoids late gamma spikes)
+        - At the configured exit cutoff: closes any remaining open positions
         - Outside market hours (e.g. evening 18:33 IST): sleeps peacefully and never submits orders
         """
         mode = getattr(self.order_manager, "mode", "PAPER")

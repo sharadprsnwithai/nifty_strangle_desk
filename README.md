@@ -17,7 +17,7 @@ A production-grade algorithmic NIFTY option-selling platform connected to the Ze
       +---------------------+                 +---------------------+
       | • Dynamic ATR OTM   |                 | • 30m ORB (09:45)   |
       | • 10:00 AM Entry    |                 | • 100 OTM Naked     |
-      | • Single-Leg 70% SL |                 | • 50% SL / Trailing |
+      | • No loss stop (Compose) |                 | • 50% SL / Trailing |
       | • Roll Untested Leg |                 | • ADX & MTF RSI Gate|
       | • 15:10 EOD Exit    |                 | • 15:10 EOD Exit    |
       +---------------------+                 +---------------------+
@@ -40,7 +40,7 @@ A production-grade algorithmic NIFTY option-selling platform connected to the Ze
 ## Features
 ### 1. Desk 1: 10:00 AM NIFTY Adaptive Short Strangle Desk
 - **Dynamic ATR & OTM Strike Selection**: Uses prior-day 14-day Daily ATR to position OTM strikes at $\max(1.25\times\text{ATR}, 150)$ points (nearest 50 step), preferring non-zero LTP strikes and falling back cleanly to `PRICE` mode (`>= ₹30` OTM strikes) when needed. Automatically rolls 0-DTE expiries to next week and avoids strikes already held by the ORB desk.
-- **Single-Leg Exit, Roll & Trailing**: Exits only the breached leg on stop-loss (`--leg-sl-pct`, default `0.70` = +70%) so the surviving leg harvests theta decay. Optionally rolls the 80%-decayed untested leg to ATM (`--roll-untested`) when combined P&L is underwater.
+- **Configurable Strangle Exits**: The desk supports per-leg and portfolio loss stops, but the Compose live configuration disables all loss-triggered exits. Its 80% decay profit target and mandatory intraday square-off remain active. The optional untested-leg roll is controlled by `--roll-untested`.
 - **Execution Hardening**: Concurrent `ThreadPoolExecutor` CE/PE entry protected by `threading.RLock`, automatic NIFTY freeze-limit (`1755` qty) order slicing with partial-slice rollback protection, partial-fill exit tracking (`exit_filled_qty`) with `MARKET` escalation, atomic `.tmp` state persistence (`paper_trades_today.json` vs `trades_today.json`), and periodic 60s LIVE broker reconciliation.
 ### 2. Desk 2: NIFTY 30m ORB Directional Option Selling Desk
 - **Directional Breakout + Trend Filters**: Evaluates completed 5-minute NIFTY 50 bars after the `09:15–09:44` 30-minute ORB (`ORB High`/`ORB Low`) aligned with intraday `TWAP`, `EMA(9/21)`, `5m ADX(14)`, and multi-timeframe RSI (`5m > 15m & > 50` for bullish; inverted for bearish).
@@ -98,7 +98,7 @@ uv run python run_strategy.py --paper --lots 10 --strike-mode ATR --atr-multipli
 # Single evaluation pass
 uv run python run_strategy.py --paper --once
 # Live Production Trading via Kite Connect
-uv run python run_strategy.py --live --lots 10 --order-type LIMIT --limit-buffer-pct 0.05 --no-max-loss --single-leg-exit --leg-sl-pct 0.70 --no-trail-cost --roll-untested --entry-time 10:00 --exit-time 15:10 --no-morning-filter --max-adr14 0 --no-regime-filter --strike-mode ATR --atr-multiplier 1.25
+uv run python run_strategy.py --live --lots 10 --order-type LIMIT --limit-buffer-pct 0.05 --no-sl --no-roll-untested --entry-time 10:00 --exit-time 15:10 --no-morning-filter --max-adr14 0 --no-regime-filter --strike-mode ATR --atr-multiplier 1.25
 # Historical NIFTY Backtest CLI & 3-Year Adaptive Backtest
 uv run python run_backtest.py --days 180 --strike-mode ATR --atr-multiplier 1.25 --exit-cutoff 15:10
 uv run python scripts/backtest_nifty_3y.py
@@ -120,7 +120,7 @@ uv run python scripts/backtest_directional_orb.py --fetch-kite --use-vix --days 
 ## Docker & Container Deployment
 The platform is containerized using Docker and Docker Compose with `Asia/Kolkata` timezone pre-configured.
 ### `docker-compose.yml` Services:
-- `strangle-desk`: NIFTY Adaptive Short Strangle Desk (10 Lots Live, `10:00 -> 15:10`, `ATR 1.25`, `70%` SL, `--roll-untested`).
+- `strangle-desk`: NIFTY Adaptive Short Strangle Desk (10 Lots Live, `10:00 -> 15:10`, `ATR 1.25`, no loss-triggered exit, 80% decay target, no untested-leg roll).
 - `directional-orb-desk`: NIFTY 30m ORB Directional Option Selling Desk (10 Lots Live, `09:45` ORB, `100` OTM, `50%` SL, `15:10` EOD).
 
 ```bash

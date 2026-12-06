@@ -250,9 +250,7 @@ def run_backtest_simulation(
             bar_close_spot = float(bar["close"])
 
             # 1. 5-minute Strategy-Level Loss Check (both legs exit simultaneously if combined loss >= strategy_max_loss in legacy mode, or exit losing leg only in single-leg mode)
-            if strategy_max_loss is None:
-                effective_max_loss: Optional[float] = 10000.0
-            elif strategy_max_loss <= 0:
+            if strategy_max_loss is None or strategy_max_loss <= 0:
                 effective_max_loss = None
             else:
                 effective_max_loss = strategy_max_loss

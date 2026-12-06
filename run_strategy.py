@@ -65,7 +65,7 @@ def run_strategy_cli(args=None) -> int:
     trail_cost_default = os.getenv("STRANGLE_TRAIL_COST", "false").lower() in ("true", "1", "yes")
     parser.add_argument("--trail-cost", dest="trail_to_cost", action="store_true", default=trail_cost_default, help="Trail winning leg stop-loss to cost/breakeven after losing leg stops out (default: False)")
     parser.add_argument("--no-trail-cost", dest="trail_to_cost", action="store_false", help="Disable trailing winning leg to cost")
-    parser.add_argument("--no-sl", action="store_true", help="Disable all stop losses (disables leg SL, trail-to-cost, and portfolio max loss)")
+    parser.add_argument("--no-sl", action="store_true", help="Disable all loss-triggered exits (leg SL, trail-to-cost, portfolio max loss); profit targets and mandatory square-off remain active")
     roll_untested_default = os.getenv("STRANGLE_ROLL_UNTESTED", "true").lower() in ("true", "1", "yes")
     parser.add_argument("--roll-untested", dest="roll_untested", action="store_true", default=roll_untested_default, help="Roll untested leg to ATM on 80%% decay target when combined P&L <= 0 (default: True)")
     parser.add_argument("--no-roll-untested", dest="roll_untested", action="store_false", help="Disable rolling untested leg on decay target")
@@ -121,12 +121,16 @@ def run_strategy_cli(args=None) -> int:
         except Exception as e:
             logger.warning("Failed to initialize NiftyRegimeClassifier for StrangleDesk: %s", e)
     desk = StrangleDesk(order_manager=om, state_file=state_file_path, notifier=notifier, **desk_kwargs)
-    if parsed.strategy_max_loss <= 0:
+    if parsed.strategy_max_loss <= 0 and not parsed.use_leg_sl:
         logger.warning(
-            "PORTFOLIO MAX LOSS IS DISABLED (--max-loss 0). Only the per-leg %.0f%% stop protects "
-            "this session. Pass --max-loss 10000 to cap total loss.",
-            parsed.leg_sl_pct * 100,
+            "ALL LOSS STOPS ARE DISABLED. Open positions have no loss-triggered exit; "
+            "the 80%% decay target and %s IST square-off remain active.",
+            parsed.exit_time,
         )
+    elif parsed.strategy_max_loss <= 0:
+        logger.warning("Portfolio max loss is disabled; the per-leg %.0f%% stop remains active.", parsed.leg_sl_pct * 100)
+    elif not parsed.use_leg_sl:
+        logger.warning("Per-leg stop is disabled; portfolio max-loss trigger Rs %.0f remains active.", parsed.strategy_max_loss)
     logger.info(
         "Strangle config | mode=%s lots=%d max_loss=Rs %.0f use_leg_sl=%s trail_to_cost=%s "
         "strike_mode=%s atr_mult=%.2f morning_filter=%s (%.2f%%) exit_time=%s state_file=%s",
