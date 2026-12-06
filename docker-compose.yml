@@ -71,6 +71,13 @@ services:
     environment:
       - TZ=Asia/Kolkata
       - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-5}
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
+import run_etf_rotation
 from etf_rotation_desk import (
     DEFAULT_SECTOR_ETFS,
     EtfMomentumScore,
@@ -20,6 +22,7 @@ from etf_rotation_desk import (
     run_rotation_check,
     select_top_picks,
 )
+from notifications.telegram import TelegramNotifier
 
 _IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -102,3 +105,90 @@ def test_run_rotation_check_and_alert_actions(tmp_path: Path) -> None:
     assert "AAA" in report and "GOLDBEES" not in report
     tg = format_telegram_alert(scores, to_buy, to_exit, to_hold, due, cfg)
     assert "<b>BUY:</b> AAA" in tg and "<b>EXIT:</b> DDD" in tg
+
+
+class _FakeNotifier(TelegramNotifier):
+    def __init__(self, *, enabled: bool = True, should_succeed: bool = True) -> None:
+        super().__init__("tok" if enabled else None, "chat" if enabled else None)
+        self._should_succeed = should_succeed
+        self.messages: list[str] = []
+
+    def send_message(self, message: str) -> bool:
+        self.messages.append(message)
+        return self._should_succeed if self.enabled else False
+
+
+def test_run_once_logs_telegram_failures_and_success(tmp_path: Path) -> None:
+    cfg = RotationConfig(
+        universe=("AAA", "BBB"),
+        lookback_weeks=1,
+        rebalance_weeks=4,
+        top_n=2,
+        state_path=str(tmp_path / "state.json"),
+    )
+    feed = _FakeFeed({"AAA": [100.0, 110.0], "BBB": [100.0, 105.0]})
+    store = JsonStateStore(cfg.state_path)
+
+    disabled = _FakeNotifier(enabled=False)
+    assert run_etf_rotation._run_once(False, True, config=cfg, feed=feed, store=store, notifier=disabled) is False
+    assert disabled.messages == []
+
+    failing = _FakeNotifier(enabled=True, should_succeed=False)
+    assert run_etf_rotation._run_once(False, True, config=cfg, feed=feed, store=store, notifier=failing) is False
+    assert len(failing.messages) == 1
+
+    succeeding = _FakeNotifier(enabled=True, should_succeed=True)
+    assert run_etf_rotation._run_once(True, True, config=cfg, feed=feed, store=store, notifier=succeeding) is True
+    assert len(succeeding.messages) == 1
+    assert store.load().active_picks == ["AAA", "BBB"]
+
+
+def test_run_daemon_cycle_retries_on_exception_and_failed_delivery() -> None:
+    attempts = 0
+
+    def flaky_runner(*, apply_rebalance: bool, notify: bool) -> bool:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("Transient Yahoo timeout")
+        if attempts == 2:
+            return False
+        return True
+
+    assert (
+        run_etf_rotation._run_daemon_cycle(max_attempts=3, retry_delay_seconds=0.0, runner=flaky_runner)
+        is True
+    )
+    assert attempts == 3
+
+    assert (
+        run_etf_rotation._run_daemon_cycle(
+            max_attempts=2,
+            retry_delay_seconds=0.0,
+            runner=lambda **_: False,
+        )
+        is False
+    )
+
+
+def test_seconds_until_next_sunday_ist() -> None:
+    # Sunday Dec 6, 2026 at 19:30 IST -> 30 minutes until 20:00 IST
+    before = datetime(2026, 12, 6, 19, 30, tzinfo=run_etf_rotation.IST)
+    assert run_etf_rotation._seconds_until_next_sunday(20, now=before) == 1800.0
+
+    # Sunday Dec 6, 2026 at 20:05 IST -> 7 days minus 5 minutes
+    after = datetime(2026, 12, 6, 20, 5, tzinfo=run_etf_rotation.IST)
+    assert run_etf_rotation._seconds_until_next_sunday(20, now=after) == (7 * 86400 - 300)
+
+
+def test_main_creates_etf_rotation_log_file(tmp_path: Path) -> None:
+    log_dir = tmp_path / "logs"
+    with (
+        patch("run_etf_rotation.load_dotenv"),
+        patch("run_etf_rotation._run_once", return_value=True),
+    ):
+        rc = run_etf_rotation.main(["--log-dir", str(log_dir), "--log-level", "INFO"])
+    assert rc == 0
+    log_file = log_dir / "etf_rotation_desk.log"
+    assert log_file.exists()
+    assert "Logging configured at level INFO" in log_file.read_text(encoding="utf-8")
