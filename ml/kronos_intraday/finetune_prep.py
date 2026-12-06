@@ -78,13 +78,22 @@ def export_finetune_csv_pool(
     purge_days: int = 1,
 ) -> SplitSummary:
     """Exports purged chronological train/val/test CSVs with zero split leakage."""
+    if not pool_name or not pool_name.strip():
+        raise ValueError("pool_name must be a non-empty relative path without '..'")
+    pool_rel = Path(pool_name)
     if (
-        not pool_name
-        or not pool_name.strip()
-        or Path(pool_name).is_absolute()
-        or ".." in Path(pool_name).parts
+        pool_rel.is_absolute()
+        or bool(pool_rel.anchor)
+        or bool(pool_rel.drive)
+        or ".." in pool_rel.parts
+        or pool_name.strip() == "."
     ):
         raise ValueError("pool_name must be a non-empty relative path without '..'")
+
+    base_dir = Path(output_dir).resolve()
+    pool_dir = (base_dir / pool_rel).resolve()
+    if not pool_dir.is_relative_to(base_dir) or pool_dir == base_dir:
+        raise ValueError("pool_name must resolve to a subdirectory inside output_dir")
     if purge_days < 0:
         raise ValueError("purge_days must be >= 0")
     if not (val_start < test_start):
@@ -107,7 +116,6 @@ def export_finetune_csv_pool(
         split_parts["val"].append(df[(d_col >= val_start) & (d_col < val_end)])
         split_parts["test"].append(df[d_col >= test_start])
 
-    pool_dir = Path(output_dir) / pool_name
     split_counts: Dict[str, int] = {}
     for split_name in ("train", "val", "test"):
         split_df = _concat_split(split_parts[split_name])

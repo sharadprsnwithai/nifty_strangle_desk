@@ -200,3 +200,24 @@ def test_prepared_series_and_no_heavy_ml_imports():
     assert ps.symbol == "NIFTY 50"
     assert "torch" not in sys.modules
     assert "lightgbm" not in sys.modules
+
+
+def test_build_kronos_frame_index_without_volume_column_fills_missing_bar():
+    grid = pd.Series([datetime(2026, 12, 5, 9, 15) + timedelta(minutes=15 * i) for i in range(5)])
+    # Index feed without a "volume" column and with 1 missing bar (bar 1)
+    partial_idx = pd.DataFrame(
+        {
+            "date": [grid.iloc[0], grid.iloc[2], grid.iloc[3], grid.iloc[4]],
+            "open": [24000.0, 24020.0, 24030.0, 24040.0],
+            "high": [24010.0, 24030.0, 24040.0, 24050.0],
+            "low": [23990.0, 24010.0, 24020.0, 24030.0],
+            "close": [24005.0, 24025.0, 24035.0, 24045.0],
+        }
+    )
+    out, missing = build_kronos_frame(partial_idx, grid, is_index=True, max_missing_bars=3)
+    assert missing == 1
+    assert len(out) == 5
+    assert list(out.columns) == ["open", "high", "low", "close", "volume", "amount"]
+    assert out["close"].iloc[1] == pytest.approx(24005.0)
+    assert (out["volume"] == 0.0).all()
+    assert (out["amount"] == 0.0).all()

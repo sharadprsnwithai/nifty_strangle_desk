@@ -296,3 +296,18 @@ def test_finetune_prep_has_zero_torch_or_lightgbm_imports() -> None:
             imported_roots.add(node.module.split(".")[0])
     assert "torch" not in imported_roots
     assert "lightgbm" not in imported_roots
+
+
+@pytest.mark.parametrize("bad_pool_name", ["/escape", "C:escape", "."])
+def test_export_finetune_csv_pool_rejects_windows_path_escapes_and_dot(
+    tmp_path: Path, bad_pool_name: str
+) -> None:
+    valid_df = _sample_ohlcva([datetime(2026, 1, 2, 9, 15)])
+    with pytest.raises(ValueError, match="pool_name"):
+        export_finetune_csv_pool(
+            symbol_frames={"RELIANCE": valid_df},
+            output_dir=tmp_path,
+            pool_name=bad_pool_name,
+            val_start=date(2026, 1, 6),
+            test_start=date(2026, 1, 9),
+        )

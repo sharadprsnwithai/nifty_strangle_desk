@@ -23,7 +23,10 @@ from ml.kronos_intraday.contracts import (
 )
 from ml.kronos_intraday.data_builder import PreparedSeries
 from ml.kronos_intraday.exog_features import ExogBundle
-from ml.kronos_intraday.formatter import format_forecast_telegram_html
+from ml.kronos_intraday.formatter import (
+    format_forecast_telegram_chunks,
+    format_forecast_telegram_html,
+)
 from ml.kronos_intraday.persistence import read_json_safe
 from ml.kronos_intraday.signal_aggregator import (
     classify_and_build_record,
@@ -403,3 +406,50 @@ def test_stage_a_aggregator_formatter_cli_have_zero_torch_or_lightgbm_imports() 
                 imported_roots.add(node.module.split(".")[0])
         assert "torch" not in imported_roots, f"Unexpected torch import in {path}"
         assert "lightgbm" not in imported_roots, f"Unexpected lightgbm import in {path}"
+
+
+def test_format_forecast_telegram_chunks_splits_31_nse_symbols_under_4096() -> None:
+    symbols = [f"NSE_SYMBOL_{i:02d}_LONG_NAME" for i in range(1, 32)]
+    records = [
+        ForecastRecord(
+            symbol=sym,
+            segment="NSE",
+            underlying_contract=f"NSE:{sym}",
+            execution_enabled=True,
+            S0=1500.25 + idx,
+            ref_anchor_type="TWAP" if idx == 0 else "VWAP",
+            ref_anchor=1495.10 + idx,
+            probabilities=RegimeProbs(p_bull=0.72, p_range=0.18, p_bear=0.10),
+            median_close=1510.0 + idx,
+            L10_cal=1460.0 + idx,
+            U90_cal=1540.0 + idx,
+            predicted_rv=0.18,
+            kronos_raw=_raw_stats(s0=1500.25 + idx),
+            atr14_daily=35.5,
+            range_to_atr=1.10,
+            regime="BULLISH",
+            trade_eligible=True,
+        )
+        for idx, sym in enumerate(symbols)
+    ]
+    snap = ForecastSnapshot(
+        schema_version="2.1",
+        session="NSE",
+        generated_at_ist="2026-12-07T10:00:05+05:30",
+        ttl_seconds=90,
+        active_model="kronos_lgbm",
+        model_health="OK",
+        model_checkpoint="kronos-nse-15m",
+        sample_count=16,
+        pred_len=21,
+        seed=42,
+        forecasts=records,
+    )
+
+    chunks = format_forecast_telegram_chunks(snap)
+    assert len(chunks) >= 2
+    assert all(len(c) <= 4096 for c in chunks)
+    assert "<b>Kronos Intraday Forecast [NSE]</b>" in chunks[0]
+    joined = "\n".join(chunks)
+    for sym in symbols:
+        assert f"<b>{sym}</b>" in joined

@@ -95,7 +95,8 @@ def build_kronos_frame(
         filled_close = aligned["close"].ffill().bfill()
         for col in _OHLC_COLUMNS:
             aligned[col] = aligned[col].fillna(filled_close)
-        aligned["volume"] = aligned["volume"].fillna(0.0)
+        if not is_index and "volume" in aligned.columns:
+            aligned["volume"] = aligned["volume"].fillna(0.0)
 
     out = pd.DataFrame(index=range(len(grid)))
     for col in _OHLC_COLUMNS:
@@ -105,6 +106,10 @@ def build_kronos_frame(
         out["volume"] = 0.0
         out["amount"] = 0.0
     else:
+        if "volume" not in aligned.columns:
+            raise ValueError(
+                "DATA_INCOMPLETE: missing required 'volume' column for non-index instrument"
+            )
         vol = aligned["volume"].fillna(0.0).astype(float).to_numpy()
         typical = (out["high"].to_numpy() + out["low"].to_numpy() + out["close"].to_numpy()) / 3.0
         out["volume"] = vol
