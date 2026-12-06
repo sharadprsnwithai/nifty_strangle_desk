@@ -298,7 +298,7 @@ def test_finetune_prep_has_zero_torch_or_lightgbm_imports() -> None:
     assert "lightgbm" not in imported_roots
 
 
-@pytest.mark.parametrize("bad_pool_name", ["/escape", "C:escape", "."])
+@pytest.mark.parametrize("bad_pool_name", ["/escape", "\\escape", "C:escape", "..\\escape", "."])
 def test_export_finetune_csv_pool_rejects_windows_path_escapes_and_dot(
     tmp_path: Path, bad_pool_name: str
 ) -> None:

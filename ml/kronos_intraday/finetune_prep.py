@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from datetime import date, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Dict, List, Mapping
 from zoneinfo import ZoneInfo
 
@@ -81,11 +81,20 @@ def export_finetune_csv_pool(
     if not pool_name or not pool_name.strip():
         raise ValueError("pool_name must be a non-empty relative path without '..'")
     pool_rel = Path(pool_name)
+    pool_win = PureWindowsPath(pool_name)
+    pool_posix = PurePosixPath(pool_name)
     if (
         pool_rel.is_absolute()
         or bool(pool_rel.anchor)
         or bool(pool_rel.drive)
+        or pool_win.is_absolute()
+        or bool(pool_win.anchor)
+        or bool(pool_win.drive)
+        or pool_posix.is_absolute()
+        or bool(pool_posix.anchor)
         or ".." in pool_rel.parts
+        or ".." in pool_win.parts
+        or ".." in pool_posix.parts
         or pool_name.strip() == "."
     ):
         raise ValueError("pool_name must be a non-empty relative path without '..'")
