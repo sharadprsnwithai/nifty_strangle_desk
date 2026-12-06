@@ -77,6 +77,33 @@ services:
     entrypoint: ["python", "run_etf_rotation.py"]
     command: ["--daemon", "--hour", "20"]
 
+  kronos-forecast-desk:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: kronos-forecast
+    container_name: kronos_forecast_desk
+    image: ${DOCKER_USER:-sharadprsn}/kronos_forecast_desk:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Kolkata
+      - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-5}
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./.env:/app/.env
+    entrypoint: ["python", "scripts/run_kronos_forecast.py"]
+    command: ["--daemon", "--notify", "--engine", "auto"]
+
 
 
 

@@ -370,7 +370,9 @@ def test_formatter_escapes_html_special_characters() -> None:
     assert "<EQ>" not in msg
 
 
-def test_cli_check_window_and_dry_run_flags(caplog: pytest.LogCaptureFixture) -> None:
+def test_cli_check_window_and_dry_run_flags(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
     with caplog.at_level(logging.INFO, logger="scripts.run_kronos_forecast"):
         rc_check = kronos_cli.main(["--session", "MCX_EVE", "--check-window"])
         rc_dry = kronos_cli.main(["--session", "MCX_EVE", "--dry-run"])
@@ -386,8 +388,22 @@ def test_cli_check_window_and_dry_run_flags(caplog: pytest.LogCaptureFixture) ->
     )
     assert "Resolved MCX_EVE window" in caplog.text
 
-    with pytest.raises(SystemExit):
-        kronos_cli.main(["--session", "NSE"])
+    called: list[str] = []
+    monkeypatch.setattr(
+        kronos_cli,
+        "load_config",
+        lambda: type("_Cfg", (), {"telegram_bot_token": "tok", "telegram_chat_id": "cid"})(),
+    )
+    monkeypatch.setattr(kronos_cli, "ensure_kite_session", lambda *a, **kw: object())
+
+    def _fake_live(config, kite, notifier=None):  # type: ignore[no-untyped-def]
+        _ = (kite, notifier)
+        called.append(config.session)
+        return type("_Snap", (), {"active_model": "baseline_orb_har", "forecasts": []})()
+
+    monkeypatch.setattr(kronos_cli, "run_live_forecast_session", _fake_live)
+    assert kronos_cli.main(["--session", "NSE", "--notify"]) == 0
+    assert called == ["NSE"]
 
 
 def test_stage_a_aggregator_formatter_cli_have_zero_torch_or_lightgbm_imports() -> None:

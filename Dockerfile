@@ -62,3 +62,10 @@ CMD ["--paper", "--lots", "5", "--orb-end", "09:45", "--poll", "5", "--otm-offse
 FROM runtime AS etf-rotation
 ENTRYPOINT ["python", "run_etf_rotation.py"]
 CMD ["--daemon", "--hour", "20"]
+
+
+FROM runtime AS kronos-forecast
+COPY ml/ ./ml/
+COPY scripts/run_kronos_forecast.py ./scripts/
+ENTRYPOINT ["python", "scripts/run_kronos_forecast.py"]
+CMD ["--daemon", "--notify", "--engine", "auto"]
