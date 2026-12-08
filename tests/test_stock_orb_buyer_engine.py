@@ -1439,4 +1439,173 @@ def test_reconcile_pre_exit_long_books_realized_pnl_and_ledger_on_already_flat_o
     assert desk2.state.realized_pnl == 15000.0
 
 
+def test_resolve_pending_exit_order_books_completed_fill_and_skips_duplicate_sell_even_when_positions_fail(
+    tmp_path: Path,
+) -> None:
+    today = date(2026, 12, 8)
+    # Sub-case A: 0 fill on Poll 1 (VERIFY_ERROR), order completes before Poll 2, kite.positions() raises RuntimeError
+    kite = _FakeKite(
+        ltps={"NFO:TCS26DEC3800CE": 155.0},
+        net_positions=[{"tradingsymbol": "TCS26DEC3800CE", "quantity": 150, "average_price": 100.0}],
+        raise_positions=True,
+    )
+    cfg = StockOrbConfig(order_type="LIMIT")
+    desk, om, _ = _make_desk(tmp_path, mode="LIVE", kite=kite, config=cfg)
+    desk._last_reconcile_ts = 1e18
+    desk.state.positions["TCS"] = StockPositionState(
+        stock="TCS",
+        status="OPEN",
+        trades_today=1,
+        symbol="NFO:TCS26DEC3800CE",
+        direction="BULL",
+        lots=1,
+        lot_size=150,
+        quantity=150,
+        entry_price=100.0,
+        target_price=150.0,
+        sl_price=90.0,
+        current_ltp=145.0,
+        entry_time="09:40:00",
+    )
+
+    with (
+        patch.object(om, "sell", return_value={"order_id": "ORD_EXIT_1"}) as spy_sell1,
+        patch.object(desk, "_verify_order_fill", return_value=(False, 0, 155.0, "VERIFY_ERROR: timeout")),
+    ):
+        s1 = desk.step(kite, instruments=[], now_dt=datetime.combine(today, time(11, 0, 0)))
+
+    assert s1 == "OPEN"
+    assert spy_sell1.call_count == 1
+    assert desk.state.positions["TCS"].pending_exit_order_id == "ORD_EXIT_1"
+    assert desk.state.positions["TCS"].pending_exit_booked_qty == 0
+
+    # Before Poll 2, ORD_EXIT_1 fills completely at 152.50 on exchange; kite.positions() is STILL down!
+    kite.histories["ORD_EXIT_1"] = [
+        {"status": "COMPLETE", "filled_quantity": 150, "average_price": 152.5, "status_message": None}
+    ]
+    with patch.object(om, "sell") as spy_sell2:
+        s2 = desk.step(kite, instruments=[], now_dt=datetime.combine(today, time(11, 0, 5)))
+
+    assert s2 == "CLOSED"
+    assert spy_sell2.call_count == 0
+    tcs = desk.state.positions["TCS"]
+    assert tcs.status == "CLOSED"
+    assert tcs.quantity == 0
+    assert tcs.exit_price == pytest.approx(152.5)
+    assert tcs.realized_pnl == pytest.approx(7875.0)  # (152.5 - 100.0) * 150
+    assert tcs.pending_exit_order_id is None
+    assert tcs.pending_exit_booked_qty == 0
+    assert (tmp_path / "stop_diagnostics.jsonl").exists()
+    assert (tmp_path / "trade_ledger.csv").exists()
+
+    # Sub-case B: Partial fill (200/500) on Poll 1 + TIMEOUT_CANCEL_FAILED, then full 500 completes before Poll 2
+    d2_dir = tmp_path / "d2"
+    kite2 = _FakeKite(
+        ltps={"NFO:WIPRO26DEC500CE": 155.0},
+        net_positions=[{"tradingsymbol": "WIPRO26DEC500CE", "quantity": 500, "average_price": 100.0}],
+    )
+    desk2, om2, _ = _make_desk(d2_dir, mode="LIVE", kite=kite2, config=cfg)
+    desk2._last_reconcile_ts = 1e18
+    desk2.state.positions["WIPRO"] = StockPositionState(
+        stock="WIPRO",
+        status="OPEN",
+        trades_today=1,
+        symbol="NFO:WIPRO26DEC500CE",
+        direction="BULL",
+        lots=1,
+        lot_size=500,
+        quantity=500,
+        entry_price=100.0,
+        target_price=150.0,
+        sl_price=90.0,
+        current_ltp=145.0,
+        entry_time="09:40:00",
+    )
+
+    with (
+        patch.object(om2, "sell", return_value={"order_id": "ORD_EXIT_PART"}) as spy_part1,
+        patch.object(desk2, "_verify_order_fill", return_value=(False, 200, 151.0, "TIMEOUT_CANCEL_FAILED")),
+    ):
+        sp1 = desk2.step(kite2, instruments=[], now_dt=datetime.combine(today, time(11, 5, 0)))
+
+    assert sp1 == "OPEN"
+    assert spy_part1.call_count == 1
+    wipro = desk2.state.positions["WIPRO"]
+    assert wipro.quantity == 300
+    assert wipro.realized_pnl == pytest.approx(10200.0)
+    assert wipro.pending_exit_order_id == "ORD_EXIT_PART"
+    assert wipro.pending_exit_booked_qty == 200
+
+    # Exchange completes all 500 @ 152.0 before Poll 2 while kite.positions() throws RuntimeError
+    kite2.raise_positions = True
+    kite2.histories["ORD_EXIT_PART"] = [
+        {"status": "COMPLETE", "filled_quantity": 500, "average_price": 152.0, "status_message": None}
+    ]
+    with patch.object(om2, "sell") as spy_part2:
+        sp2 = desk2.step(kite2, instruments=[], now_dt=datetime.combine(today, time(11, 5, 5)))
+
+    assert sp2 == "CLOSED"
+    assert spy_part2.call_count == 0
+    assert wipro.status == "CLOSED"
+    assert wipro.quantity == 0
+    assert wipro.exit_price == pytest.approx(152.0)
+    assert wipro.realized_pnl == pytest.approx(25800.0)  # 10200 + (152 - 100)*300
+    assert wipro.pending_exit_order_id is None
+    assert wipro.pending_exit_booked_qty == 0
+
+    # Sub-case C: reconcile_positions clears pending_exit_order_id and pending_exit_booked_qty on BROKER_RECONCILED
+    d3_dir = tmp_path / "d3"
+    kite3 = _FakeKite(net_positions=[])
+    desk3, _, _ = _make_desk(d3_dir, mode="LIVE", kite=kite3, config=cfg)
+    desk3.state.positions["INFY"] = StockPositionState(
+        stock="INFY",
+        status="OPEN",
+        trades_today=1,
+        symbol="NFO:INFY26DEC1500CE",
+        quantity=300,
+        entry_price=100.0,
+        current_ltp=110.0,
+        pending_exit_order_id="ORD_STALE",
+        pending_exit_booked_qty=100,
+    )
+    desk3.reconcile_positions(kite3, now_dt=datetime.combine(today, time(11, 10, 0)))
+    infy = desk3.state.positions["INFY"]
+    assert infy.status == "CLOSED"
+    assert infy.pending_exit_order_id is None
+    assert infy.pending_exit_booked_qty == 0
+
+
+def test_recover_exit_slice_fills_caps_closed_qty_down_when_broker_still_holds_long(tmp_path: Path) -> None:
+    kite = _FakeKite(
+        net_positions=[{"tradingsymbol": "INFY26DEC1500CE", "quantity": 250, "average_price": 100.0}]
+    )
+    desk, _, _ = _make_desk(tmp_path, mode="LIVE", kite=kite)
+
+    with patch.object(desk, "_verify_order_fill", return_value=(True, 150, 120.0, "COMPLETE")):
+        fq, avg_px = desk._recover_exit_slice_fills(
+            kite=kite,
+            symbol="NFO:INFY26DEC1500CE",
+            initial_open_qty=300,
+            order_ids=["ORD_S1"],
+            fallback_ltp=140.0,
+        )
+
+    assert fq == 50  # Capped down from 150 to (300 - 250) = 50!
+    assert avg_px == pytest.approx(120.0)
+
+    # When broker still holds full 300 long -> confirmed_closed == 0
+    kite.net_positions = [{"tradingsymbol": "INFY26DEC1500CE", "quantity": 300, "average_price": 100.0}]
+    with patch.object(desk, "_verify_order_fill", return_value=(True, 150, 120.0, "COMPLETE")):
+        fq_zero, avg_zero = desk._recover_exit_slice_fills(
+            kite=kite,
+            symbol="NFO:INFY26DEC1500CE",
+            initial_open_qty=300,
+            order_ids=["ORD_S1"],
+            fallback_ltp=140.0,
+        )
+    assert fq_zero == 0
+    assert avg_zero == pytest.approx(140.0)
+
+
+
 

@@ -87,6 +87,7 @@ class StockOrderPort(Protocol):
         min_buffer_rs: float = 0.0,
         product: Optional[str] = None,
         tick_size: float = 0.05,
+        rollback_on_slice_error: bool = True,
     ) -> Dict[str, Any]:
         """Place a long option exit order."""
         ...

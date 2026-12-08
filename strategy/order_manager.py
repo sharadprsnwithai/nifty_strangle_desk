@@ -115,6 +115,7 @@ class OrderManager:
         min_buffer_rs: float = 0.0,
         product: Optional[str] = None,
         tick_size: float = 0.05,
+        rollback_on_slice_error: bool = True,
     ) -> Dict[str, Any]:
         """
         Sells an option leg (entry).
@@ -200,18 +201,38 @@ class OrderManager:
             return res
         except Exception as e:
             if order_ids:
-                logger.error("[LIVE] Partial freeze-slice failure on SELL %s (%d/%d slices placed). Rolling back %s...", symbol, len(order_ids), len(slices), order_ids)
-                for placed_oid in order_ids:
-                    try:
-                        self.cancel_order(placed_oid)
-                        st = self.get_order_status(placed_oid)
-                        filled = int(st.get("filled_quantity") or 0)
-                        if filled > 0:
-                            logger.warning("[LIVE] Slice %s filled %d qty before slice failure. Squaring off via MARKET...", placed_oid, filled)
-                            self.buy_to_cover(symbol, filled, price, reason="ABORT_SLICE_ROLLBACK", order_type="MARKET", product=product or self.product)
-                    except Exception as rb_err:
-                        logger.error("[LIVE] Rollback failed for slice %s: %s", placed_oid, rb_err)
-                e.placed_order_ids = list(order_ids)
+                if not rollback_on_slice_error:
+                    logger.error(
+                        "[LIVE] Partial freeze-slice failure on exit SELL %s (%d/%d slices placed). Cancelling working slices %s...",
+                        symbol, len(order_ids), len(slices), order_ids,
+                    )
+                    for placed_oid in order_ids:
+                        try:
+                            self.cancel_order(placed_oid)
+                        except Exception as c_err:
+                            logger.warning("[LIVE] Failed to cancel slice order %s during exit SELL rollback: %s", placed_oid, c_err)
+                    e.placed_order_ids = list(order_ids)
+                else:
+                    logger.error(
+                        "[LIVE] Partial freeze-slice failure on SELL %s (%d/%d slices placed). Rolling back %s...",
+                        symbol, len(order_ids), len(slices), order_ids,
+                    )
+                    unrolled_ids = []
+                    for placed_oid in order_ids:
+                        rolled_back = False
+                        try:
+                            self.cancel_order(placed_oid)
+                            st = self.get_order_status(placed_oid)
+                            filled = int(st.get("filled_quantity") or 0)
+                            if filled > 0:
+                                logger.warning("[LIVE] Slice %s filled %d qty before slice failure. Squaring off via MARKET...", placed_oid, filled)
+                                self.buy_to_cover(symbol, filled, price, reason="ABORT_SLICE_ROLLBACK", order_type="MARKET", product=product or self.product)
+                                rolled_back = True
+                        except Exception as rb_err:
+                            logger.error("[LIVE] Rollback failed for slice %s: %s", placed_oid, rb_err)
+                        if not rolled_back:
+                            unrolled_ids.append(placed_oid)
+                    e.placed_order_ids = unrolled_ids
             logger.exception("[LIVE] Failed to place SELL order for %s (qty: %d, type: %s): %s", symbol, quantity, order_type_norm, e)
             raise
 

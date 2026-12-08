@@ -281,8 +281,16 @@ class StockOrbBuyerDesk:
         if pos.lot_size > 0:
             set_order_lot_size(self.order_manager, pos.lot_size)
 
-        if not resolve_pending_exit_order(self.order_manager, self.mode, pos, self.save_state):
+        fallback_px = float(ltp_hint if (ltp_hint is not None and ltp_hint > 0) else (pos.current_ltp or entry_px))
+        if not resolve_pending_exit_order(
+            self.order_manager, self.state, self.state_file.parent, self.mode, pos,
+            symbol, entry_px, fallback_px, reason, ref_dt,
+            save_fn=self.save_state, notify_fn=self._notify,
+        ):
             return False
+        if pos.status == "CLOSED" or int(pos.quantity or 0) <= 0:
+            return True
+        qty = int(pos.quantity)
 
         already_flat, effective_qty = reconcile_pre_exit_long(
             kite if self.mode == "LIVE" else None, symbol, qty, label=f"STOCK-ORB-{self.mode}",

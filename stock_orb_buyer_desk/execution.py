@@ -123,6 +123,7 @@ def reset_position_to_idle(pos: StockPositionState) -> None:
     pos.current_ltp = 0.0
     pos.exit_pending_reason = None
     pos.pending_exit_order_id = None
+    pos.pending_exit_booked_qty = 0
     clear_pending_fields(pos)
 
 
@@ -266,11 +267,20 @@ def cancel_unconfirmed_pending_order(order_manager: StockOrderPort, order_id: st
 
 def resolve_pending_exit_order(
     order_manager: StockOrderPort,
+    state: StockOrbDeskState,
+    state_dir: Path,
     mode: str,
     pos: StockPositionState,
+    symbol: str,
+    entry_px: float,
+    fallback_px: float,
+    reason: str,
+    ref_dt: datetime,
+    *,
     save_fn: Callable[[], None],
+    notify_fn: Callable[[str], None],
 ) -> bool:
-    """Confirm any prior unresolved LIVE exit order is terminal/cancelled before retrying exit."""
+    """Confirm prior unresolved LIVE exit order(s) terminal, book cumulative unbooked fills, and clear pending state."""
     if mode != "LIVE" or not pos.pending_exit_order_id:
         return True
     order_ids = [oid.strip() for oid in pos.pending_exit_order_id.split(",") if oid.strip()]
@@ -282,8 +292,42 @@ def resolve_pending_exit_order(
                 pos.symbol or pos.stock,
             )
             return False
-    pos.pending_exit_order_id = None
-    save_fn()
+
+    cumulative_filled = 0
+    weighted_val = 0.0
+    for oid in order_ids:
+        try:
+            st = order_manager.get_order_status(oid) or {}
+        except Exception as exc:
+            if is_token_error(exc):
+                raise
+            logger.warning("[STOCK-ORB-LIVE] Could not inspect terminal exit order %s: %s", oid, exc)
+            return False
+        if str(st.get("status", "")).upper() == "ERROR":
+            logger.warning("[STOCK-ORB-LIVE] Exit order %s status returned ERROR; deferring retry.", oid)
+            return False
+        fq = int(st.get("filled_quantity") or 0)
+        ap = float(st.get("average_price") or 0.0)
+        if fq > 0:
+            cumulative_filled += fq
+            weighted_val += fq * (ap if ap > 0 else fallback_px)
+
+    already_booked = max(0, int(pos.pending_exit_booked_qty or 0))
+    open_qty = max(0, int(pos.quantity or 0))
+    new_filled = max(0, min(open_qty, cumulative_filled - already_booked))
+    if new_filled > 0:
+        avg_px = round(weighted_val / cumulative_filled, 2) if (cumulative_filled > 0 and weighted_val > 0) else fallback_px
+        rem_after = max(0, open_qty - new_filled)
+        finalize_exit(
+            state, state_dir, mode, pos, symbol,
+            new_filled, rem_after, avg_px, entry_px, reason, ref_dt,
+            save_fn=save_fn, notify_fn=notify_fn,
+        )
+
+    if pos.pending_exit_order_id is not None or pos.pending_exit_booked_qty != 0:
+        pos.pending_exit_order_id = None
+        pos.pending_exit_booked_qty = 0
+        save_fn()
     return True
 
 
@@ -308,7 +352,8 @@ def apply_pre_exit_reconciliation(
     ref_px = float(ltp_hint if (ltp_hint is not None and ltp_hint > 0) else (pos.current_ltp or entry_px))
     if already_flat:
         flat_pnl = round((ref_px - entry_px) * expected_qty, 2) if (entry_px > 0 and expected_qty > 0) else 0.0
-        pos.status, pos.quantity, pos.exit_pending_reason, pos.pending_exit_order_id = "CLOSED", 0, None, None
+        pos.status, pos.quantity, pos.exit_pending_reason = "CLOSED", 0, None
+        pos.pending_exit_order_id, pos.pending_exit_booked_qty = None, 0
         pos.exit_price, pos.exit_time = ref_px, ref_dt.strftime("%H:%M:%S")
         pos.exit_reason = f"{reason}_BROKER_ALREADY_FLAT"
         pos.realized_pnl = round(pos.realized_pnl + flat_pnl, 2)
@@ -378,19 +423,27 @@ def recover_exit_slice_fills(
         if ok and q > 0:
             weighted_px += px * q
             filled_qty += q
+    order_avg_px = (weighted_px / filled_qty) if (filled_qty > 0 and weighted_px > 0) else fallback_ltp
     if mode == "LIVE":
+        broker_ok = True
         try:
             remaining_long, _ = get_broker_net_long(kite, symbol)
         except Exception as exc:
             if is_token_error(exc):
                 raise
+            broker_ok = False
             remaining_long = max(0, initial_open_qty - filled_qty)
-        confirmed_closed = max(0, initial_open_qty - remaining_long)
-        if confirmed_closed > filled_qty:
-            weighted_px += (confirmed_closed - filled_qty) * fallback_ltp
-            filled_qty = confirmed_closed
-    avg_px = (weighted_px / filled_qty) if (filled_qty > 0 and weighted_px > 0) else fallback_ltp
-    return min(initial_open_qty, filled_qty), avg_px
+        if broker_ok:
+            confirmed_closed = max(0, initial_open_qty - remaining_long)
+            if confirmed_closed > filled_qty:
+                weighted_px += (confirmed_closed - filled_qty) * fallback_ltp
+                filled_qty = confirmed_closed
+                order_avg_px = (weighted_px / filled_qty) if (filled_qty > 0 and weighted_px > 0) else fallback_ltp
+            elif confirmed_closed < filled_qty:
+                filled_qty = confirmed_closed
+                if filled_qty <= 0:
+                    order_avg_px = fallback_ltp
+    return min(initial_open_qty, filled_qty), order_avg_px
 
 
 def reconcile_rem_before_escalation(
@@ -507,34 +560,44 @@ def attempt_sell_leg(
         res = order_manager.sell(
             symbol=symbol, quantity=leg_qty, price=exit_ref_px,
             order_type=leg_order_type, buffer_pct=eff_buf, tick_size=pos.tick_size or 0.05,
+            rollback_on_slice_error=False,
         )
         primary_id = str(res.get("order_id") or "")
-        if mode == "LIVE" and primary_id and not primary_id.startswith("PAPER_"):
+        track_live = mode == "LIVE" and bool(primary_id) and not primary_id.startswith("PAPER_")
+        if track_live:
             pos.pending_exit_order_id = primary_id
+            pos.pending_exit_booked_qty = 0
             save_fn()
         ok, fq, fpx, verify_msg = verify_fn(primary_id, exit_ref_px, leg_qty, 15)
         is_terminal = verify_msg.strip().upper() in ("COMPLETE", "PAPER_OK") or is_exit_confirmed_terminal(verify_msg)
+        if ok and fq > 0:
+            booked_q, booked_px = min(leg_qty, fq), fpx
+        elif verify_msg == "TIMEOUT_CANCEL_FAILED":
+            booked_q, booked_px = min(leg_qty, fq), (fpx if fq > 0 else exit_ref_px)
+        else:
+            ids = [primary_id] if primary_id else []
+            booked_q, booked_px = recover_fn(kite, symbol, leg_qty, ids, exit_ref_px)
+
         if is_terminal and pos.pending_exit_order_id is not None:
             pos.pending_exit_order_id = None
+            pos.pending_exit_booked_qty = 0
             save_fn()
-        if ok and fq > 0:
-            return min(leg_qty, fq), fpx, verify_msg
-        if verify_msg == "TIMEOUT_CANCEL_FAILED":
-            return min(leg_qty, fq), (fpx if fq > 0 else exit_ref_px), verify_msg
-        ids = [primary_id] if primary_id else []
-        rec_q, rec_px = recover_fn(kite, symbol, leg_qty, ids, exit_ref_px)
-        return rec_q, rec_px, verify_msg
+        elif not is_terminal and track_live:
+            pos.pending_exit_booked_qty = booked_q
+            save_fn()
+        return booked_q, booked_px, verify_msg
     except Exception as exc:
         if is_token_error(exc):
             raise
         logger.error("[%s] Exit order failure for %s (%s): %s", mode, symbol, leg_reason, exc)
         placed_ids = [str(x) for x in (getattr(exc, "placed_order_ids", None) or []) if x]
-        if mode == "LIVE" and placed_ids:
-            unresolved = [oid for oid in placed_ids if not cancel_unconfirmed_pending_order(order_manager, oid)]
-            if unresolved:
-                pos.pending_exit_order_id = ",".join(unresolved)
-                save_fn()
         rec_q, rec_px = recover_fn(kite, symbol, leg_qty, placed_ids, exit_ref_px)
+        if mode == "LIVE" and placed_ids:
+            any_unresolved = any(not cancel_unconfirmed_pending_order(order_manager, oid) for oid in placed_ids)
+            if any_unresolved:
+                pos.pending_exit_order_id = ",".join(placed_ids)
+                pos.pending_exit_booked_qty = rec_q
+                save_fn()
         return rec_q, rec_px, f"ERROR: {exc}"
 
 
@@ -602,7 +665,8 @@ def finalize_exit(
         return False
 
     total_trade_pnl = round(pos.realized_pnl + slice_pnl, 2)
-    pos.status, pos.quantity, pos.exit_pending_reason, pos.pending_exit_order_id = "CLOSED", 0, None, None
+    pos.status, pos.quantity, pos.exit_pending_reason = "CLOSED", 0, None
+    pos.pending_exit_order_id, pos.pending_exit_booked_qty = None, 0
     pos.exit_price, pos.exit_time, pos.exit_reason = avg_fill_px, ref_dt.strftime("%H:%M:%S"), reason
     pos.realized_pnl = total_trade_pnl
     state.realized_pnl = round(state.realized_pnl + slice_pnl, 2)
@@ -741,6 +805,7 @@ def reconcile_live_positions(
         exit_px = float(pos.current_ltp or 0.0) or entry_px
         pnl = round((exit_px - entry_px) * open_qty, 2) if (entry_px > 0 and open_qty > 0) else 0.0
         pos.status, pos.quantity, pos.exit_pending_reason = "CLOSED", 0, None
+        pos.pending_exit_order_id, pos.pending_exit_booked_qty = None, 0
         pos.exit_price, pos.exit_time, pos.exit_reason = exit_px, ref_dt.strftime("%H:%M:%S"), "BROKER_RECONCILED"
         pos.realized_pnl = round(pos.realized_pnl + pnl, 2)
         state.realized_pnl = round(state.realized_pnl + pnl, 2)
