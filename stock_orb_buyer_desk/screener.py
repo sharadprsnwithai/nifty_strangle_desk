@@ -6,7 +6,6 @@ import json
 import logging
 import math
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from collections import defaultdict
@@ -341,11 +340,20 @@ class HighBetaScreener:
         self.offline = offline
         self.benchmark_token = benchmark_token
 
-    def _load_existing_overrides(self) -> Tuple[List[str], List[str]]:
+    def _load_persisted_snapshot(self) -> Optional[UniverseSnapshot]:
         raw = self._store.load()
         if not isinstance(raw, dict):
+            return None
+        try:
+            return UniverseSnapshot.from_dict(raw)
+        except (TypeError, ValueError, KeyError) as exc:
+            logger.warning("Ignoring schema-invalid universe snapshot at %s: %s", self.universe_file, exc)
+            return None
+
+    def _load_existing_overrides(self) -> Tuple[List[str], List[str]]:
+        snap = self._load_persisted_snapshot()
+        if snap is None:
             return [], []
-        snap = UniverseSnapshot.from_dict(raw)
         return _dedupe_symbols(snap.pinned), _dedupe_symbols(snap.excluded)
 
     def _is_snapshot_fresh(self, snap: UniverseSnapshot, ref_now: datetime) -> bool:
@@ -373,11 +381,9 @@ class HighBetaScreener:
         """Return cached universe if present, non-empty, and fresh; otherwise refresh and persist."""
         ref_now = _resolve_now_ist(now_dt)
         if not force_refresh:
-            raw = self._store.load()
-            if isinstance(raw, dict):
-                snap = UniverseSnapshot.from_dict(raw)
-                if self._is_snapshot_fresh(snap, ref_now):
-                    return snap
+            snap = self._load_persisted_snapshot()
+            if snap is not None and self._is_snapshot_fresh(snap, ref_now):
+                return snap
         return self.refresh(
             kite,
             nfo_instruments=nfo_instruments,

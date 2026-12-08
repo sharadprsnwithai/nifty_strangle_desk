@@ -483,3 +483,52 @@ def test_screener_empty_cache_corrupt_cache_kite_data_error_and_pacing(tmp_path:
         screener_fast.refresh(kite_bad_bench, now_dt=datetime(2026, 12, 8, 9, 10, tzinfo=_IST))
     assert json.loads(uni_file.read_text(encoding="utf-8"))["stocks"][0]["symbol"] == "INFY"
 
+
+def test_screener_handles_schema_invalid_cache_json_gracefully(tmp_path: Path) -> None:
+    dates = _trading_dates(70)
+    rng = np.random.default_rng(37)
+    bench_rets = rng.normal(0.0002, 0.01, size=len(dates) - 1)
+
+    nfo = _make_nfo_chain("INFY", 1800.0)
+    nse: List[Dict[str, Any]] = [
+        {"tradingsymbol": "INFY", "instrument_type": "EQ", "segment": "NSE", "instrument_token": 501},
+    ]
+    bars: Dict[int, Any] = {
+        256265: _build_bars_from_returns(dates, bench_rets, 24000.0, 5000 * 1e7),
+        501: _build_bars_from_returns(dates, 1.30 * bench_rets, 1800.0, 300.0 * 1e7),
+    }
+    kite = _FakeKite(bars, nfo, nse)
+    uni_file = tmp_path / "schema_invalid.json"
+
+    # Valid JSON, invalid field value ("top_n": "bad", "beta": "N/A")
+    uni_file.write_text(
+        json.dumps(
+            {
+                "updated_at": "2026-12-08T08:00:00+05:30",
+                "top_n": "bad",
+                "stocks": [{"symbol": "INFY", "beta": "N/A"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    screener = HighBetaScreener(
+        config=StockOrbConfig(top_n=5),
+        universe_file=uni_file,
+        request_delay_sec=0.0,
+    )
+
+    # Both load_or_refresh and force refresh recover cleanly instead of raising ValueError/TypeError
+    snap = screener.load_or_refresh(kite, now_dt=datetime(2026, 12, 8, 9, 0, tzinfo=_IST))
+    assert [s.symbol for s in snap.stocks] == ["INFY"]
+
+    # Also verify force_refresh=True recovers when cache has schema-invalid dict values
+    uni_file.write_text(
+        json.dumps({"updated_at": 12345, "stocks": [{"symbol": "INFY", "nse_token": "not-an-int"}]}),
+        encoding="utf-8",
+    )
+    snap_forced = screener.load_or_refresh(kite, force_refresh=True, now_dt=datetime(2026, 12, 8, 9, 5, tzinfo=_IST))
+    assert [s.symbol for s in snap_forced.stocks] == ["INFY"]
+    assert snap_forced.pinned == []
+    assert snap_forced.excluded == []
+
+
