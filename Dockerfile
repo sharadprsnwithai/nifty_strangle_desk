@@ -41,8 +41,9 @@ COPY config.py main.py run_strategy.py run_etf_rotation.py ./
 COPY etf_rotation_desk/ ./etf_rotation_desk/
 COPY kite/ ./kite/
 COPY notifications/ ./notifications/
+COPY stock_orb_buyer_desk/ ./stock_orb_buyer_desk/
 COPY strategy/ ./strategy/
-COPY scripts/run_directional_orb_desk.py scripts/run_orb_option_seller_desk.py ./scripts/
+COPY scripts/run_directional_orb_desk.py scripts/run_orb_option_seller_desk.py scripts/run_stock_orb_buyer_desk.py ./scripts/
 
 RUN mkdir -p /app/data /app/logs
 
@@ -67,6 +68,11 @@ CMD ["--daemon", "--hour", "20"]
 FROM runtime AS orb-option-seller
 ENTRYPOINT ["python", "scripts/run_orb_option_seller_desk.py"]
 CMD ["--paper", "--lots", "10", "--poll", "5", "--entry-cutoff", "15:00", "--exit-time", "15:10", "--min-adx", "20"]
+
+
+FROM runtime AS stock-orb-buyer
+ENTRYPOINT ["python", "scripts/run_stock_orb_buyer_desk.py"]
+CMD ["--paper", "--lots", "1", "--max-concurrent", "5", "--target-pct", "0.50", "--sl-pct", "0.10", "--poll", "5", "--candle-buffer", "5", "--entry-cutoff", "15:00", "--exit-time", "15:10", "--min-adx", "20"]
 
 FROM runtime AS kronos-forecast
 COPY ml/ ./ml/

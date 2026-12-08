@@ -58,6 +58,34 @@ services:
     # Live Production (10 Lots, 09:20-09:30 Range Break + Single Reversal, TWAP/EMA/ADX/MTF-RSI, 5s candle buffer, 30k daily max loss, 15:10 square-off):
     command: ["--live", "--lots", "10", "--poll", "5", "--candle-buffer", "5", "--entry-cutoff", "15:00", "--exit-time", "15:10", "--min-adx", "20", "--max-loss", "30000"]
 
+  stock-orb-buyer-desk:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: stock-orb-buyer
+    container_name: stock_orb_buyer_desk
+    image: ${DOCKER_USER:-sharadprsn}/stock_orb_buyer_desk:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Kolkata
+      - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-5}
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./.env:/app/.env
+    entrypoint: ["python", "scripts/run_stock_orb_buyer_desk.py"]
+    # Paper Validation Default (Top 20 High-Beta Liquid F&O Stocks, 09:20-09:30 ORB -> 4-ITM Option Buy, +50% Target / -10% SL, max 5 concurrent, 15:10 square-off):
+    command: ["--paper", "--lots", "1", "--max-concurrent", "5", "--target-pct", "0.50", "--sl-pct", "0.10", "--poll", "5", "--candle-buffer", "5", "--entry-cutoff", "15:00", "--exit-time", "15:10", "--min-adx", "20"]
+
   etf-rotation-desk:
     build:
       context: .
