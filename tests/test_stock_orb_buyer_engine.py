@@ -1311,3 +1311,132 @@ def test_exit_pending_sl_keeps_market_exit_even_if_quote_bounces_above_target(tm
     assert desk.state.positions["TRENT"].exit_reason == "SL_10_PCT"
 
 
+def test_unresolved_exit_order_is_persisted_and_blocks_duplicate_sell_on_next_poll_until_terminal(
+    tmp_path: Path,
+) -> None:
+    today = date(2026, 12, 8)
+    kite = _FakeKite(
+        ltps={"NFO:TCS26DEC3800CE": 155.0},
+        net_positions=[{"tradingsymbol": "TCS26DEC3800CE", "quantity": 150, "average_price": 100.0}],
+    )
+    kite.histories["ORD_EXIT_STUCK"] = [
+        {"status": "OPEN", "filled_quantity": 0, "average_price": 0.0, "status_message": None}
+    ]
+    cfg = StockOrbConfig(order_type="LIMIT")
+    desk, om, _ = _make_desk(tmp_path, mode="LIVE", kite=kite, config=cfg)
+    desk._last_reconcile_ts = 1e18
+    desk.state.positions["TCS"] = StockPositionState(
+        stock="TCS",
+        status="OPEN",
+        trades_today=1,
+        symbol="NFO:TCS26DEC3800CE",
+        lots=1,
+        lot_size=150,
+        quantity=150,
+        entry_price=100.0,
+        target_price=150.0,
+        sl_price=90.0,
+        current_ltp=145.0,
+    )
+
+    # Poll 1: Exit order ORD_EXIT_STUCK times out and cancel fails -> non-terminal!
+    with (
+        patch.object(om, "sell", return_value={"order_id": "ORD_EXIT_STUCK"}) as spy_sell,
+        patch.object(desk, "_verify_order_fill", return_value=(False, 0, 155.0, "TIMEOUT_CANCEL_FAILED")),
+        patch.object(om, "cancel_order", return_value=False),
+    ):
+        s1 = desk.step(kite, instruments=[], now_dt=datetime.combine(today, time(11, 0, 0)))
+        assert s1 == "OPEN"
+        assert spy_sell.call_count == 1
+        assert desk.state.positions["TCS"].pending_exit_order_id == "ORD_EXIT_STUCK"
+
+        # Poll 2 (5s later): ORD_EXIT_STUCK is still OPEN and cancel still fails -> MUST NOT place a 2nd sell!
+        s2 = desk.step(kite, instruments=[], now_dt=datetime.combine(today, time(11, 0, 5)))
+        assert s2 == "OPEN"
+        assert spy_sell.call_count == 1
+
+    # Poll 3: Cancel now succeeds (prior order confirmed cancelled) -> safely places replacement sell order!
+    with (
+        patch.object(om, "sell", return_value={"order_id": "ORD_EXIT_RETRY"}) as spy_sell_retry,
+        patch.object(desk, "_verify_order_fill", return_value=(True, 150, 155.0, "COMPLETE")),
+    ):
+        s3 = desk.step(kite, instruments=[], now_dt=datetime.combine(today, time(11, 0, 10)))
+
+    assert s3 == "CLOSED"
+    assert "ORD_EXIT_STUCK" in kite.cancelled
+    assert spy_sell_retry.call_count == 1
+    assert desk.state.positions["TCS"].pending_exit_order_id is None
+
+
+def test_reconcile_pre_exit_long_books_realized_pnl_and_ledger_on_already_flat_or_partial_broker_qty(
+    tmp_path: Path,
+) -> None:
+    today = date(2026, 12, 8)
+    # 1. Already flat at broker when SL hits -> books loss into pos.realized_pnl, state.realized_pnl, and ledger
+    kite = _FakeKite(
+        ltps={"NFO:DLF26DEC800CE": 80.0},
+        net_positions=[],
+    )
+    cfg = StockOrbConfig(max_loss_rs=15000.0)
+    desk, _, _ = _make_desk(tmp_path, mode="LIVE", kite=kite, config=cfg)
+    desk._last_reconcile_ts = 1e18
+    desk.state.positions["DLF"] = StockPositionState(
+        stock="DLF",
+        status="OPEN",
+        trades_today=1,
+        symbol="NFO:DLF26DEC800CE",
+        direction="BULL",
+        lots=1,
+        lot_size=825,
+        quantity=825,
+        entry_price=100.0,
+        target_price=150.0,
+        sl_price=90.0,
+        current_ltp=95.0,
+        entry_time="09:40:00",
+    )
+
+    s1 = desk.step(kite, instruments=[], now_dt=datetime.combine(today, time(10, 20, 10)))
+    dlf = desk.state.positions["DLF"]
+    assert dlf.status == "CLOSED"
+    assert dlf.realized_pnl == -16500.0  # (80 - 100) * 825
+    assert desk.state.realized_pnl == -16500.0
+    # Next scan step sees state.realized_pnl <= -15000 -> halts for day!
+    s2 = desk.step(kite, instruments=[], now_dt=datetime.combine(today, time(10, 25, 10)))
+    assert s2 == "HALTED"
+
+    # 2. Broker holds smaller long qty (200 < 300) -> books externally closed 100 + sells remaining 200
+    kite2 = _FakeKite(
+        ltps={"NFO:HAL26DEC4000CE": 150.0},
+        net_positions=[{"tradingsymbol": "HAL26DEC4000CE", "quantity": 200, "average_price": 100.0}],
+    )
+    desk2, om2, _ = _make_desk(tmp_path / "d2", mode="LIVE", kite=kite2)
+    desk2._last_reconcile_ts = 1e18
+    desk2.state.positions["HAL"] = StockPositionState(
+        stock="HAL",
+        status="OPEN",
+        trades_today=1,
+        symbol="NFO:HAL26DEC4000CE",
+        direction="BULL",
+        lots=2,
+        lot_size=150,
+        quantity=300,
+        entry_price=100.0,
+        target_price=150.0,
+        sl_price=90.0,
+        current_ltp=145.0,
+        entry_time="09:40:00",
+    )
+    with (
+        patch.object(om2, "sell", return_value={"order_id": "ORD_REM_200"}) as spy_sell2,
+        patch.object(desk2, "_verify_order_fill", return_value=(True, 200, 150.0, "COMPLETE")),
+    ):
+        s3 = desk2.step(kite2, instruments=[], now_dt=datetime.combine(today, time(10, 30, 0)))
+
+    assert s3 == "CLOSED"
+    assert spy_sell2.call_args.kwargs["quantity"] == 200
+    assert desk2.state.positions["HAL"].realized_pnl == 15000.0  # 100*50 + 200*50
+    assert desk2.state.realized_pnl == 15000.0
+
+
+

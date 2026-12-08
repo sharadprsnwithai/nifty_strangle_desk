@@ -14,6 +14,7 @@ from kite.client import ensure_kite_session, is_token_error
 from stock_orb_buyer_desk.execution import (
     StepParams,
     adopt_broker_long,
+    apply_pre_exit_reconciliation,
     cancel_unconfirmed_pending_order,
     compute_desk_status,
     enter_long_position,
@@ -24,10 +25,10 @@ from stock_orb_buyer_desk.execution import (
     record_premium_observation,
     recover_exit_slice_fills,
     reset_position_to_idle,
+    resolve_pending_exit_order,
     verify_order_fill,
 )
 from stock_orb_buyer_desk.formatter import (
-    format_stock_orb_already_flat,
     format_stock_orb_entry_failed,
     format_stock_orb_entry_unresolved,
     format_stock_orb_skipped_event,
@@ -280,19 +281,19 @@ class StockOrbBuyerDesk:
         if pos.lot_size > 0:
             set_order_lot_size(self.order_manager, pos.lot_size)
 
+        if not resolve_pending_exit_order(self.order_manager, self.mode, pos, self.save_state):
+            return False
+
         already_flat, effective_qty = reconcile_pre_exit_long(
             kite if self.mode == "LIVE" else None, symbol, qty, label=f"STOCK-ORB-{self.mode}",
         )
-        if already_flat:
-            flat_px = float(ltp_hint or pos.current_ltp or entry_px)
-            flat_pnl = round((flat_px - entry_px) * qty, 2)
-            pos.status, pos.quantity, pos.exit_pending_reason = "CLOSED", 0, None
-            pos.exit_price, pos.exit_time, pos.exit_reason = flat_px, ref_dt.strftime("%H:%M:%S"), f"{reason}_BROKER_ALREADY_FLAT"
-            self.save_state()
-            self._notify(format_stock_orb_already_flat(symbol, reason, flat_pnl))
+        if apply_pre_exit_reconciliation(
+            self.state, self.state_file.parent, self.mode, pos, symbol, qty,
+            already_flat, effective_qty, entry_px, ltp_hint, reason, ref_dt,
+            save_fn=self.save_state, notify_fn=self._notify,
+        ):
             return True
 
-        pos.quantity = effective_qty
         fresh_ltp = ltp_hint if (ltp_hint is not None and ltp_hint > 0) else self._fetch_ltp(kite, symbol)
         exit_ref_px = fresh_ltp if fresh_ltp > 0 else (pos.current_ltp if pos.current_ltp > 0 else entry_px)
         return execute_exit_sell_legs(

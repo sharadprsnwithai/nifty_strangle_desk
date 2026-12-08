@@ -366,3 +366,36 @@ def test_directional_orb_live_entry_and_exit_strip_nfo_prefix(tmp_path):
     assert mock_kite.place_order.call_args_list[1].kwargs["exchange"] == "NFO"
 
 
+def test_sliced_order_completed_sibling_does_not_hide_unknown_or_pending_slice():
+    mock_kite = MagicMock()
+    mock_kite.place_order.side_effect = ["ORD_SLICE_1", "ORD_SLICE_2"]
+    om = OrderManager(mode="LIVE", kite=mock_kite)
+    om.sell("NIFTY26NOV24200CE", 1950, 30.5, order_type="MARKET")
+
+    # Slice 1 COMPLETE, Slice 2 UNKNOWN (empty history right after submit) -> MUST NOT report COMPLETE!
+    mock_kite.order_history.side_effect = [
+        [{"order_id": "ORD_SLICE_1", "status": "COMPLETE", "filled_quantity": 1755, "pending_quantity": 0, "average_price": 30.0}],
+        [],
+    ]
+    agg_unknown = om.get_order_status("ORD_SLICE_1")
+    assert agg_unknown["status"] == "UNKNOWN"
+    assert agg_unknown["filled_quantity"] == 1755
+
+    # Slice 1 CANCELLED, Slice 2 UNKNOWN -> MUST NOT report terminal CANCELLED!
+    mock_kite.order_history.side_effect = [
+        [{"order_id": "ORD_SLICE_1", "status": "CANCELLED", "filled_quantity": 0, "pending_quantity": 0, "average_price": 0.0}],
+        [],
+    ]
+    agg_cancel_unknown = om.get_order_status("ORD_SLICE_1")
+    assert agg_cancel_unknown["status"] == "UNKNOWN"
+
+    # Slice 1 COMPLETE, Slice 2 CANCEL PENDING -> MUST report non-terminal OPEN!
+    mock_kite.order_history.side_effect = [
+        [{"order_id": "ORD_SLICE_1", "status": "COMPLETE", "filled_quantity": 1755, "pending_quantity": 0, "average_price": 30.0}],
+        [{"order_id": "ORD_SLICE_2", "status": "CANCEL PENDING", "filled_quantity": 0, "pending_quantity": 195, "average_price": 0.0}],
+    ]
+    agg_cancel_pending = om.get_order_status("ORD_SLICE_1")
+    assert agg_cancel_pending["status"] == "OPEN"
+
+
+

@@ -211,6 +211,7 @@ class OrderManager:
                             self.buy_to_cover(symbol, filled, price, reason="ABORT_SLICE_ROLLBACK", order_type="MARKET", product=product or self.product)
                     except Exception as rb_err:
                         logger.error("[LIVE] Rollback failed for slice %s: %s", placed_oid, rb_err)
+                e.placed_order_ids = list(order_ids)
             logger.exception("[LIVE] Failed to place SELL order for %s (qty: %d, type: %s): %s", symbol, quantity, order_type_norm, e)
             raise
 
@@ -390,19 +391,20 @@ class OrderManager:
             total_pending = sum(s["pending_quantity"] for s in child_statuses)
             weighted_val = sum(s["filled_quantity"] * s["average_price"] for s in child_statuses)
             avg_px = round(weighted_val / total_filled, 2) if total_filled > 0 else 0.0
-            raw_states = [s["status"] for s in child_statuses]
+            raw_states = [str(s["status"]).upper() for s in child_statuses]
+            terminal_states = {"COMPLETE", "CANCELLED", "REJECTED"}
             if all(st == "COMPLETE" for st in raw_states):
                 agg_status = "COMPLETE"
-            elif any(st in ("OPEN", "TRIGGER PENDING", "VALIDATION PENDING", "PUT ORDER REQ RECEIVED") for st in raw_states):
+            elif any(st not in terminal_states and st not in ("ERROR", "UNKNOWN") for st in raw_states):
                 agg_status = "OPEN"
             elif "ERROR" in raw_states:
                 agg_status = "ERROR"
+            elif "UNKNOWN" in raw_states:
+                agg_status = "UNKNOWN"
             elif any(st == "REJECTED" for st in raw_states):
                 agg_status = "REJECTED"
-            elif any(st == "CANCELLED" for st in raw_states):
-                agg_status = "CANCELLED"
             else:
-                agg_status = raw_states[0]
+                agg_status = "CANCELLED"
             msgs = [s["status_message"] for s in child_statuses if s.get("status_message")]
             return {
                 "order_id": order_id,

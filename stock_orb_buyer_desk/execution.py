@@ -15,6 +15,7 @@ import pandas as pd
 from kite.client import is_token_error
 from stock_orb_buyer_desk.contracts import OptionContractSpec, resolve_4itm_option_contract
 from stock_orb_buyer_desk.formatter import (
+    format_stock_orb_already_flat,
     format_stock_orb_broker_reconciled,
     format_stock_orb_entry,
     format_stock_orb_entry_failed,
@@ -121,6 +122,7 @@ def reset_position_to_idle(pos: StockPositionState) -> None:
     pos.sl_price = 0.0
     pos.current_ltp = 0.0
     pos.exit_pending_reason = None
+    pos.pending_exit_order_id = None
     clear_pending_fields(pos)
 
 
@@ -250,12 +252,86 @@ def cancel_unconfirmed_pending_order(order_manager: StockOrderPort, order_id: st
         status = str((st or {}).get("status", "")).upper()
         if status in _TERMINAL_ORDER_STATUSES:
             return True
-        return bool(order_manager.cancel_order(order_id))
+        if order_manager.cancel_order(order_id):
+            return True
+        post_st = order_manager.get_order_status(order_id)
+        post_status = str((post_st or {}).get("status", "")).upper()
+        return post_status in _TERMINAL_ORDER_STATUSES
     except Exception as exc:
         if is_token_error(exc):
             raise
-        logger.warning("[STOCK-ORB-LIVE] Failed to cancel pending entry order %s: %s", order_id, exc)
+        logger.warning("[STOCK-ORB-LIVE] Failed to cancel pending order %s: %s", order_id, exc)
         return False
+
+
+def resolve_pending_exit_order(
+    order_manager: StockOrderPort,
+    mode: str,
+    pos: StockPositionState,
+    save_fn: Callable[[], None],
+) -> bool:
+    """Confirm any prior unresolved LIVE exit order is terminal/cancelled before retrying exit."""
+    if mode != "LIVE" or not pos.pending_exit_order_id:
+        return True
+    order_ids = [oid.strip() for oid in pos.pending_exit_order_id.split(",") if oid.strip()]
+    for oid in order_ids:
+        if not cancel_unconfirmed_pending_order(order_manager, oid):
+            logger.warning(
+                "[STOCK-ORB-LIVE] Prior exit order %s for %s is still unresolved; deferring retry.",
+                oid,
+                pos.symbol or pos.stock,
+            )
+            return False
+    pos.pending_exit_order_id = None
+    save_fn()
+    return True
+
+
+def apply_pre_exit_reconciliation(
+    state: StockOrbDeskState,
+    state_dir: Path,
+    mode: str,
+    pos: StockPositionState,
+    symbol: str,
+    expected_qty: int,
+    already_flat: bool,
+    effective_qty: int,
+    entry_px: float,
+    ltp_hint: Optional[float],
+    reason: str,
+    ref_dt: datetime,
+    *,
+    save_fn: Callable[[], None],
+    notify_fn: Callable[[str], None],
+) -> bool:
+    """Book externally closed broker quantity or mark CLOSED if already flat; returns True if flat."""
+    ref_px = float(ltp_hint if (ltp_hint is not None and ltp_hint > 0) else (pos.current_ltp or entry_px))
+    if already_flat:
+        flat_pnl = round((ref_px - entry_px) * expected_qty, 2) if (entry_px > 0 and expected_qty > 0) else 0.0
+        pos.status, pos.quantity, pos.exit_pending_reason, pos.pending_exit_order_id = "CLOSED", 0, None, None
+        pos.exit_price, pos.exit_time = ref_px, ref_dt.strftime("%H:%M:%S")
+        pos.exit_reason = f"{reason}_BROKER_ALREADY_FLAT"
+        pos.realized_pnl = round(pos.realized_pnl + flat_pnl, 2)
+        state.realized_pnl = round(state.realized_pnl + flat_pnl, 2)
+        save_fn()
+        append_buyer_ledger(state, state_dir, mode, pos, symbol, expected_qty, entry_px, ref_px, pos.exit_reason, flat_pnl, ref_dt)
+        notify_fn(format_stock_orb_already_flat(symbol, reason, flat_pnl))
+        return True
+
+    if 0 < effective_qty < expected_qty:
+        closed_delta = expected_qty - effective_qty
+        delta_pnl = round((ref_px - entry_px) * closed_delta, 2) if entry_px > 0 else 0.0
+        pos.quantity = effective_qty
+        pos.realized_pnl = round(pos.realized_pnl + delta_pnl, 2)
+        state.realized_pnl = round(state.realized_pnl + delta_pnl, 2)
+        save_fn()
+        append_buyer_ledger(
+            state, state_dir, mode, pos, symbol, closed_delta, entry_px, ref_px,
+            f"{reason}_BROKER_PARTIAL_RECONCILED", delta_pnl, ref_dt,
+        )
+    else:
+        pos.quantity = effective_qty
+    return False
 
 
 def adopt_broker_long(
@@ -424,6 +500,7 @@ def attempt_sell_leg(
     *,
     verify_fn: VerifyOrderFn,
     recover_fn: RecoverSlicesFn,
+    save_fn: Callable[[], None],
 ) -> Tuple[int, float, str]:
     """Place one exit sell order leg, verify fill, or recover partial slice fills."""
     try:
@@ -432,7 +509,14 @@ def attempt_sell_leg(
             order_type=leg_order_type, buffer_pct=eff_buf, tick_size=pos.tick_size or 0.05,
         )
         primary_id = str(res.get("order_id") or "")
+        if mode == "LIVE" and primary_id and not primary_id.startswith("PAPER_"):
+            pos.pending_exit_order_id = primary_id
+            save_fn()
         ok, fq, fpx, verify_msg = verify_fn(primary_id, exit_ref_px, leg_qty, 15)
+        is_terminal = verify_msg.strip().upper() in ("COMPLETE", "PAPER_OK") or is_exit_confirmed_terminal(verify_msg)
+        if is_terminal and pos.pending_exit_order_id is not None:
+            pos.pending_exit_order_id = None
+            save_fn()
         if ok and fq > 0:
             return min(leg_qty, fq), fpx, verify_msg
         if verify_msg == "TIMEOUT_CANCEL_FAILED":
@@ -444,7 +528,12 @@ def attempt_sell_leg(
         if is_token_error(exc):
             raise
         logger.error("[%s] Exit order failure for %s (%s): %s", mode, symbol, leg_reason, exc)
-        placed_ids = [str(x) for x in (getattr(exc, "placed_order_ids", None) or [])]
+        placed_ids = [str(x) for x in (getattr(exc, "placed_order_ids", None) or []) if x]
+        if mode == "LIVE" and placed_ids:
+            unresolved = [oid for oid in placed_ids if not cancel_unconfirmed_pending_order(order_manager, oid)]
+            if unresolved:
+                pos.pending_exit_order_id = ",".join(unresolved)
+                save_fn()
         rec_q, rec_px = recover_fn(kite, symbol, leg_qty, placed_ids, exit_ref_px)
         return rec_q, rec_px, f"ERROR: {exc}"
 
@@ -513,7 +602,7 @@ def finalize_exit(
         return False
 
     total_trade_pnl = round(pos.realized_pnl + slice_pnl, 2)
-    pos.status, pos.quantity, pos.exit_pending_reason = "CLOSED", 0, None
+    pos.status, pos.quantity, pos.exit_pending_reason, pos.pending_exit_order_id = "CLOSED", 0, None, None
     pos.exit_price, pos.exit_time, pos.exit_reason = avg_fill_px, ref_dt.strftime("%H:%M:%S"), reason
     pos.realized_pnl = total_trade_pnl
     state.realized_pnl = round(state.realized_pnl + slice_pnl, 2)
@@ -583,7 +672,7 @@ def execute_exit_sell_legs(
     total_filled, total_val, rem_qty = 0, 0.0, effective_qty
     fq1, px1, msg1 = attempt_sell_leg(
         kite, order_manager, mode, pos, symbol, rem_qty, exit_ref_px,
-        order_type, reason, eff_buf, verify_fn=verify_fn, recover_fn=recover_fn,
+        order_type, reason, eff_buf, verify_fn=verify_fn, recover_fn=recover_fn, save_fn=save_fn,
     )
     if fq1 > 0:
         total_filled, total_val, rem_qty = fq1, fq1 * px1, max(0, rem_qty - fq1)
@@ -597,7 +686,8 @@ def execute_exit_sell_legs(
         if rem_qty > 0:
             fq2, px2, _ = attempt_sell_leg(
                 kite, order_manager, mode, pos, symbol, rem_qty, exit_ref_px,
-                "MARKET", f"{reason}_MARKET_ESC", eff_buf, verify_fn=verify_fn, recover_fn=recover_fn,
+                "MARKET", f"{reason}_MARKET_ESC", eff_buf,
+                verify_fn=verify_fn, recover_fn=recover_fn, save_fn=save_fn,
             )
             if fq2 > 0:
                 total_filled += fq2

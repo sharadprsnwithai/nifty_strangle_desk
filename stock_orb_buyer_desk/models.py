@@ -240,6 +240,7 @@ _KNOWN_POSITION_KEYS = frozenset({
     "range_high",
     "range_low",
     "exit_pending_reason",
+    "pending_exit_order_id",
     "pending_order_id",
     "pending_symbol",
     "pending_direction",
@@ -284,6 +285,7 @@ class StockPositionState:
     range_high: Optional[float] = None
     range_low: Optional[float] = None
     exit_pending_reason: Optional[str] = None
+    pending_exit_order_id: Optional[str] = None
     pending_order_id: Optional[str] = None
     pending_symbol: Optional[str] = None
     pending_direction: Optional[str] = None
@@ -334,6 +336,7 @@ class StockPositionState:
             range_high=_opt_float(data.get("range_high")),
             range_low=_opt_float(data.get("range_low")),
             exit_pending_reason=_opt_str(data.get("exit_pending_reason")),
+            pending_exit_order_id=_opt_str(data.get("pending_exit_order_id")),
             pending_order_id=_opt_str(data.get("pending_order_id")),
             pending_symbol=_opt_str(data.get("pending_symbol")),
             pending_direction=_opt_str(data.get("pending_direction")),
@@ -378,6 +381,7 @@ class StockPositionState:
             "range_high": self.range_high,
             "range_low": self.range_low,
             "exit_pending_reason": self.exit_pending_reason,
+            "pending_exit_order_id": self.pending_exit_order_id,
             "pending_order_id": self.pending_order_id,
             "pending_symbol": self.pending_symbol,
             "pending_direction": self.pending_direction,
