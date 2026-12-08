@@ -1096,3 +1096,218 @@ def test_live_limit_exit_skips_escalation_when_broker_already_filled_all_or_canc
     assert spy_sell2.call_count == 1
     assert desk2.state.positions["TCS"].exit_pending_reason == "TARGET_50_PCT"
 
+
+def test_live_verify_order_fill_empty_order_id_returns_missing_order_id(tmp_path: Path) -> None:
+    kite = _FakeKite()
+    desk, _, _ = _make_desk(tmp_path, mode="LIVE", kite=kite)
+
+    ok, fq, px, msg = desk._verify_order_fill("", fallback_price=125.0, expected_qty=150, timeout_sec=0)
+    assert ok is False
+    assert fq == 0
+    assert px == 125.0
+    assert msg == "MISSING_ORDER_ID"
+
+
+def test_partial_fill_with_failed_cancel_returns_timeout_cancel_failed_and_prevents_double_sell_or_lost_entry(
+    tmp_path: Path,
+) -> None:
+    today = date(2026, 12, 8)
+    expiry = date(2026, 12, 31)
+    instruments = _make_stock_chain("WIPRO", spot=1040.0, expiry=expiry, step=20.0, lot_size=500)
+    kite = _FakeKite(
+        ltps={"NFO:WIPRO26DEC960CE": 155.0},
+        net_positions=[{"tradingsymbol": "WIPRO26DEC960CE", "quantity": 500, "average_price": 100.0}],
+    )
+    kite.histories["ORD_PARTIAL_LIVE"] = [
+        {"status": "OPEN", "filled_quantity": 200, "average_price": 151.0, "status_message": None}
+    ]
+    cfg = StockOrbConfig(order_type="LIMIT")
+    desk, om, notif = _make_desk(tmp_path, mode="LIVE", kite=kite, config=cfg)
+
+    # 1. _verify_order_fill preserves filled_qty=200 yet returns TIMEOUT_CANCEL_FAILED when cancel fails and non-terminal
+    with patch.object(om, "cancel_order", return_value=False):
+        ok, fq, px, msg = desk._verify_order_fill("ORD_PARTIAL_LIVE", fallback_price=150.0, expected_qty=500, timeout_sec=0)
+    assert ok is False
+    assert fq == 200
+    assert px == 151.0
+    assert msg == "TIMEOUT_CANCEL_FAILED"
+
+    # 2. On LIMIT exit, partial fill + TIMEOUT_CANCEL_FAILED books partial 200 and MUST NOT escalate remaining 300 to MARKET
+    desk._last_reconcile_ts = 1e18
+    desk.state.positions["WIPRO"] = StockPositionState(
+        stock="WIPRO",
+        status="OPEN",
+        trades_today=1,
+        symbol="NFO:WIPRO26DEC960CE",
+        lots=1,
+        lot_size=500,
+        quantity=500,
+        entry_price=100.0,
+        target_price=150.0,
+        sl_price=90.0,
+        current_ltp=145.0,
+    )
+    fake_clock = {"t": 100.0}
+
+    def _adv_time() -> float:
+        return fake_clock["t"]
+
+    def _adv_sleep(_secs: float) -> None:
+        fake_clock["t"] += 20.0
+
+    with (
+        patch("stock_orb_buyer_desk.engine.py_time.time", side_effect=_adv_time),
+        patch("stock_orb_buyer_desk.engine.py_time.sleep", side_effect=_adv_sleep),
+        patch.object(om, "sell", return_value={"order_id": "ORD_PARTIAL_LIVE"}) as spy_sell,
+        patch.object(om, "cancel_order", return_value=False),
+    ):
+        status = desk.step(kite, instruments=[], now_dt=datetime.combine(today, time(11, 0, 0)))
+
+    assert status == "OPEN"
+    assert spy_sell.call_count == 1
+    wipro = desk.state.positions["WIPRO"]
+    assert wipro.quantity == 300
+    assert wipro.realized_pnl == 10200.0  # (151 - 100) * 200
+    assert wipro.exit_pending_reason == "TARGET_50_PCT"
+
+    # 3. On entry, partial fill + TIMEOUT_CANCEL_FAILED keeps ENTRY_PENDING + pending_order_id intact
+    kite2 = _FakeKite(
+        ltps={"NFO:WIPRO26DEC960CE": 100.0},
+        net_positions=[{"tradingsymbol": "WIPRO26DEC960CE", "quantity": 200, "average_price": 100.0}],
+    )
+    kite2.histories["ORD_ENT_PART"] = [
+        {"status": "OPEN", "filled_quantity": 200, "average_price": 100.0, "status_message": None}
+    ]
+    desk2, om2, notif2 = _make_desk(tmp_path / "d2", mode="LIVE", kite=kite2, config=cfg)
+    with (
+        patch("stock_orb_buyer_desk.engine.py_time.time", side_effect=_adv_time),
+        patch("stock_orb_buyer_desk.engine.py_time.sleep", side_effect=_adv_sleep),
+        patch.object(om2, "buy", return_value={"order_id": "ORD_ENT_PART"}),
+        patch.object(om2, "cancel_order", return_value=False),
+    ):
+        entered = desk2.enter_position(
+            kite2,
+            instruments,
+            "WIPRO",
+            {"direction": "BULL", "opt_type": "CE", "spot": 1040.0, "orb_high": 1015.0, "orb_low": 985.0},
+            now_dt=datetime.combine(today, time(9, 40, 10)),
+        )
+    assert entered is False
+    w2 = desk2.state.positions["WIPRO"]
+    assert w2.status == "ENTRY_PENDING"
+    assert w2.pending_order_id == "ORD_ENT_PART"
+    assert any("ENTRY UNRESOLVED" in m for m in notif2.messages)
+
+
+@pytest.mark.parametrize("verify_msg", ["VERIFY_ERROR: timeout", "EMPTY_HISTORY", "TIMEOUT_CANCEL_FAILED"])
+def test_non_terminal_entry_error_preserves_entry_pending_and_order_id_when_broker_flat(
+    tmp_path: Path,
+    verify_msg: str,
+) -> None:
+    today = date(2026, 12, 8)
+    expiry = date(2026, 12, 31)
+    instruments = _make_stock_chain("HAL", spot=1040.0, expiry=expiry, step=20.0, lot_size=150)
+    kite = _FakeKite(ltps={"NFO:HAL26DEC960CE": 120.0}, net_positions=[])
+    desk, om, notif = _make_desk(tmp_path, mode="LIVE", kite=kite)
+
+    with (
+        patch.object(om, "buy", return_value={"order_id": "ORD_LIVE_1"}),
+        patch.object(desk, "_verify_order_fill", return_value=(False, 0, 120.0, verify_msg)),
+    ):
+        entered = desk.enter_position(
+            kite,
+            instruments,
+            "HAL",
+            {"direction": "BULL", "opt_type": "CE", "spot": 1040.0, "orb_high": 1015.0, "orb_low": 985.0},
+            now_dt=datetime.combine(today, time(9, 40, 10)),
+        )
+
+    assert entered is False
+    hal = desk.state.positions["HAL"]
+    assert hal.status == "ENTRY_PENDING"
+    assert hal.pending_order_id == "ORD_LIVE_1"
+    assert hal.trades_today == 1
+    assert any("ENTRY UNRESOLVED" in m for m in notif.messages)
+
+
+@pytest.mark.parametrize("verify_msg", ["VERIFY_ERROR: timeout", "EMPTY_HISTORY", "ERROR: history down"])
+def test_non_terminal_exit_error_does_not_escalate_to_market(tmp_path: Path, verify_msg: str) -> None:
+    today = date(2026, 12, 8)
+    kite = _FakeKite(
+        ltps={"NFO:BEL26DEC280CE": 155.0},
+        net_positions=[{"tradingsymbol": "BEL26DEC280CE", "quantity": 500, "average_price": 100.0}],
+    )
+    cfg = StockOrbConfig(order_type="LIMIT")
+    desk, om, _ = _make_desk(tmp_path, mode="LIVE", kite=kite, config=cfg)
+    desk._last_reconcile_ts = 1e18
+    desk.state.positions["BEL"] = StockPositionState(
+        stock="BEL",
+        status="OPEN",
+        trades_today=1,
+        symbol="NFO:BEL26DEC280CE",
+        lots=1,
+        lot_size=500,
+        quantity=500,
+        entry_price=100.0,
+        target_price=150.0,
+        sl_price=90.0,
+        current_ltp=145.0,
+    )
+
+    with (
+        patch.object(om, "sell", return_value={"order_id": "ORD_LIM_ERR"}) as spy_sell,
+        patch.object(desk, "_verify_order_fill", return_value=(False, 0, 155.0, verify_msg)),
+    ):
+        status = desk.step(kite, instruments=[], now_dt=datetime.combine(today, time(11, 0, 0)))
+
+    assert status == "OPEN"
+    assert spy_sell.call_count == 1
+    assert desk.state.positions["BEL"].exit_pending_reason == "TARGET_50_PCT"
+
+
+def test_recover_exit_slice_fills_weights_avg_px_when_broker_confirms_more_closed(tmp_path: Path) -> None:
+    kite = _FakeKite(net_positions=[])  # broker_long == 0 -> confirmed_closed == 300
+    desk, _, _ = _make_desk(tmp_path, mode="LIVE", kite=kite)
+
+    with patch.object(desk, "_verify_order_fill", return_value=(True, 100, 120.0, "COMPLETE")):
+        fq, avg_px = desk._recover_exit_slice_fills(
+            kite=kite,
+            symbol="NFO:INFY26DEC1500CE",
+            initial_open_qty=300,
+            order_ids=["ORD_S1"],
+            fallback_ltp=150.0,
+        )
+
+    assert fq == 300
+    assert avg_px == pytest.approx(140.0)
+
+
+def test_exit_pending_sl_keeps_market_exit_even_if_quote_bounces_above_target(tmp_path: Path) -> None:
+    today = date(2026, 12, 8)
+    kite = _FakeKite(ltps={"NFO:TRENT26DEC6000CE": 155.0})  # bounced >= target 150!
+    cfg = StockOrbConfig(order_type="LIMIT")
+    desk, om, _ = _make_desk(tmp_path, mode="PAPER", kite=kite, config=cfg)
+    desk.state.positions["TRENT"] = StockPositionState(
+        stock="TRENT",
+        status="OPEN",
+        trades_today=1,
+        symbol="NFO:TRENT26DEC6000CE",
+        lots=1,
+        lot_size=100,
+        quantity=100,
+        entry_price=100.0,
+        target_price=150.0,
+        sl_price=90.0,
+        current_ltp=89.0,
+        exit_pending_reason="SL_10_PCT",
+    )
+
+    with patch.object(om, "sell", wraps=om.sell) as spy_sell:
+        status = desk.step(kite, instruments=[], now_dt=datetime.combine(today, time(10, 20, 0)))
+
+    assert status == "CLOSED"
+    assert spy_sell.call_count == 1
+    assert spy_sell.call_args.kwargs["order_type"] == "MARKET"
+    assert desk.state.positions["TRENT"].exit_reason == "SL_10_PCT"
+
+
