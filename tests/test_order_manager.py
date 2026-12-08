@@ -366,3 +366,67 @@ def test_directional_orb_live_entry_and_exit_strip_nfo_prefix(tmp_path):
     assert mock_kite.place_order.call_args_list[1].kwargs["exchange"] == "NFO"
 
 
+def test_sliced_order_completed_sibling_does_not_hide_unknown_or_pending_slice():
+    mock_kite = MagicMock()
+    mock_kite.place_order.side_effect = ["ORD_SLICE_1", "ORD_SLICE_2"]
+    om = OrderManager(mode="LIVE", kite=mock_kite)
+    om.sell("NIFTY26NOV24200CE", 1950, 30.5, order_type="MARKET")
+
+    # Slice 1 COMPLETE, Slice 2 UNKNOWN (empty history right after submit) -> MUST NOT report COMPLETE!
+    mock_kite.order_history.side_effect = [
+        [{"order_id": "ORD_SLICE_1", "status": "COMPLETE", "filled_quantity": 1755, "pending_quantity": 0, "average_price": 30.0}],
+        [],
+    ]
+    agg_unknown = om.get_order_status("ORD_SLICE_1")
+    assert agg_unknown["status"] == "UNKNOWN"
+    assert agg_unknown["filled_quantity"] == 1755
+
+    # Slice 1 CANCELLED, Slice 2 UNKNOWN -> MUST NOT report terminal CANCELLED!
+    mock_kite.order_history.side_effect = [
+        [{"order_id": "ORD_SLICE_1", "status": "CANCELLED", "filled_quantity": 0, "pending_quantity": 0, "average_price": 0.0}],
+        [],
+    ]
+    agg_cancel_unknown = om.get_order_status("ORD_SLICE_1")
+    assert agg_cancel_unknown["status"] == "UNKNOWN"
+
+    # Slice 1 COMPLETE, Slice 2 CANCEL PENDING -> MUST report non-terminal OPEN!
+    mock_kite.order_history.side_effect = [
+        [{"order_id": "ORD_SLICE_1", "status": "COMPLETE", "filled_quantity": 1755, "pending_quantity": 0, "average_price": 30.0}],
+        [{"order_id": "ORD_SLICE_2", "status": "CANCEL PENDING", "filled_quantity": 0, "pending_quantity": 195, "average_price": 0.0}],
+    ]
+    agg_cancel_pending = om.get_order_status("ORD_SLICE_1")
+    assert agg_cancel_pending["status"] == "OPEN"
+
+
+def test_order_manager_sell_slice_failure_without_rollback_cancels_only_and_default_excludes_rolled_back_ids():
+    # 1. rollback_on_slice_error=False (long option exit): cancels working slices WITHOUT buy_to_cover rollback
+    mock_kite = MagicMock()
+    mock_kite.place_order.side_effect = ["ORD_EXIT_SLICE_1", RuntimeError("Network timeout on slice 2")]
+    mock_kite.order_history.return_value = [
+        {"order_id": "ORD_EXIT_SLICE_1", "status": "COMPLETE", "filled_quantity": 1755, "pending_quantity": 0, "average_price": 30.0}
+    ]
+
+    om = OrderManager(mode="LIVE", kite=mock_kite)
+    with pytest.raises(RuntimeError, match="Network timeout on slice 2") as exc_info:
+        om.sell("NIFTY26NOV24200CE", 1950, 30.5, order_type="MARKET", rollback_on_slice_error=False)
+
+    mock_kite.cancel_order.assert_called_once_with(variety="regular", order_id="ORD_EXIT_SLICE_1")
+    assert mock_kite.place_order.call_count == 2  # No 3rd buy_to_cover order!
+    assert exc_info.value.placed_order_ids == ["ORD_EXIT_SLICE_1"]
+
+    # 2. rollback_on_slice_error=True (default short entry): excludes rolled-back slice IDs from placed_order_ids
+    mock_kite_rb = MagicMock()
+    mock_kite_rb.place_order.side_effect = ["ORD_ENT_SLICE_1", RuntimeError("RMS margin exceeded"), "ORD_ROLLBACK"]
+    mock_kite_rb.order_history.return_value = [
+        {"order_id": "ORD_ENT_SLICE_1", "status": "COMPLETE", "filled_quantity": 1755, "pending_quantity": 0, "average_price": 30.0}
+    ]
+    om_rb = OrderManager(mode="LIVE", kite=mock_kite_rb)
+    with pytest.raises(RuntimeError, match="RMS margin exceeded") as rb_exc_info:
+        om_rb.sell("NIFTY26NOV24200CE", 1950, 30.5, order_type="MARKET")
+
+    assert mock_kite_rb.place_order.call_count == 3
+    assert rb_exc_info.value.placed_order_ids == []
+
+
+
+

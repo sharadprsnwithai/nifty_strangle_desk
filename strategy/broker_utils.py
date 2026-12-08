@@ -14,44 +14,67 @@ def strip_exchange_prefix(symbol: str) -> str:
     return str(symbol).split(":", 1)[-1].strip()
 
 
-def get_broker_net_short(kite: Any, symbol: str) -> Tuple[int, float]:
+def _normalize_side(side: str) -> str:
+    """Validate and normalize a position side ('SHORT' or 'LONG')."""
+    side_norm = side.upper()
+    if side_norm not in ("SHORT", "LONG"):
+        raise ValueError(f"Invalid side: {side!r}")
+    return side_norm
+
+
+def get_broker_net_position(kite: Any, symbol: str, side: str = "SHORT") -> Tuple[int, float]:
     """
-    Query net broker positions for `symbol`.
-    Returns `(short_qty, avg_price)` where `short_qty > 0` when net short, `0` when flat/long.
+    Query net broker positions for `symbol` on the requested `side` ('SHORT' or 'LONG').
+    Returns `(held_qty, avg_price)` where `held_qty > 0` when net on that side, else `(0, 0.0)`.
     Raises any broker read exception (including TokenException) to the caller.
     """
+    side_norm = _normalize_side(side)
     tsym = strip_exchange_prefix(symbol)
     net_positions = kite.positions().get("net", [])
     total_qty = 0
-    weighted_short_val = 0.0
-    total_short_rows_qty = 0
+    weighted_val = 0.0
+    total_side_rows_qty = 0
     for pos in net_positions:
         if pos.get("tradingsymbol") == tsym:
             qty = int(pos.get("quantity") or 0)
             total_qty += qty
-            if qty < 0:
+            matches_side = (qty < 0) if side_norm == "SHORT" else (qty > 0)
+            if matches_side:
                 abs_q = abs(qty)
-                total_short_rows_qty += abs_q
-                weighted_short_val += abs_q * float(pos.get("average_price") or 0.0)
-    if total_qty >= 0:
+                total_side_rows_qty += abs_q
+                weighted_val += abs_q * float(pos.get("average_price") or 0.0)
+    is_active = (total_qty < 0) if side_norm == "SHORT" else (total_qty > 0)
+    if not is_active:
         return 0, 0.0
-    avg_px = (weighted_short_val / total_short_rows_qty) if total_short_rows_qty > 0 else 0.0
+    avg_px = (weighted_val / total_side_rows_qty) if total_side_rows_qty > 0 else 0.0
     return abs(total_qty), avg_px
 
 
-def reconcile_pre_exit_short(
+def get_broker_net_short(kite: Any, symbol: str) -> Tuple[int, float]:
+    """Query net short broker position for `symbol`, returning `(short_qty, avg_price)`."""
+    return get_broker_net_position(kite, symbol, side="SHORT")
+
+
+def get_broker_net_long(kite: Any, symbol: str) -> Tuple[int, float]:
+    """Query net long broker position for `symbol`, returning `(long_qty, avg_price)`."""
+    return get_broker_net_position(kite, symbol, side="LONG")
+
+
+def reconcile_pre_exit_position(
     kite: Any,
     symbol: str,
     expected_qty: int,
+    side: str = "SHORT",
     label: str = "",
 ) -> Tuple[bool, int]:
     """
-    Verify live net short quantity before submitting a buy_to_cover exit order.
+    Verify live net position before submitting an exit order on `side` ('SHORT' or 'LONG').
     Returns `(already_flat, effective_qty)`:
-    - `(True, 0)` when broker position is >= 0 (caller skips exit order).
-    - `(False, min(expected_qty, abs(broker_qty)))` when still short.
+    - `(True, 0)` when broker position is flat or on the opposite side (caller skips exit order).
+    - `(False, min(expected_qty, abs(broker_qty)))` when still open on `side`.
     Propagates `TokenException`; on non-token API errors returns `(False, expected_qty)`.
     """
+    side_norm = _normalize_side(side)
     if kite is None or not hasattr(kite, "positions"):
         return False, expected_qty
     tsym = strip_exchange_prefix(symbol)
@@ -64,7 +87,8 @@ def reconcile_pre_exit_short(
                 for pos in net_positions
                 if pos.get("tradingsymbol") == tsym
             )
-            if broker_qty >= 0:
+            already_flat = (broker_qty >= 0) if side_norm == "SHORT" else (broker_qty <= 0)
+            if already_flat:
                 logger.warning(
                     "[LIVE] Pre-exit check: %s%s is already flat at broker (qty=%d); skipping exit order.",
                     prefix,
@@ -72,17 +96,39 @@ def reconcile_pre_exit_short(
                     broker_qty,
                 )
                 return True, 0
-            if abs(broker_qty) < expected_qty:
+            held_qty = abs(broker_qty)
+            if held_qty < expected_qty:
                 logger.warning(
-                    "[LIVE] Pre-exit check: %s%s broker short qty (%d) < expected qty (%d); capping exit.",
+                    "[LIVE] Pre-exit check: %s%s broker %s qty (%d) < expected qty (%d); capping exit.",
                     prefix,
                     symbol,
-                    abs(broker_qty),
+                    side_norm.lower(),
+                    held_qty,
                     expected_qty,
                 )
-                return False, abs(broker_qty)
+                return False, held_qty
     except Exception as exc:
         if is_token_error(exc):
             raise
         logger.warning("[LIVE] Pre-exit broker check failed for %s (%s); proceeding with exit.", symbol, exc)
     return False, expected_qty
+
+
+def reconcile_pre_exit_short(
+    kite: Any,
+    symbol: str,
+    expected_qty: int,
+    label: str = "",
+) -> Tuple[bool, int]:
+    """Verify live net short quantity before submitting a buy-to-cover exit order."""
+    return reconcile_pre_exit_position(kite, symbol, expected_qty, side="SHORT", label=label)
+
+
+def reconcile_pre_exit_long(
+    kite: Any,
+    symbol: str,
+    expected_qty: int,
+    label: str = "",
+) -> Tuple[bool, int]:
+    """Verify live net long quantity before submitting a sell-to-close exit order."""
+    return reconcile_pre_exit_position(kite, symbol, expected_qty, side="LONG", label=label)

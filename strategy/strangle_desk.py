@@ -10,8 +10,10 @@ from kiteconnect import KiteConnect
 from kite.client import is_token_error
 from strategy.order_manager import OrderManager
 from strategy.option_chain import (
+    DEFAULT_MIN_LEG_PREMIUM,
     find_strangle_strikes,
     resolve_target_expiry,
+    resolve_upcoming_expiries,
     _normalize_date,
     fetch_daily_adr,
     get_active_orb_symbols,
@@ -220,6 +222,12 @@ class StrangleDesk:
         print(f"  [+] 10:00 AM NIFTY STRANGLE PLAN ({mode} MODE)")
         print("=" * 65)
         print(f"Target Expiry : {strikes['expiry']}")
+        if strikes.get("switched_from_expiry"):
+            min_prem = float(strikes.get("min_leg_premium") or DEFAULT_MIN_LEG_PREMIUM)
+            print(
+                f"Expiry Switch : Moved both legs from {strikes['switched_from_expiry']} "
+                f"to next week {strikes['expiry']} (leg LTP < Rs {min_prem:.0f})"
+            )
         print(f"Order Sizing  : {strikes['total_lots']} lots ({strikes['total_quantity']} qty)")
         print(f"CALL Leg      : {ce_info['symbol']} @ Rs {ce_info['ltp']:.2f} | Target: Rs {ce_info['target_price']:.2f} (80% decay)")
         print(f"PUT Leg       : {pe_info['symbol']} @ Rs {pe_info['ltp']:.2f} | Target: Rs {pe_info['target_price']:.2f} (80% decay)")
@@ -951,9 +959,15 @@ class StrangleDesk:
                 if target_expiry is not None:
                     candidate_expiries = [target_expiry]
                 else:
-                    default_exp = resolve_target_expiry(instruments, underlying=underlying)
                     today_exp = datetime.now().date()
-                    candidate_expiries = [today_exp, default_exp] if today_exp != default_exp else [default_exp]
+                    default_exp = resolve_target_expiry(instruments, today_date=today_exp, underlying=underlying)
+                    upcoming_exps = resolve_upcoming_expiries(instruments, today_date=today_exp, underlying=underlying)
+                    candidate_expiries = [today_exp] if today_exp != default_exp else []
+                    if default_exp not in candidate_expiries:
+                        candidate_expiries.append(default_exp)
+                    next_exp = next((e for e in upcoming_exps if e > default_exp), None)
+                    if next_exp is not None and next_exp not in candidate_expiries:
+                        candidate_expiries.append(next_exp)
 
                 adopted = False
                 for scan_expiry in candidate_expiries:
@@ -1229,6 +1243,7 @@ class StrangleDesk:
         enforce_regime: bool = True,
         skip_event_days: bool = True,
         candle_interval_minutes: int = 5,
+        min_leg_premium: float = DEFAULT_MIN_LEG_PREMIUM,
     ) -> Optional[Dict[str, Any]]:
         """
         Executes and monitors the 10:00 AM Short Strangle intraday session.
@@ -1408,7 +1423,10 @@ class StrangleDesk:
                     self.save_state(skipped_state)
                     return skipped_state
 
-            logger.info("Discovering strikes (Mode: %s, ATR Mult: %.2fx, Target Price: Rs %.1f)...", strike_mode, atr_multiplier, target_price)
+            logger.info(
+                "Discovering strikes (Mode: %s, ATR Mult: %.2fx, Target Price: Rs %.1f, Min Leg Prem: Rs %.1f)...",
+                strike_mode, atr_multiplier, target_price, min_leg_premium,
+            )
             strike_kwargs: Dict[str, Any] = {
                 "underlying": underlying,
                 "target_price": target_price,
@@ -1416,6 +1434,8 @@ class StrangleDesk:
                 "atr_multiplier": atr_multiplier,
                 "lots": lots,
             }
+            if min_leg_premium != DEFAULT_MIN_LEG_PREMIUM:
+                strike_kwargs["min_leg_premium"] = min_leg_premium
             peer_orb_syms = get_active_orb_symbols(self.state_file.parent, today_str=today_str) if underlying == "NIFTY" else set()
             if peer_orb_syms:
                 logger.info("Excluding active ORB desk symbol(s) from strangle selection: %s", sorted(peer_orb_syms))
@@ -1731,9 +1751,13 @@ class StrangleDesk:
                     active_loss_stops.append(f"Portfolio loss stop Rs {strategy_max_loss:,.0f}")
                 loss_rule_desc = " + ".join(active_loss_stops) if active_loss_stops else "No loss stop"
                 exit_rule_desc = f"{loss_rule_desc} | Target: 80% decay | Cutoff: {exit_time_str} IST"
+                expiry_note = ""
+                if strikes.get("switched_from_expiry"):
+                    min_prem = float(strikes.get("min_leg_premium") or min_leg_premium)
+                    expiry_note = f" (next-wk from {strikes['switched_from_expiry']}: leg LTP &lt; Rs {min_prem:.0f})"
                 entry_msg = (
                     f"🚀 <b>NIFTY 10:00 AM Strangle Opened [{mode}]</b>\n"
-                    f"Expiry: <code>{strikes['expiry']}</code> | Qty: {total_qty} ({strikes['total_lots']} lots)\n"
+                    f"Expiry: <code>{strikes['expiry']}</code>{expiry_note} | Qty: {total_qty} ({strikes['total_lots']} lots)\n"
                     f"Order Type: <code>{order_type}</code> (Buffer: {limit_buffer_pct*100:.0f}%)\n"
                     f"• <b>CALL</b>: <code>{ce_info['symbol']}</code> @ Rs {ce_exec_price:.2f} | Target: Rs {ce_tgt:.2f}\n"
                     f"• <b>PUT</b>: <code>{pe_info['symbol']}</code> @ Rs {pe_exec_price:.2f} | Target: Rs {pe_tgt:.2f}\n"
@@ -1753,7 +1777,11 @@ class StrangleDesk:
                 "quantity": total_qty,
                 "entry_time": datetime.now().strftime("%H:%M:%S"),
                 **({"last_pnl_eval_bar": _candle_slot_key(datetime.now(), candle_interval_minutes)} if candle_interval_minutes > 0 else {}),
-                "why_taken": f"10:00 Strangle ({strike_mode} {atr_multiplier:.2f}x) | Spot={strikes.get('spot', 0):.1f}",
+                "why_taken": (
+                    f"10:00 Strangle ({strike_mode} {atr_multiplier:.2f}x"
+                    + (f", NextWk from {strikes['switched_from_expiry']}" if strikes.get("switched_from_expiry") else "")
+                    + f") | Spot={strikes.get('spot', 0):.1f}"
+                ),
                 "ce": {
                     "symbol": ce_info["symbol"],
                     "strike": ce_info["strike"],
@@ -2216,6 +2244,7 @@ class StrangleDesk:
         enforce_regime: bool = True,
         skip_event_days: bool = True,
         candle_interval_minutes: int = 5,
+        min_leg_premium: float = DEFAULT_MIN_LEG_PREMIUM,
     ) -> None:
         """
         Runs the automated daily daemon scheduler for the 10:00 AM Short Strangle Desk.
@@ -2354,6 +2383,7 @@ class StrangleDesk:
                         enforce_regime=enforce_regime,
                         skip_event_days=skip_event_days,
                         candle_interval_minutes=candle_interval_minutes,
+                        min_leg_premium=min_leg_premium,
                     )
                 except Exception as e:
                     logger.exception("Error during active strangle session: %s", e)
@@ -2445,6 +2475,7 @@ class StrangleDesk:
                         enforce_regime=enforce_regime,
                         skip_event_days=skip_event_days,
                         candle_interval_minutes=candle_interval_minutes,
+                        min_leg_premium=min_leg_premium,
                     )
                     if isinstance(session_res, dict) and (
                         session_res.get("status") in ("ABORTED", "COMPLETED")

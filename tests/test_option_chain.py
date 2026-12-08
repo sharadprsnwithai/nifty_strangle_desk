@@ -209,3 +209,116 @@ def test_find_strangle_strikes_atr_skips_zero_ltp_strike():
     assert res["strike_mode"] == "ATR"
     assert res["ce"]["symbol"] == "NIFTY26NOV24250CE"
 
+
+def _two_week_atr_instruments():
+    return [
+        {"name": "NIFTY", "instrument_type": "CE", "strike": 26200.0, "expiry": date(2026, 12, 8), "tradingsymbol": "NIFTY26D0826200CE", "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "PE", "strike": 25300.0, "expiry": date(2026, 12, 8), "tradingsymbol": "NIFTY26D0825300PE", "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "CE", "strike": 26200.0, "expiry": date(2026, 12, 15), "tradingsymbol": "NIFTY26D1526200CE", "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "PE", "strike": 25300.0, "expiry": date(2026, 12, 15), "tradingsymbol": "NIFTY26D1525300PE", "lot_size": 65},
+    ]
+
+
+def test_find_strangle_strikes_switches_both_sides_to_next_week_when_either_leg_below_20():
+    mock_kite = MagicMock()
+    mock_kite.instruments.return_value = _two_week_atr_instruments()
+    mock_kite.historical_data.return_value = [
+        {"date": datetime(2026, 12, 3), "open": 25700.0, "high": 25950.0, "low": 25600.0, "close": 25750.0},
+        {"date": datetime(2026, 12, 4), "open": 25750.0, "high": 26000.0, "low": 25630.0, "close": 25747.0},
+    ]
+    mock_kite.ltp.return_value = {
+        "NSE:NIFTY 50": {"last_price": 25747.0},
+        "NFO:NIFTY26D0826200CE": {"last_price": 12.5},  # < 20.0 triggers next-week switch
+        "NFO:NIFTY26D0825300PE": {"last_price": 28.0},  # >= 20.0, still switches together!
+        "NFO:NIFTY26D1526200CE": {"last_price": 84.85},
+        "NFO:NIFTY26D1525300PE": {"last_price": 66.65},
+    }
+
+    res = find_strangle_strikes(mock_kite, strike_mode="ATR", atr_multiplier=1.25, target_date=date(2026, 12, 7))
+    assert res["expiry"] == date(2026, 12, 15)
+    assert res["switched_from_expiry"] == date(2026, 12, 8)
+    assert res["ce"]["symbol"] == "NIFTY26D1526200CE"
+    assert res["pe"]["symbol"] == "NIFTY26D1525300PE"
+    assert res["ce"]["ltp"] == 84.85
+    assert res["pe"]["ltp"] == 66.65
+
+
+def test_find_strangle_strikes_stays_current_week_when_both_legs_at_least_20():
+    mock_kite = MagicMock()
+    mock_kite.instruments.return_value = _two_week_atr_instruments()
+    mock_kite.historical_data.return_value = [
+        {"date": datetime(2026, 12, 3), "open": 25700.0, "high": 25950.0, "low": 25600.0, "close": 25750.0},
+        {"date": datetime(2026, 12, 4), "open": 25750.0, "high": 26000.0, "low": 25630.0, "close": 25747.0},
+    ]
+    mock_kite.ltp.return_value = {
+        "NSE:NIFTY 50": {"last_price": 25747.0},
+        "NFO:NIFTY26D0826200CE": {"last_price": 20.0},
+        "NFO:NIFTY26D0825300PE": {"last_price": 21.5},
+        "NFO:NIFTY26D1526200CE": {"last_price": 84.85},
+        "NFO:NIFTY26D1525300PE": {"last_price": 66.65},
+    }
+
+    res = find_strangle_strikes(mock_kite, strike_mode="ATR", atr_multiplier=1.25, target_date=date(2026, 12, 7))
+    assert res["expiry"] == date(2026, 12, 8)
+    assert "switched_from_expiry" not in res
+    assert res["ce"]["symbol"] == "NIFTY26D0826200CE"
+    assert res["pe"]["symbol"] == "NIFTY26D0825300PE"
+
+
+def test_find_strangle_strikes_min_leg_premium_disabled_when_zero():
+    mock_kite = MagicMock()
+    mock_kite.instruments.return_value = _two_week_atr_instruments()
+    mock_kite.historical_data.return_value = [
+        {"date": datetime(2026, 12, 3), "open": 25700.0, "high": 25950.0, "low": 25600.0, "close": 25750.0},
+        {"date": datetime(2026, 12, 4), "open": 25750.0, "high": 26000.0, "low": 25630.0, "close": 25747.0},
+    ]
+    mock_kite.ltp.return_value = {
+        "NSE:NIFTY 50": {"last_price": 25747.0},
+        "NFO:NIFTY26D0826200CE": {"last_price": 7.55},
+        "NFO:NIFTY26D0825300PE": {"last_price": 9.55},
+    }
+
+    res = find_strangle_strikes(
+        mock_kite, strike_mode="ATR", atr_multiplier=1.25, target_date=date(2026, 12, 7), min_leg_premium=0.0
+    )
+    assert res["expiry"] == date(2026, 12, 8)
+    assert res["ce"]["symbol"] == "NIFTY26D0826200CE"
+
+
+def test_find_strangle_strikes_min_leg_premium_keeps_current_when_no_next_expiry():
+    mock_kite = MagicMock()
+    mock_kite.instruments.return_value = _two_week_atr_instruments()[:2]
+    mock_kite.historical_data.return_value = [
+        {"date": datetime(2026, 12, 3), "open": 25700.0, "high": 25950.0, "low": 25600.0, "close": 25750.0},
+        {"date": datetime(2026, 12, 4), "open": 25750.0, "high": 26000.0, "low": 25630.0, "close": 25747.0},
+    ]
+    mock_kite.ltp.return_value = {
+        "NSE:NIFTY 50": {"last_price": 25747.0},
+        "NFO:NIFTY26D0826200CE": {"last_price": 7.55},
+        "NFO:NIFTY26D0825300PE": {"last_price": 9.55},
+    }
+
+    res = find_strangle_strikes(mock_kite, strike_mode="ATR", atr_multiplier=1.25, target_date=date(2026, 12, 7))
+    assert res["expiry"] == date(2026, 12, 8)
+    assert res["ce"]["symbol"] == "NIFTY26D0826200CE"
+
+
+def test_find_strangle_strikes_next_week_token_error_propagates():
+    mock_kite = MagicMock()
+    mock_kite.instruments.return_value = _two_week_atr_instruments()
+    mock_kite.historical_data.return_value = [
+        {"date": datetime(2026, 12, 3), "open": 25700.0, "high": 25950.0, "low": 25600.0, "close": 25750.0},
+        {"date": datetime(2026, 12, 4), "open": 25750.0, "high": 26000.0, "low": 25630.0, "close": 25747.0},
+    ]
+    mock_kite.ltp.side_effect = [
+        {
+            "NSE:NIFTY 50": {"last_price": 25747.0},
+            "NFO:NIFTY26D0826200CE": {"last_price": 7.55},
+            "NFO:NIFTY26D0825300PE": {"last_price": 9.55},
+        },
+        Exception("Incorrect `api_key` or `access_token`."),
+    ]
+
+    with pytest.raises(Exception, match="Incorrect `api_key` or `access_token`"):
+        find_strangle_strikes(mock_kite, strike_mode="ATR", atr_multiplier=1.25, target_date=date(2026, 12, 7))
+
