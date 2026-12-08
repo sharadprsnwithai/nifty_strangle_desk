@@ -1832,6 +1832,89 @@ def test_run_strategy_wires_regime_classifier_by_default(tmp_path):
         assert isinstance(kwargs["regime_classifier"], NiftyRegimeClassifier)
 
 
+def test_reconcile_with_broker_adopts_next_week_strangle_on_non_expiry_day(tmp_path):
+    om = MagicMock()
+    om.mode = "LIVE"
+    desk = StrangleDesk(order_manager=om, state_file=tmp_path / "trades.json")
+    today_d = datetime.now().date()
+    curr_exp = today_d + timedelta(days=1)
+    next_exp = today_d + timedelta(days=8)
+    mock_kite = MagicMock()
+    mock_kite.instruments.return_value = [
+        {"tradingsymbol": "NIFTYCUR26200CE", "name": "NIFTY", "instrument_type": "CE", "expiry": curr_exp, "strike": 26200.0, "lot_size": 65},
+        {"tradingsymbol": "NIFTYCUR25300PE", "name": "NIFTY", "instrument_type": "PE", "expiry": curr_exp, "strike": 25300.0, "lot_size": 65},
+        {"tradingsymbol": "NIFTYNXT26200CE", "name": "NIFTY", "instrument_type": "CE", "expiry": next_exp, "strike": 26200.0, "lot_size": 65},
+        {"tradingsymbol": "NIFTYNXT25300PE", "name": "NIFTY", "instrument_type": "PE", "expiry": next_exp, "strike": 25300.0, "lot_size": 65},
+    ]
+    mock_kite.positions.return_value = {
+        "net": [
+            {"tradingsymbol": "NIFTYNXT26200CE", "exchange": "NFO", "product": "MIS", "quantity": -650, "average_price": 84.85},
+            {"tradingsymbol": "NIFTYNXT25300PE", "exchange": "NFO", "product": "MIS", "quantity": -650, "average_price": 66.65},
+        ]
+    }
+
+    reconciled = desk.reconcile_with_broker(mock_kite, state=None, underlying="NIFTY")
+    assert reconciled is not None
+    assert reconciled["status"] == "OPEN"
+    assert reconciled["expiry"] == str(next_exp)
+    assert reconciled["ce"]["symbol"] == "NIFTYNXT26200CE"
+    assert reconciled["pe"]["symbol"] == "NIFTYNXT25300PE"
+
+
+def test_run_strategy_cli_min_leg_premium_flag():
+    with patch("run_strategy.load_config"), \
+         patch("run_strategy.get_kite_client", return_value=MagicMock()), \
+         patch("run_strategy.OrderManager"), \
+         patch("run_strategy.StrangleDesk") as mock_desk_cls:
+        mock_desk = MagicMock()
+        mock_desk_cls.return_value = mock_desk
+        exit_code = run_strategy_cli(["--paper", "--once", "--min-leg-premium", "25"])
+        assert exit_code == 0
+        assert mock_desk.run_session.call_args.kwargs["min_leg_premium"] == 25.0
+
+
+def test_run_session_passes_min_leg_premium_and_records_switch_note(tmp_path):
+    om = OrderManager(mode="PAPER")
+    notifier = MagicMock()
+    desk = StrangleDesk(order_manager=om, state_file=tmp_path / "trades.json", notifier=notifier)
+    mock_kite = MagicMock()
+    mock_kite.ltp.return_value = {
+        "NSE:NIFTY 50": {"last_price": 25747.0},
+        "NFO:NIFTY26D1526200CE": {"last_price": 84.85},
+        "NFO:NIFTY26D1525300PE": {"last_price": 66.65},
+    }
+
+    with patch("strategy.strangle_desk.find_strangle_strikes") as mock_find, \
+         patch("strategy.strangle_desk.datetime") as mock_dt:
+        mock_dt.now.return_value = datetime(2026, 12, 7, 10, 0, 5)
+        mock_find.return_value = {
+            "expiry": date(2026, 12, 15),
+            "switched_from_expiry": date(2026, 12, 8),
+            "min_leg_premium": 25.0,
+            "spot": 25747.0,
+            "total_lots": 10,
+            "total_quantity": 650,
+            "ce": {"symbol": "NIFTY26D1526200CE", "strike": 26200.0, "ltp": 84.85, "sl_price": 127.28, "target_price": 16.97},
+            "pe": {"symbol": "NIFTY26D1525300PE", "strike": 25300.0, "ltp": 66.65, "sl_price": 99.98, "target_price": 13.33},
+        }
+        res = desk.run_session(
+            enforce_regime=False,
+            morning_filter=False,
+            ignore_holidays=True,
+            execute_once=True,
+            kite=mock_kite,
+            min_leg_premium=25.0,
+        )
+
+    assert mock_find.call_args.kwargs["min_leg_premium"] == 25.0
+    assert res["status"] == "OPEN"
+    assert res["expiry"] == "2026-12-15"
+    assert "NextWk from 2026-12-08" in res["why_taken"]
+    msg = notifier.send_message.call_args.args[0]
+    assert "next-wk from 2026-12-08" in msg
+    assert "leg LTP &lt; Rs 25" in msg
+
+
 
 
 

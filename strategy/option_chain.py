@@ -2,12 +2,17 @@ import json
 import logging
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Set
+from typing import List, Dict, Any, Optional, Set, Tuple
 from kiteconnect import KiteConnect
 
 logger = logging.getLogger("strategy.chain")
 
 NIFTY_INDEX_TOKEN = 256265  # NSE:NIFTY 50 instrument token
+DEFAULT_MIN_LEG_PREMIUM = 20.0
+_INDEX_META: Dict[str, Tuple[str, Optional[int], float]] = {
+    "NIFTY": ("NSE:NIFTY 50", NIFTY_INDEX_TOKEN, 50.0),
+    "BANKNIFTY": ("NSE:NIFTY BANK", 260105, 100.0),
+}
 
 
 def _strip_exchange_prefix(sym: str) -> str:
@@ -169,18 +174,13 @@ def _normalize_date(d: Any) -> Optional[date]:
     return None
 
 
-def resolve_target_expiry(
+def resolve_upcoming_expiries(
     instruments: List[Dict[str, Any]],
     today_date: Optional[Any] = None,
-    underlying: str = "NIFTY"
-) -> date:
-    """
-    Finds target weekly expiry:
-    If today is expiry day (0 DTE), selects the Next Week expiry.
-    Otherwise, selects the Current Week nearest expiry.
-    """
+    underlying: str = "NIFTY",
+) -> List[date]:
+    """Return sorted unique option expiries on or after today_date for underlying."""
     today = _normalize_date(today_date) or datetime.now().date()
-
     raw_expiries = {
         _normalize_date(i["expiry"])
         for i in instruments
@@ -188,9 +188,21 @@ def resolve_target_expiry(
         and i.get("instrument_type") in ("CE", "PE")
         and i.get("expiry")
     }
-    expiries = sorted([e for e in raw_expiries if e is not None])
+    return sorted(e for e in raw_expiries if e is not None and e >= today)
 
-    upcoming = [e for e in expiries if e >= today]
+
+def resolve_target_expiry(
+    instruments: List[Dict[str, Any]],
+    today_date: Optional[Any] = None,
+    underlying: str = "NIFTY",
+) -> date:
+    """
+    Finds target weekly expiry:
+    If today is expiry day (0 DTE), selects the Next Week expiry.
+    Otherwise, selects the Current Week nearest expiry.
+    """
+    today = _normalize_date(today_date) or datetime.now().date()
+    upcoming = resolve_upcoming_expiries(instruments, today_date=today, underlying=underlying)
     if not upcoming:
         raise ValueError(f"No upcoming {underlying} option expiries found in instruments list.")
 
@@ -205,46 +217,19 @@ def resolve_target_expiry(
     return upcoming[0]
 
 
-def find_strangle_strikes(
-    kite: KiteConnect,
-    underlying: str = "NIFTY",
-    target_price: float = 30.0,
-    strike_mode: str = "ATR",
-    atr_multiplier: float = 1.25,
-    target_date: Optional[date] = None,
-    lots: int = 10,
-    exclude_symbols: Optional[Set[str]] = None,
-) -> Dict[str, Any]:
-    """
-    Discovers 1 CE and 1 PE contract:
-    - If strike_mode == 'ATR': Computes target strike distance = max(ATR * atr_multiplier, 150 pts),
-      discovers strikes closest to (Spot + distance) and (Spot - distance).
-      Falls back to PRICE mode upon failure.
-    - If strike_mode == 'PRICE': Discovers strikes with LTP >= target_price (closest from above).
-    """
-    try:
-        instruments = kite.instruments("NFO")
-    except Exception as e:
-        logger.error("Failed to fetch NFO instruments from Kite: %s", e)
-        raise RuntimeError(f"Failed to fetch NFO instruments from Kite: {e}") from e
-
-    target_expiry = resolve_target_expiry(instruments, today_date=target_date, underlying=underlying)
-
-    excluded = {_strip_exchange_prefix(s) for s in (exclude_symbols or set())}
-
-    # Filter contracts matching underlying and expiry
-    ce_contracts = [
+def _contracts_for_expiry(
+    instruments: List[Dict[str, Any]],
+    underlying: str,
+    target_expiry: date,
+    excluded: Set[str],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Return (ce_contracts, pe_contracts) for target_expiry, applying exclusions safely."""
+    matching = [
         i for i in instruments
-        if i.get("name") == underlying
-        and i.get("instrument_type") == "CE"
-        and _normalize_date(i.get("expiry")) == target_expiry
+        if i.get("name") == underlying and _normalize_date(i.get("expiry")) == target_expiry
     ]
-    pe_contracts = [
-        i for i in instruments
-        if i.get("name") == underlying
-        and i.get("instrument_type") == "PE"
-        and _normalize_date(i.get("expiry")) == target_expiry
-    ]
+    ce_contracts = [i for i in matching if i.get("instrument_type") == "CE"]
+    pe_contracts = [i for i in matching if i.get("instrument_type") == "PE"]
 
     if excluded:
         ce_filtered = [c for c in ce_contracts if _strip_exchange_prefix(c.get("tradingsymbol", "")) not in excluded]
@@ -256,158 +241,287 @@ def find_strangle_strikes(
 
     if not ce_contracts or not pe_contracts:
         raise ValueError(f"No CE/PE option contracts found for {underlying} on {target_expiry}")
+    return ce_contracts, pe_contracts
 
-    lot_size = int(ce_contracts[0].get("lot_size") or 65)
-    total_quantity = lots * lot_size
 
-    # Batch query prices in chunks of 100 to avoid payload / URL length limits
-    if underlying == "NIFTY":
-        spot_sym = "NSE:NIFTY 50"
-        index_token: Optional[int] = NIFTY_INDEX_TOKEN
-    elif underlying == "BANKNIFTY":
-        spot_sym = "NSE:NIFTY BANK"
-        index_token = 260105
-    else:
-        spot_sym = f"NSE:{underlying}"
-        index_token = None
-    symbols_to_query = [spot_sym] + [f"NFO:{c['tradingsymbol']}" for c in ce_contracts + pe_contracts]
+def _batch_ltp_quotes(kite: KiteConnect, symbols_to_query: List[str]) -> Dict[str, Any]:
+    """Query Kite LTP in chunks of 100, propagating auth/token errors."""
+    from kite.client import is_token_error
+
     quotes: Dict[str, Any] = {}
     for i in range(0, len(symbols_to_query), 100):
         batch = symbols_to_query[i:i + 100]
         try:
-            batch_quotes = kite.ltp(batch)
-            quotes.update(batch_quotes)
+            quotes.update(kite.ltp(batch))
         except Exception as e:
-            from kite.client import is_token_error
             if is_token_error(e):
                 logger.error("Authentication failed querying batch LTP quotes for %d instruments: %s", len(batch), e)
                 raise
             logger.error("Failed to query batch LTP quotes for %d instruments: %s", len(batch), e)
+    return quotes
 
-    spot = float(quotes.get(spot_sym, {}).get("last_price") or 0.0)
 
-    # Try ATR-based strike discovery if requested and spot price was returned
-    if strike_mode.upper() == "ATR":
-        try:
-            if spot > 0.0:
-                atr = fetch_daily_atr(kite, instrument_token=index_token) if index_token else 150.0
-                target_distance = max(atr * atr_multiplier, 150.0)
-                strike_step = 100.0 if underlying == "BANKNIFTY" else 50.0
-                target_ce_strike = round((spot + target_distance) / strike_step) * strike_step
-                target_pe_strike = round((spot - target_distance) / strike_step) * strike_step
+def _quote_ltp(quotes: Dict[str, Any], tradingsymbol: str) -> float:
+    return float(quotes.get(f"NFO:{tradingsymbol}", {}).get("last_price") or 0.0)
 
-                # Prefer OTM strikes with non-zero LTP closest to (or further OTM than) the ATR target strike
-                ce_sorted = sorted(
-                    ce_contracts,
-                    key=lambda c: (
-                        0 if float(c["strike"]) >= target_ce_strike else 1,
-                        abs(float(c["strike"]) - target_ce_strike),
-                    ),
-                )
-                pe_sorted = sorted(
-                    pe_contracts,
-                    key=lambda p: (
-                        0 if float(p["strike"]) <= target_pe_strike else 1,
-                        abs(float(p["strike"]) - target_pe_strike),
-                    ),
-                )
-                liquid_ce = [c for c in ce_sorted if float(quotes.get(f"NFO:{c['tradingsymbol']}", {}).get("last_price") or 0.0) > 0.0]
-                liquid_pe = [p for p in pe_sorted if float(quotes.get(f"NFO:{p['tradingsymbol']}", {}).get("last_price") or 0.0) > 0.0]
-                chosen_ce = liquid_ce[0] if liquid_ce else ce_sorted[0]
-                chosen_pe = liquid_pe[0] if liquid_pe else pe_sorted[0]
 
-                ce_sym_key = f"NFO:{chosen_ce['tradingsymbol']}"
-                pe_sym_key = f"NFO:{chosen_pe['tradingsymbol']}"
-                chosen_ce_ltp = float(quotes.get(ce_sym_key, {}).get("last_price") or 0.0)
-                chosen_pe_ltp = float(quotes.get(pe_sym_key, {}).get("last_price") or 0.0)
+def _pick_atr_leg(
+    contracts: List[Dict[str, Any]],
+    quotes: Dict[str, Any],
+    target_strike: float,
+    is_ce: bool,
+) -> Tuple[Dict[str, Any], float]:
+    """Select liquid OTM/requested strike closest to target_strike."""
+    sorted_contracts = sorted(
+        contracts,
+        key=lambda c: (
+            0 if (float(c["strike"]) >= target_strike if is_ce else float(c["strike"]) <= target_strike) else 1,
+            abs(float(c["strike"]) - target_strike),
+        ),
+    )
+    liquid = [c for c in sorted_contracts if _quote_ltp(quotes, str(c["tradingsymbol"])) > 0.0]
+    chosen = liquid[0] if liquid else sorted_contracts[0]
+    return chosen, _quote_ltp(quotes, str(chosen["tradingsymbol"]))
 
-                if chosen_ce_ltp > 0.0 and chosen_pe_ltp > 0.0:
-                    logger.info(
-                        "ATR Strike Discovery: Spot=%.1f | ATR=%.1f (%.2fx -> Offset=%.1f pts) | CE Strike=%.0f (LTP=%.2f) | PE Strike=%.0f (LTP=%.2f)",
-                        spot, atr, atr_multiplier, target_distance, chosen_ce["strike"], chosen_ce_ltp, chosen_pe["strike"], chosen_pe_ltp
-                    )
 
-                    return {
-                        "expiry": target_expiry,
-                        "lot_size": lot_size,
-                        "total_lots": lots,
-                        "total_quantity": total_quantity,
-                        "strike_mode": "ATR",
-                        "atr": atr,
-                        "spot": spot,
-                        "ce": {
-                            "symbol": chosen_ce["tradingsymbol"],
-                            "strike": float(chosen_ce["strike"]),
-                            "ltp": chosen_ce_ltp,
-                            "sl_price": round(chosen_ce_ltp * 1.50, 2),
-                            "target_price": round(chosen_ce_ltp * 0.20, 2)
-                        },
-                        "pe": {
-                            "symbol": chosen_pe["tradingsymbol"],
-                            "strike": float(chosen_pe["strike"]),
-                            "ltp": chosen_pe_ltp,
-                            "sl_price": round(chosen_pe_ltp * 1.50, 2),
-                            "target_price": round(chosen_pe_ltp * 0.20, 2)
-                        }
-                    }
-        except Exception as e:
-            from kite.client import is_token_error
-            if is_token_error(e):
-                raise
-            logger.warning("ATR strike selection failed (%s). Gracefully falling back to PRICE mode (target_price=%.1f)...", e, target_price)
+def _pick_price_leg(
+    contracts: List[Dict[str, Any]],
+    quotes: Dict[str, Any],
+    spot: float,
+    target_price: float,
+    is_ce: bool,
+    opt_label: str,
+) -> Tuple[Dict[str, Any], float]:
+    """Select lowest-premium contract with LTP >= target_price (preferring OTM when spot > 0)."""
+    if spot > 0.0:
+        pool = [
+            c for c in contracts
+            if (float(c.get("strike", 0.0)) >= spot if is_ce else float(c.get("strike", 0.0)) <= spot)
+        ] or contracts
+    else:
+        pool = contracts
 
-    # Find CE >= target_price with lowest LTP (prefer OTM when spot is known)
-    ce_pool = [c for c in ce_contracts if float(c.get("strike", 0.0)) >= spot] if spot > 0.0 else ce_contracts
-    if not ce_pool:
-        ce_pool = ce_contracts
-    valid_ce = []
-    for c in ce_pool:
-        sym = c["tradingsymbol"]
-        ltp_data = quotes.get(f"NFO:{sym}", {})
-        ltp = float(ltp_data.get("last_price") or 0.0)
+    valid: List[Tuple[float, Dict[str, Any]]] = []
+    for c in pool:
+        ltp = _quote_ltp(quotes, str(c["tradingsymbol"]))
         if ltp >= target_price:
-            valid_ce.append((ltp, c))
+            valid.append((ltp, c))
 
-    if not valid_ce:
-        raise ValueError(f"No CE strike found with LTP >= {target_price}")
-    valid_ce.sort(key=lambda x: x[0])
-    chosen_ce_ltp, chosen_ce = valid_ce[0]
+    if not valid:
+        raise ValueError(f"No {opt_label} strike found with LTP >= {target_price}")
+    valid.sort(key=lambda x: x[0])
+    chosen_ltp, chosen = valid[0]
+    return chosen, chosen_ltp
 
-    # Find PE >= target_price with lowest LTP (prefer OTM when spot is known)
-    pe_pool = [p for p in pe_contracts if float(p.get("strike", 0.0)) <= spot] if spot > 0.0 else pe_contracts
-    if not pe_pool:
-        pe_pool = pe_contracts
-    valid_pe = []
-    for p in pe_pool:
-        sym = p["tradingsymbol"]
-        ltp_data = quotes.get(f"NFO:{sym}", {})
-        ltp = float(ltp_data.get("last_price") or 0.0)
-        if ltp >= target_price:
-            valid_pe.append((ltp, p))
 
-    if not valid_pe:
-        raise ValueError(f"No PE strike found with LTP >= {target_price}")
-    valid_pe.sort(key=lambda x: x[0])
-    chosen_pe_ltp, chosen_pe = valid_pe[0]
-
-    return {
+def _build_strike_plan(
+    target_expiry: date,
+    lot_size: int,
+    lots: int,
+    strike_mode: str,
+    chosen_ce: Dict[str, Any],
+    chosen_ce_ltp: float,
+    chosen_pe: Dict[str, Any],
+    chosen_pe_ltp: float,
+    atr: Optional[float] = None,
+    spot: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Build normalized strike plan payload for StrangleDesk."""
+    plan: Dict[str, Any] = {
         "expiry": target_expiry,
         "lot_size": lot_size,
         "total_lots": lots,
-        "total_quantity": total_quantity,
-        "strike_mode": "PRICE",
+        "total_quantity": lots * lot_size,
+        "strike_mode": strike_mode,
         "ce": {
             "symbol": chosen_ce["tradingsymbol"],
             "strike": float(chosen_ce["strike"]),
             "ltp": chosen_ce_ltp,
             "sl_price": round(chosen_ce_ltp * 1.50, 2),
-            "target_price": round(chosen_ce_ltp * 0.20, 2)
+            "target_price": round(chosen_ce_ltp * 0.20, 2),
         },
         "pe": {
             "symbol": chosen_pe["tradingsymbol"],
             "strike": float(chosen_pe["strike"]),
             "ltp": chosen_pe_ltp,
             "sl_price": round(chosen_pe_ltp * 1.50, 2),
-            "target_price": round(chosen_pe_ltp * 0.20, 2)
-        }
+            "target_price": round(chosen_pe_ltp * 0.20, 2),
+        },
     }
+    if atr is not None:
+        plan["atr"] = atr
+    if spot is not None:
+        plan["spot"] = spot
+    return plan
+
+
+def _select_plan_for_expiry(
+    target_expiry: date,
+    ce_contracts: List[Dict[str, Any]],
+    pe_contracts: List[Dict[str, Any]],
+    quotes: Dict[str, Any],
+    spot: float,
+    atr: Optional[float],
+    strike_step: float,
+    strike_mode: str,
+    atr_multiplier: float,
+    target_price: float,
+    lots: int,
+) -> Dict[str, Any]:
+    """Select CE and PE legs on target_expiry via ATR mode (with PRICE fallback)."""
+    from kite.client import is_token_error
+
+    lot_size = int(ce_contracts[0].get("lot_size") or 65)
+
+    if strike_mode.upper() == "ATR" and spot > 0.0 and atr is not None:
+        try:
+            target_distance = max(atr * atr_multiplier, 150.0)
+            target_ce_strike = round((spot + target_distance) / strike_step) * strike_step
+            target_pe_strike = round((spot - target_distance) / strike_step) * strike_step
+            chosen_ce, chosen_ce_ltp = _pick_atr_leg(ce_contracts, quotes, target_ce_strike, is_ce=True)
+            chosen_pe, chosen_pe_ltp = _pick_atr_leg(pe_contracts, quotes, target_pe_strike, is_ce=False)
+
+            if chosen_ce_ltp > 0.0 and chosen_pe_ltp > 0.0:
+                logger.info(
+                    "ATR Strike Discovery (%s): Spot=%.1f | ATR=%.1f (%.2fx -> Offset=%.1f pts) | "
+                    "CE Strike=%.0f (LTP=%.2f) | PE Strike=%.0f (LTP=%.2f)",
+                    target_expiry, spot, atr, atr_multiplier, target_distance,
+                    chosen_ce["strike"], chosen_ce_ltp, chosen_pe["strike"], chosen_pe_ltp,
+                )
+                return _build_strike_plan(
+                    target_expiry=target_expiry,
+                    lot_size=lot_size,
+                    lots=lots,
+                    strike_mode="ATR",
+                    chosen_ce=chosen_ce,
+                    chosen_ce_ltp=chosen_ce_ltp,
+                    chosen_pe=chosen_pe,
+                    chosen_pe_ltp=chosen_pe_ltp,
+                    atr=atr,
+                    spot=spot,
+                )
+        except Exception as e:
+            if is_token_error(e):
+                raise
+            logger.warning(
+                "ATR strike selection failed (%s). Gracefully falling back to PRICE mode (target_price=%.1f)...",
+                e, target_price,
+            )
+
+    chosen_ce, chosen_ce_ltp = _pick_price_leg(ce_contracts, quotes, spot, target_price, is_ce=True, opt_label="CE")
+    chosen_pe, chosen_pe_ltp = _pick_price_leg(pe_contracts, quotes, spot, target_price, is_ce=False, opt_label="PE")
+    return _build_strike_plan(
+        target_expiry=target_expiry,
+        lot_size=lot_size,
+        lots=lots,
+        strike_mode="PRICE",
+        chosen_ce=chosen_ce,
+        chosen_ce_ltp=chosen_ce_ltp,
+        chosen_pe=chosen_pe,
+        chosen_pe_ltp=chosen_pe_ltp,
+    )
+
+
+def find_strangle_strikes(
+    kite: KiteConnect,
+    underlying: str = "NIFTY",
+    target_price: float = 30.0,
+    strike_mode: str = "ATR",
+    atr_multiplier: float = 1.25,
+    target_date: Optional[date] = None,
+    lots: int = 10,
+    exclude_symbols: Optional[Set[str]] = None,
+    min_leg_premium: float = DEFAULT_MIN_LEG_PREMIUM,
+) -> Dict[str, Any]:
+    """
+    Discover 1 CE and 1 PE contract for the target weekly expiry.
+    - ATR mode: selects strikes closest to Spot +/- max(ATR * atr_multiplier, 150 pts),
+      falling back to PRICE mode if ATR quotes are missing/zero.
+    - PRICE mode: selects strikes with LTP >= target_price (closest from above).
+    - Next-week switch: if min_leg_premium > 0 and either selected leg's LTP is
+      below min_leg_premium, moves both sides to the next weekly expiry.
+    """
+    from kite.client import is_token_error
+
+    try:
+        instruments = kite.instruments("NFO")
+    except Exception as e:
+        logger.error("Failed to fetch NFO instruments from Kite: %s", e)
+        raise RuntimeError(f"Failed to fetch NFO instruments from Kite: {e}") from e
+
+    initial_expiry = resolve_target_expiry(instruments, today_date=target_date, underlying=underlying)
+    upcoming = resolve_upcoming_expiries(instruments, today_date=target_date, underlying=underlying)
+    excluded = {_strip_exchange_prefix(s) for s in (exclude_symbols or set())}
+    ce_contracts, pe_contracts = _contracts_for_expiry(instruments, underlying, initial_expiry, excluded)
+
+    spot_sym, index_token, strike_step = _INDEX_META.get(underlying, (f"NSE:{underlying}", None, 50.0))
+    symbols_to_query = [spot_sym] + [f"NFO:{c['tradingsymbol']}" for c in ce_contracts + pe_contracts]
+    quotes = _batch_ltp_quotes(kite, symbols_to_query)
+    spot = float(quotes.get(spot_sym, {}).get("last_price") or 0.0)
+
+    atr: Optional[float] = None
+    if strike_mode.upper() == "ATR" and spot > 0.0:
+        atr = fetch_daily_atr(kite, instrument_token=index_token) if index_token else 150.0
+
+    plan = _select_plan_for_expiry(
+        target_expiry=initial_expiry,
+        ce_contracts=ce_contracts,
+        pe_contracts=pe_contracts,
+        quotes=quotes,
+        spot=spot,
+        atr=atr,
+        strike_step=strike_step,
+        strike_mode=strike_mode,
+        atr_multiplier=atr_multiplier,
+        target_price=target_price,
+        lots=lots,
+    )
+
+    ce_ltp = float(plan["ce"]["ltp"])
+    pe_ltp = float(plan["pe"]["ltp"])
+    if min_leg_premium > 0.0 and (ce_ltp < min_leg_premium or pe_ltp < min_leg_premium):
+        next_expiry = next((e for e in upcoming if e > initial_expiry), None)
+        if next_expiry is None:
+            logger.warning(
+                "Selected %s strangle leg below Rs %.2f (CE=%.2f, PE=%.2f), "
+                "but no next weekly expiry is available; keeping %s.",
+                initial_expiry, min_leg_premium, ce_ltp, pe_ltp, initial_expiry,
+            )
+            return plan
+
+        try:
+            next_ce, next_pe = _contracts_for_expiry(instruments, underlying, next_expiry, excluded)
+            next_symbols = [f"NFO:{c['tradingsymbol']}" for c in next_ce + next_pe]
+            next_quotes = _batch_ltp_quotes(kite, next_symbols)
+            next_plan = _select_plan_for_expiry(
+                target_expiry=next_expiry,
+                ce_contracts=next_ce,
+                pe_contracts=next_pe,
+                quotes=next_quotes,
+                spot=spot,
+                atr=atr,
+                strike_step=strike_step,
+                strike_mode=strike_mode,
+                atr_multiplier=atr_multiplier,
+                target_price=target_price,
+                lots=lots,
+            )
+            next_plan["switched_from_expiry"] = initial_expiry
+            next_plan["min_leg_premium"] = min_leg_premium
+            logger.info(
+                "Min leg premium rule triggered (CE=%.2f, PE=%.2f < Rs %.2f on %s). "
+                "Moved both sides to next week expiry %s: CE %.0f (LTP=%.2f), PE %.0f (LTP=%.2f).",
+                ce_ltp, pe_ltp, min_leg_premium, initial_expiry, next_expiry,
+                next_plan["ce"]["strike"], next_plan["ce"]["ltp"],
+                next_plan["pe"]["strike"], next_plan["pe"]["ltp"],
+            )
+            return next_plan
+        except Exception as e:
+            if is_token_error(e):
+                raise
+            logger.warning(
+                "Could not switch from %s to next week expiry %s (%s); keeping %s.",
+                initial_expiry, next_expiry, e, initial_expiry,
+            )
+
+    return plan

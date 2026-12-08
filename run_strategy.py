@@ -58,6 +58,7 @@ def run_strategy_cli(args=None) -> int:
     parser.add_argument("--strike-mode", choices=["ATR", "PRICE"], default=os.getenv("STRANGLE_STRIKE_MODE", "ATR"), help="Strike selection mode (ATR: 1.25x ATR distance, PRICE: Rs 30 premium, default: ATR)")
     parser.add_argument("--atr-multiplier", type=float, default=float(os.getenv("STRANGLE_ATR_MULTIPLIER", "1.25")), help="ATR multiplier for strike distance (default: 1.25)")
     parser.add_argument("--target-price", type=float, default=float(os.getenv("STRANGLE_TARGET_PRICE", "30.0")), help="Target premium in Rs for PRICE mode or fallback (default: 30.0)")
+    parser.add_argument("--min-leg-premium", type=float, default=float(os.getenv("STRANGLE_MIN_LEG_PREMIUM", "20.0")), help="Move both sides to next week expiry if either selected leg LTP is below this Rs threshold (<= 0 disables, default: 20.0)")
     single_leg_default = os.getenv("STRANGLE_SINGLE_LEG_EXIT", "true").lower() in ("true", "1", "yes")
     parser.add_argument("--single-leg-exit", "--use-leg-sl", dest="use_leg_sl", action="store_true", default=single_leg_default, help="Enable single-leg exit on leg SL (winning leg stays open to decay, default: True)")
     parser.add_argument("--no-single-leg-exit", dest="use_leg_sl", action="store_false", help="Disable single-leg exit")
@@ -133,7 +134,7 @@ def run_strategy_cli(args=None) -> int:
         logger.warning("Per-leg stop is disabled; portfolio max-loss trigger Rs %.0f remains active.", parsed.strategy_max_loss)
     logger.info(
         "Strangle config | mode=%s lots=%d max_loss=Rs %.0f use_leg_sl=%s trail_to_cost=%s "
-        "strike_mode=%s atr_mult=%.2f morning_filter=%s (%.2f%%) exit_time=%s state_file=%s",
+        "strike_mode=%s atr_mult=%.2f min_leg_prem=Rs %.1f morning_filter=%s (%.2f%%) exit_time=%s state_file=%s",
         mode,
         parsed.lots,
         parsed.strategy_max_loss,
@@ -141,6 +142,7 @@ def run_strategy_cli(args=None) -> int:
         parsed.trail_to_cost,
         parsed.strike_mode,
         parsed.atr_multiplier,
+        parsed.min_leg_premium,
         parsed.morning_filter,
         parsed.morning_filter_pct,
         parsed.exit_time,
@@ -207,6 +209,8 @@ def run_strategy_cli(args=None) -> int:
             extra_time_kwargs["skip_event_days"] = False
         if parsed.candle_interval != 5:
             extra_time_kwargs["candle_interval_minutes"] = parsed.candle_interval
+        if parsed.min_leg_premium != 20.0:
+            extra_time_kwargs["min_leg_premium"] = parsed.min_leg_premium
         if mode == "LIVE" and (parsed.dry_run or parsed.once):
             extra_time_kwargs["check_market_hours"] = True
 
