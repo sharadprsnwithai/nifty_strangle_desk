@@ -1,5 +1,6 @@
 """Stock ORB 4-ITM Option Buyer Desk package."""
 
+from stock_orb_buyer_desk.engine import StockOrbBuyerDesk
 from stock_orb_buyer_desk.formatter import (
     format_stock_orb_already_flat,
     format_stock_orb_broker_reconciled,
@@ -19,9 +20,12 @@ from stock_orb_buyer_desk.models import (
     UniverseSnapshot,
 )
 from stock_orb_buyer_desk.ports import BrokerFeed, StockOrderPort, UniverseRepository
+from stock_orb_buyer_desk.screener import HighBetaScreener
 
 __all__ = [
     "BrokerFeed",
+    "HighBetaScreener",
+    "StockOrbBuyerDesk",
     "StockOrbConfig",
     "StockOrbDeskState",
     "StockOrderPort",
