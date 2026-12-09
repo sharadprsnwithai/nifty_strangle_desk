@@ -20,30 +20,41 @@ class OrderManager:
         self.mode = mode.upper()
         if self.mode not in ("PAPER", "LIVE"):
             raise ValueError(f"Invalid mode: {self.mode}")
-        self.kite = kite
+        self.kite: Optional[KiteConnect] = kite
         if self.mode == "LIVE" and not self.kite:
             raise ValueError("KiteConnect instance required for LIVE mode.")
         self.product = product.upper()
         if self.product not in ("MIS", "NRML", "CNC"):
             raise ValueError(f"Invalid product type: {self.product}. Must be MIS, NRML, or CNC.")
+        self.lot_size: int = 65
         self._paper_orders: Dict[str, Dict[str, Any]] = {}
         self._sliced_orders: Dict[str, list] = {}
         self._kite_lock = threading.RLock()
+
+    def set_lot_size(self, lot_size: int) -> None:
+        """Update contract lot size used for freeze-quantity slicing."""
+        self.lot_size = max(1, int(lot_size))
 
     @staticmethod
     def _strip_exchange_prefix(symbol: str) -> str:
         """Strips an optional 'EXCH:' prefix (e.g. 'NFO:NIFTY...') and returns bare tradingsymbol."""
         return str(symbol).split(":", 1)[-1].strip()
 
+    def _require_kite(self) -> Any:
+        if self.kite is None:
+            raise RuntimeError("KiteConnect instance is required for LIVE operations.")
+        return self.kite
+
     def _split_exchange_and_tradingsymbol(self, symbol: str) -> tuple:
         """Resolves Kite exchange constant and bare tradingsymbol from 'EXCH:SYMBOL' or 'SYMBOL'."""
+        kite = self._require_kite()
         raw = str(symbol).strip()
         if ":" in raw:
             exch_name, tsym = raw.split(":", 1)
             exch_upper = exch_name.strip().upper()
-            exchange_val = getattr(self.kite, f"EXCHANGE_{exch_upper}", exch_upper)
+            exchange_val = getattr(kite, f"EXCHANGE_{exch_upper}", exch_upper)
             return exchange_val, tsym.strip()
-        return self.kite.EXCHANGE_NFO, raw
+        return kite.EXCHANGE_NFO, raw
 
     def _build_live_order_params(
         self,
@@ -55,12 +66,13 @@ class OrderManager:
         product: Optional[str],
     ) -> Dict[str, Any]:
         """Builds Kite place_order parameters with exchange separated from tradingsymbol."""
+        kite = self._require_kite()
         prod = (product or self.product).upper()
-        prod_val = getattr(self.kite, f"PRODUCT_{prod}", prod)
-        validity_val = getattr(self.kite, "VALIDITY_DAY", "DAY")
+        prod_val = getattr(kite, f"PRODUCT_{prod}", prod)
+        validity_val = getattr(kite, "VALIDITY_DAY", "DAY")
         exchange_val, tradingsymbol = self._split_exchange_and_tradingsymbol(symbol)
         params: Dict[str, Any] = {
-            "variety": self.kite.VARIETY_REGULAR,
+            "variety": kite.VARIETY_REGULAR,
             "exchange": exchange_val,
             "tradingsymbol": tradingsymbol,
             "transaction_type": transaction_type,
@@ -69,10 +81,11 @@ class OrderManager:
             "validity": validity_val,
         }
         if order_type_norm == "LIMIT":
-            params["order_type"] = self.kite.ORDER_TYPE_LIMIT
+            params["order_type"] = kite.ORDER_TYPE_LIMIT
             params["price"] = limit_price
         else:
-            params["order_type"] = self.kite.ORDER_TYPE_MARKET
+            params["order_type"] = kite.ORDER_TYPE_MARKET
+            params["market_protection"] = -1
         return params
 
     @staticmethod
@@ -138,8 +151,9 @@ class OrderManager:
         )
 
         if self.mode == "PAPER":
-            order = {
-                "order_id": f"PAPER_SELL_{symbol}",
+            paper_oid = f"PAPER_SELL_{symbol}"
+            order: Dict[str, Any] = {
+                "order_id": paper_oid,
                 "mode": "PAPER",
                 "symbol": symbol,
                 "transaction_type": "SELL",
@@ -152,20 +166,21 @@ class OrderManager:
                 "product": product or self.product,
                 "status": "COMPLETE"
             }
-            self._paper_orders[order["order_id"]] = order.copy()
+            self._paper_orders[paper_oid] = order.copy()
             return order
         
         # LIVE Mode
+        kite = self._require_kite()
         params = self._build_live_order_params(
             symbol=symbol,
-            transaction_type=self.kite.TRANSACTION_TYPE_SELL,
+            transaction_type=kite.TRANSACTION_TYPE_SELL,
             quantity=quantity,
             order_type_norm=order_type_norm,
             limit_price=limit_price,
             product=product,
         )
 
-        slices = self._split_freeze_quantities(quantity, symbol)
+        slices = self._split_freeze_quantities(quantity, symbol, lot_size=self.lot_size)
         order_ids = []
         try:
             for idx, slice_qty in enumerate(slices):
@@ -177,7 +192,7 @@ class OrderManager:
                 )
                 oid = self._call_kite_with_token_retry(
                     f"SELL ({symbol})",
-                    lambda p=slice_params: self.kite.place_order(**p),
+                    lambda p=slice_params: self._require_kite().place_order(**p),
                 )
                 order_ids.append(oid)
                 logger.info("[LIVE] SELL order placed successfully: %s x %d (Order ID: %s)", symbol, slice_qty, oid)
@@ -211,7 +226,7 @@ class OrderManager:
                             self.cancel_order(placed_oid)
                         except Exception as c_err:
                             logger.warning("[LIVE] Failed to cancel slice order %s during exit SELL rollback: %s", placed_oid, c_err)
-                    e.placed_order_ids = list(order_ids)
+                    setattr(e, "placed_order_ids", list(order_ids))
                 else:
                     logger.error(
                         "[LIVE] Partial freeze-slice failure on SELL %s (%d/%d slices placed). Rolling back %s...",
@@ -232,7 +247,7 @@ class OrderManager:
                             logger.error("[LIVE] Rollback failed for slice %s: %s", placed_oid, rb_err)
                         if not rolled_back:
                             unrolled_ids.append(placed_oid)
-                    e.placed_order_ids = unrolled_ids
+                    setattr(e, "placed_order_ids", unrolled_ids)
             logger.exception("[LIVE] Failed to place SELL order for %s (qty: %d, type: %s): %s", symbol, quantity, order_type_norm, e)
             raise
 
@@ -295,8 +310,9 @@ class OrderManager:
         )
 
         if self.mode == "PAPER":
-            order = {
-                "order_id": f"PAPER_BUY_{symbol}",
+            paper_oid = f"PAPER_BUY_{symbol}"
+            order: Dict[str, Any] = {
+                "order_id": paper_oid,
                 "mode": "PAPER",
                 "symbol": symbol,
                 "transaction_type": "BUY",
@@ -310,19 +326,20 @@ class OrderManager:
                 "product": product or self.product,
                 "status": "COMPLETE"
             }
-            self._paper_orders[order["order_id"]] = order.copy()
+            self._paper_orders[paper_oid] = order.copy()
             return order
 
+        kite = self._require_kite()
         params = self._build_live_order_params(
             symbol=symbol,
-            transaction_type=self.kite.TRANSACTION_TYPE_BUY,
+            transaction_type=kite.TRANSACTION_TYPE_BUY,
             quantity=quantity,
             order_type_norm=order_type_norm,
             limit_price=limit_price,
             product=product,
         )
 
-        slices = self._split_freeze_quantities(quantity, symbol)
+        slices = self._split_freeze_quantities(quantity, symbol, lot_size=self.lot_size)
         order_ids = []
         try:
             for idx, slice_qty in enumerate(slices):
@@ -334,7 +351,7 @@ class OrderManager:
                 )
                 oid = self._call_kite_with_token_retry(
                     f"BUY_TO_COVER ({symbol})",
-                    lambda p=slice_params: self.kite.place_order(**p),
+                    lambda p=slice_params: self._require_kite().place_order(**p),
                 )
                 order_ids.append(oid)
                 logger.info("[LIVE] BUY-TO-COVER order placed successfully: %s x %d (Order ID: %s, Reason: %s)", symbol, slice_qty, oid, reason)
@@ -365,7 +382,7 @@ class OrderManager:
                         self.cancel_order(placed_oid)
                     except Exception as c_err:
                         logger.warning("[LIVE] Failed to cancel slice order %s during exit rollback: %s", placed_oid, c_err)
-                e.placed_order_ids = list(order_ids)
+                setattr(e, "placed_order_ids", list(order_ids))
             logger.exception("[LIVE] Failed to place BUY-TO-COVER order for %s (qty: %d, reason: %s): %s", symbol, quantity, reason, e)
             raise
 
@@ -441,7 +458,7 @@ class OrderManager:
         try:
             history = self._call_kite_with_token_retry(
                 f"order_history({order_id})",
-                lambda: self.kite.order_history(order_id),
+                lambda: self._require_kite().order_history(order_id),
             )
             if not history:
                 return {
@@ -490,7 +507,7 @@ class OrderManager:
             try:
                 self._call_kite_with_token_retry(
                     f"cancel_order({oid})",
-                    lambda target_oid=oid: self.kite.cancel_order(variety=variety, order_id=target_oid),
+                    lambda target_oid=oid: self._require_kite().cancel_order(variety=variety, order_id=target_oid),
                 )
                 logger.info("[LIVE] Cancel request sent successfully for order: %s", oid)
             except Exception as e:

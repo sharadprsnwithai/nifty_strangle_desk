@@ -16,6 +16,15 @@ from strategy.order_manager import OrderManager
 
 
 class _FakeKite:
+    VARIETY_REGULAR = "regular"
+    EXCHANGE_NFO = "NFO"
+    TRANSACTION_TYPE_BUY = "BUY"
+    TRANSACTION_TYPE_SELL = "SELL"
+    PRODUCT_MIS = "MIS"
+    VALIDITY_DAY = "DAY"
+    ORDER_TYPE_LIMIT = "LIMIT"
+    ORDER_TYPE_MARKET = "MARKET"
+
     def __init__(
         self,
         bars: List[Dict[str, Any]] | None = None,
@@ -351,14 +360,14 @@ def test_partial_spot_stop_exit_completes_even_if_spot_bounces_inside_range(tmp_
         return res
 
     with patch.object(om, "buy_to_cover", side_effect=_partial_then_full):
-        status = desk.step(kite, _instruments(), skip_event_days=False, now_dt=datetime.combine(today, time(10, 15)))
+        status = desk.step(kite, _instruments(), order_type="MARKET", skip_event_days=False, now_dt=datetime.combine(today, time(10, 15)))
         assert status == "OPEN"
         assert desk.state["quantity"] == 325
         assert desk.state["exit_pending_reason"] == "SPOT_STOP_RL"
 
         # Spot bounces back inside range (25030 > 25000), yet exit MUST finish and reverse!
         kite._ltps["NSE:NIFTY 50"] = 25030.0
-        status = desk.step(kite, _instruments(), skip_event_days=False, now_dt=datetime.combine(today, time(10, 15, 5)))
+        status = desk.step(kite, _instruments(), order_type="MARKET", skip_event_days=False, now_dt=datetime.combine(today, time(10, 15, 5)))
         assert status == "OPEN"
         assert desk.state["opt_type"] == "CE"
         assert desk.state["trades_today"] == 2
@@ -596,3 +605,154 @@ def test_cli_rejects_invalid_lots_poll_and_time() -> None:
         cli_main(["--poll", "0"])
     with pytest.raises(SystemExit):
         cli_main(["--exit-time", "not-a-time"])
+
+
+def test_live_eod_cutoff_uses_limit_first_and_market_sets_protection(tmp_path: Path) -> None:
+    today = datetime.now().date()
+    kite = _FakeKite(
+        ltps={"NFO:NIFTY26D1525900CE": 238.55, "NSE:NIFTY 50": 25950.0},
+        net_positions=[{"tradingsymbol": "NIFTY26D1525900CE", "quantity": -650, "average_price": 210.0}],
+    )
+    om = OrderManager(mode="LIVE", kite=kite)
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "live.json")
+    desk.state.update({
+        "status": "OPEN",
+        "symbol": "NFO:NIFTY26D1525900CE",
+        "quantity": 650,
+        "entry_price": 210.0,
+        "current_ltp": 238.55,
+        "trades_today": 1,
+    })
+
+    status = desk.step(
+        kite,
+        _instruments(),
+        order_type="LIMIT",
+        limit_buffer_pct=0.05,
+        exit_cutoff_time=time(15, 10),
+        now_dt=datetime.combine(today, time(15, 10, 4)),
+    )
+    assert status == "CLOSED"
+    assert desk.state["exit_reason"] == "EOD_CUTOFF"
+    assert len(kite.orders) == 1
+    assert kite.orders[0]["order_type"] == kite.ORDER_TYPE_LIMIT
+    assert kite.orders[0]["price"] == 250.5
+
+    # Explicit MARKET buy_to_cover must include market_protection=-1
+    om.buy_to_cover("NFO:NIFTY26D1525900CE", 650, 238.55, reason="TEST_MKT", order_type="MARKET")
+    assert kite.orders[-1]["order_type"] == kite.ORDER_TYPE_MARKET
+    assert kite.orders[-1]["market_protection"] == -1
+
+
+def test_live_market_exit_rejection_falls_back_to_limit(tmp_path: Path) -> None:
+    kite = _FakeKite(
+        ltps={"NFO:NIFTY26D1525900CE": 238.55},
+        net_positions=[{"tradingsymbol": "NIFTY26D1525900CE", "quantity": -650, "average_price": 210.0}],
+    )
+    orig_place_order = kite.place_order
+
+    def _reject_market(**kwargs: Any) -> str:
+        if kwargs.get("order_type") == kite.ORDER_TYPE_MARKET:
+            raise RuntimeError("Market orders without market protection are not allowed via API.")
+        return orig_place_order(**kwargs)
+
+    kite.place_order = _reject_market  # type: ignore[method-assign]
+    om = OrderManager(mode="LIVE", kite=kite)
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "live.json")
+    desk.state.update({
+        "status": "OPEN",
+        "symbol": "NFO:NIFTY26D1525900CE",
+        "quantity": 650,
+        "entry_price": 210.0,
+        "current_ltp": 238.55,
+    })
+
+    closed = desk.exit_position(kite, "EOD_CUTOFF", order_type="MARKET")
+    assert closed is True
+    assert desk.state["status"] == "CLOSED"
+    assert desk.state["exit_reason"] == "EOD_CUTOFF"
+    assert len(kite.orders) == 1
+    assert kite.orders[0]["order_type"] == kite.ORDER_TYPE_LIMIT
+
+
+def test_live_reconcile_skips_empty_net_positions(tmp_path: Path) -> None:
+    kite = _FakeKite(net_positions=[])
+    om = OrderManager(mode="LIVE", kite=kite)
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "live.json")
+    desk.state.update({
+        "status": "OPEN",
+        "symbol": "NFO:NIFTY26D1525900CE",
+        "quantity": 650,
+        "entry_price": 210.0,
+        "current_ltp": 238.55,
+    })
+
+    still_open = desk.reconcile_positions(kite)
+    assert still_open is True
+    assert desk.state["status"] == "OPEN"
+
+
+def test_order_manager_set_lot_size_and_paper_zero_fill(tmp_path: Path) -> None:
+    kite = _FakeKite()
+    om_live = OrderManager(mode="LIVE", kite=kite)
+    om_live.set_lot_size(50)
+    assert om_live.lot_size == 50
+    om_live.sell("NFO:NIFTY26D1525900CE", 1800, 100.0, order_type="LIMIT")
+    assert [o["quantity"] for o in kite.orders] == [1750, 50]
+
+    om_paper = OrderManager(mode="PAPER")
+    desk = OrbOptionSellerDesk(om_paper, state_file=tmp_path / "paper.json")
+    res = om_paper.buy_to_cover("NFO:NIFTY25050PE", 650, 120.0, reason="TEST")
+    om_paper._paper_orders[res["order_id"]]["filled_quantity"] = 0
+    ok, fq, _, msg = desk._verify_order_fill(res["order_id"], fallback_price=120.0, expected_qty=650)
+    assert ok is False
+    assert fq == 0
+    assert msg == "PAPER_ZERO_FILL"
+
+
+def test_live_verify_retries_transient_error_before_complete(tmp_path: Path) -> None:
+    kite = _FakeKite()
+    om = OrderManager(mode="LIVE", kite=kite)
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "live.json")
+
+    calls = {"n": 0}
+
+    def _flaky_status(_oid: str) -> Dict[str, Any]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"order_id": "ORD_1", "status": "ERROR", "filled_quantity": 0, "average_price": 0.0}
+        return {"order_id": "ORD_1", "status": "COMPLETE", "filled_quantity": 650, "average_price": 240.0}
+
+    with patch.object(om, "get_order_status", side_effect=_flaky_status), patch("strategy.orb_option_seller_desk.py_time.sleep"):
+        ok, fq, px, msg = desk._verify_order_fill("ORD_1", fallback_price=238.0, expected_qty=650, timeout_sec=5)
+    assert ok is True
+    assert fq == 650
+    assert px == 240.0
+    assert msg == "COMPLETE"
+
+
+def test_empty_bars_does_not_skip_bar_and_reversal_pending_recovers(tmp_path: Path) -> None:
+    today = datetime.now().date()
+    kite = _FakeKite(bars=[], ltps={"NSE:NIFTY 50": 24990.0, "NFO:NIFTY25000CE": 115.0})
+    om = OrderManager(mode="PAPER")
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "state.json", event_file=tmp_path / "no_events.json")
+
+    status = desk.step(kite, _instruments(), skip_event_days=False, now_dt=datetime.combine(today, time(9, 40, 10)))
+    assert status == "IDLE"
+    assert desk._last_checked_bar_start is None
+
+    # Simulate crash recovery where reversal_pending=True while status=CLOSED after Trade 1
+    desk.state.update({
+        "status": "CLOSED",
+        "reversal_pending": True,
+        "trades_today": 1,
+        "opt_type": "PE",
+        "range_high": 25050.0,
+        "range_low": 25000.0,
+        "spot_ltp": 24990.0,
+    })
+    status = desk.step(kite, _instruments(), skip_event_days=False, now_dt=datetime.combine(today, time(10, 16)))
+    assert status == "OPEN"
+    assert desk.state["opt_type"] == "CE"
+    assert desk.state["trades_today"] == 2
+    assert desk.state["reversal_pending"] is False

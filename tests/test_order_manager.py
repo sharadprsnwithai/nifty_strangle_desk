@@ -57,7 +57,8 @@ def test_live_order_execution_market_mode():
         quantity=650,
         product=mock_kite.PRODUCT_MIS,
         validity=mock_kite.VALIDITY_DAY,
-        order_type=mock_kite.ORDER_TYPE_MARKET
+        order_type=mock_kite.ORDER_TYPE_MARKET,
+        market_protection=-1,
     )
 
 def test_order_manager_live_without_kite_raises():
