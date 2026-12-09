@@ -1,0 +1,477 @@
+"""1-year forward backtest for the 09:20-09:30 NIFTY OrbOptionSellerDesk.
+
+Mirrors the exact live/paper rules in ``strategy/orb_option_seller_desk.py``:
+- 09:20-09:30 IST opening range (requires both 09:20 and 09:25 5m bars)
+- Completed-bar signal: close > range_high (BULL -> sell ATM PE) or
+  close < range_low (BEAR -> sell ATM CE)
+- Filters: TWAP + EMA(9/21) alignment, 5m ADX(14) >= min_adx, MTF RSI(5m/15m),
+  and NSE event-day skip
+- Spot stop-loss at range_low (PE) / range_high (CE) with single intraday reversal
+- Daily max-loss cap (Rs) and mandatory 15:10 IST EOD square-off
+- Black-76 option pricing using 5m India VIX + NSE statutory costs & slippage
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import math
+import sys
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+from tabulate import tabulate
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from strategy.costs import calculate_trade_costs
+from strategy.indicators import compute_adx14, compute_mtf_rsi
+from strategy.event_calendar import event_day_name
+from strategy.options_model import black_76_price, compute_fractional_dte
+from strategy.orb_option_seller_desk import DEFAULT_LOT_SIZE, _LAST_THURSDAY_EXPIRY
+
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logger = logging.getLogger("backtest.orb_option_seller")
+
+
+@dataclass(frozen=True)
+class OrbSellerBacktestConfig:
+    """Configuration matching ``scripts/run_orb_option_seller_desk.py`` / docker-compose."""
+
+    lots: int = 10
+    lot_size: int = DEFAULT_LOT_SIZE
+    range_start_time: time = time(9, 20)
+    range_end_time: time = time(9, 30)
+    entry_cutoff_time: time = time(15, 0)
+    exit_cutoff_time: time = time(15, 10)
+    use_trend_filters: bool = True
+    min_adx: float = 20.0
+    use_rsi_filter: bool = True
+    skip_event_days: bool = True
+    skip_0_1_dte: bool = False
+    max_loss_rs: float = 30000.0
+    slippage: float = 0.50
+    iv: float = 0.13
+    r: float = 0.065
+    intrabar_stops: bool = True
+
+
+def resolve_nifty_weekly_expiry(trade_date: date, skip_0_1_dte: bool = False) -> date:
+    """Mirror ``OrbOptionSellerDesk.resolve_expiry`` across historical NSE schedules."""
+    expiry_weekday = 3 if trade_date <= _LAST_THURSDAY_EXPIRY else 1
+    days_ahead = (expiry_weekday - trade_date.weekday()) % 7
+    expiry = trade_date + timedelta(days=days_ahead)
+    if skip_0_1_dte and (expiry - trade_date).days <= 1:
+        expiry = expiry + timedelta(days=7)
+    return expiry
+
+
+def _atm_strike(spot: float) -> float:
+    """Mirror ``OrbOptionSellerDesk.resolve_option_contract`` ATM rounding."""
+    return float(math.floor(spot / 50.0 + 0.5) * 50.0)
+
+
+def _compute_metrics(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
+    if not trades:
+        return {
+            "trades": 0,
+            "days_traded": 0,
+            "reversals": 0,
+            "wins": 0,
+            "losses": 0,
+            "win_rate_pct": 0.0,
+            "gross_pnl": 0.0,
+            "total_costs": 0.0,
+            "net_pnl": 0.0,
+            "profit_factor": 0.0,
+            "max_drawdown": 0.0,
+            "avg_net_per_trade": 0.0,
+        }
+
+    net_pnls = [float(t["net_pnl"]) for t in trades]
+    gross_pnls = [float(t["gross_pnl"]) for t in trades]
+    costs = [float(t["total_costs"]) for t in trades]
+    wins = sum(1 for p in net_pnls if p > 0)
+    losses = sum(1 for p in net_pnls if p <= 0)
+    gross_win = sum(p for p in net_pnls if p > 0)
+    gross_loss = abs(sum(p for p in net_pnls if p < 0))
+    pf = round(gross_win / gross_loss, 2) if gross_loss > 0 else (99.99 if gross_win > 0 else 0.0)
+
+    cum = np.cumsum(net_pnls)
+    peak = np.maximum.accumulate(np.concatenate([[0.0], cum]))[1:]
+    max_dd = float(np.max(peak - cum)) if len(cum) > 0 else 0.0
+
+    return {
+        "trades": len(trades),
+        "days_traded": len({t["date"] for t in trades}),
+        "reversals": sum(1 for t in trades if t.get("is_reversal")),
+        "wins": wins,
+        "losses": losses,
+        "win_rate_pct": round((wins / len(trades)) * 100.0, 1),
+        "gross_pnl": round(sum(gross_pnls), 2),
+        "total_costs": round(sum(costs), 2),
+        "net_pnl": round(sum(net_pnls), 2),
+        "profit_factor": pf,
+        "max_drawdown": round(max_dd, 2),
+        "avg_net_per_trade": round(sum(net_pnls) / len(trades), 2),
+    }
+
+
+def build_monthly_breakdown(trades: List[Dict[str, Any]]) -> pd.DataFrame:
+    """Aggregate trade-level results into a month-by-month PnL table."""
+    if not trades:
+        return pd.DataFrame(
+            columns=[
+                "month",
+                "trades",
+                "days",
+                "reversals",
+                "wins",
+                "losses",
+                "win_pct",
+                "gross_pnl",
+                "costs",
+                "net_pnl",
+                "cum_net_pnl",
+            ]
+        )
+
+    df = pd.DataFrame(trades)
+    df["month"] = pd.to_datetime(df["date"]).dt.to_period("M").astype(str)
+    rows: List[Dict[str, Any]] = []
+    cum_net = 0.0
+    for month, grp in df.groupby("month", sort=True):
+        n = len(grp)
+        wins = int((grp["net_pnl"] > 0).sum())
+        losses = int((grp["net_pnl"] <= 0).sum())
+        gross = float(grp["gross_pnl"].sum())
+        costs = float(grp["total_costs"].sum())
+        net = float(grp["net_pnl"].sum())
+        cum_net += net
+        rows.append(
+            {
+                "month": month,
+                "trades": n,
+                "days": int(grp["date"].nunique()),
+                "reversals": int(grp["is_reversal"].sum()),
+                "wins": wins,
+                "losses": losses,
+                "win_pct": round((wins / n) * 100.0, 1),
+                "gross_pnl": round(gross, 2),
+                "costs": round(costs, 2),
+                "net_pnl": round(net, 2),
+                "cum_net_pnl": round(cum_net, 2),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _build_trade_record(
+    trade_date: date,
+    direction: str,
+    opt_type: str,
+    strike: float,
+    expiry: date,
+    entry_dt: datetime,
+    exit_dt: datetime,
+    entry_spot: float,
+    exit_spot: float,
+    entry_px: float,
+    exit_px: float,
+    qty: int,
+    slippage: float,
+    exit_reason: str,
+    is_reversal: bool,
+    range_high: float,
+    range_low: float,
+    adx14: float,
+) -> Dict[str, Any]:
+    costs = calculate_trade_costs(
+        entry_price=max(0.0, entry_px),
+        exit_price=max(0.0, exit_px),
+        quantity=qty,
+        slippage_per_share=slippage,
+    )
+    return {
+        "date": str(trade_date),
+        "direction": direction,
+        "opt_type": opt_type,
+        "strike": strike,
+        "expiry": str(expiry),
+        "entry_time": entry_dt.strftime("%H:%M"),
+        "exit_time": exit_dt.strftime("%H:%M"),
+        "entry_spot": round(entry_spot, 2),
+        "exit_spot": round(exit_spot, 2),
+        "entry_price": round(entry_px, 2),
+        "exit_price": round(exit_px, 2),
+        "qty": qty,
+        "is_reversal": is_reversal,
+        "exit_reason": exit_reason,
+        "range_high": round(range_high, 2),
+        "range_low": round(range_low, 2),
+        "adx14": round(adx14, 1),
+        "gross_pnl": costs["gross_pnl"],
+        "total_costs": costs["total_costs"],
+        "net_pnl": costs["net_pnl"],
+    }
+
+
+def _check_signal_on_bar(
+    row: pd.Series,
+    range_high: float,
+    range_low: float,
+    cfg: OrbSellerBacktestConfig,
+) -> Optional[Tuple[str, str]]:
+    """Mirror ``OrbOptionSellerDesk.evaluate_signal`` for a completed 5m bar."""
+    if cfg.min_adx > 0 and float(row["adx14"]) < cfg.min_adx:
+        return None
+    close_px = float(row["close"])
+    twap = float(row["twap"])
+    ema9 = float(row["ema9"])
+    ema21 = float(row["ema21"])
+    rsi5 = float(row["rsi5"])
+    rsi15 = float(row["rsi15"])
+
+    specs = (
+        ("BULL", "PE", close_px > range_high, close_px > twap and ema9 > ema21, rsi5 > rsi15 and rsi5 > 50.0),
+        ("BEAR", "CE", close_px < range_low, close_px < twap and ema9 < ema21, rsi5 < rsi15 and rsi5 < 50.0),
+    )
+    for direction, opt_type, orb_ok, trend_ok, rsi_ok in specs:
+        if not orb_ok:
+            continue
+        if cfg.use_trend_filters and not trend_ok:
+            continue
+        if cfg.use_rsi_filter and not rsi_ok:
+            continue
+        return direction, opt_type
+    return None
+
+
+def run_orb_option_seller_backtest(
+    bars_df: pd.DataFrame,
+    config: Optional[OrbSellerBacktestConfig] = None,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+) -> Dict[str, Any]:
+    """Run deterministic 5m backtest matching ``OrbOptionSellerDesk``."""
+    cfg = config or OrbSellerBacktestConfig()
+    df = compute_mtf_rsi(bars_df, now_dt=None)
+    if df.empty:
+        return {"trades": [], "metrics": _compute_metrics([]), "monthly": build_monthly_breakdown([])}
+
+    df["ema9"] = df["close"].ewm(span=9, adjust=False).mean()
+    df["ema21"] = df["close"].ewm(span=21, adjust=False).mean()
+    df["adx14"] = compute_adx14(df)
+    df["tp"] = (df["high"] + df["low"] + df["close"]) / 3.0
+    if "vix" not in df.columns:
+        df["vix"] = cfg.iv * 100.0
+    df["trade_date"] = df["dt"].dt.date
+
+    qty = cfg.lots * cfg.lot_size
+    trades: List[Dict[str, Any]] = []
+
+    for t_date, day_df in df.groupby("trade_date", sort=True):
+        if start_date and t_date < start_date:
+            continue
+        if end_date and t_date > end_date:
+            continue
+        if cfg.skip_event_days and event_day_name(t_date):
+            continue
+
+        day_df = day_df.sort_values("dt").copy()
+        day_df["twap"] = day_df["tp"].expanding().mean()
+
+        times = day_df["dt"].dt.time
+        range_bars = day_df[(times >= cfg.range_start_time) & (times < cfg.range_end_time)]
+        if len(range_bars) != 2:
+            continue
+        range_high = float(range_bars["high"].max())
+        range_low = float(range_bars["low"].min())
+        target_expiry = resolve_nifty_weekly_expiry(t_date, skip_0_1_dte=cfg.skip_0_1_dte)
+
+        post_range = day_df[day_df["dt"].dt.time >= cfg.range_end_time]
+        if post_range.empty:
+            continue
+
+        trades_today = 0
+        realized_pnl_today = 0.0
+        in_trade = False
+        direction = ""
+        opt_type = ""
+        strike = 0.0
+        entry_dt: Optional[datetime] = None
+        entry_spot = 0.0
+        entry_px = 0.0
+        entry_adx = 0.0
+        is_reversal = False
+        day_closed = False
+
+        for _, row in post_range.iterrows():
+            if day_closed:
+                break
+
+            bar_dt = row["dt"].to_pydatetime()
+            bar_close_dt = bar_dt + timedelta(minutes=5)
+            bar_close_t = bar_close_dt.time()
+            close_px = float(row["close"])
+            high_px = float(row["high"])
+            low_px = float(row["low"])
+            bar_iv = float(row["vix"]) / 100.0
+
+            if not in_trade:
+                if bar_close_t >= cfg.entry_cutoff_time or bar_close_t >= cfg.exit_cutoff_time:
+                    break
+                sig = _check_signal_on_bar(row, range_high, range_low, cfg)
+                if sig is None:
+                    continue
+                direction, opt_type = sig
+                strike = _atm_strike(close_px)
+                dte = compute_fractional_dte(target_expiry, bar_close_dt)
+                entry_px = black_76_price(close_px, strike, dte, bar_iv, cfg.r, opt_type)
+                entry_dt = bar_close_dt
+                entry_spot = close_px
+                entry_adx = float(row["adx14"])
+                is_reversal = False
+                in_trade = True
+                trades_today = 1
+                continue
+
+            # Manage open position (mirrors OrbOptionSellerDesk.step lines 1038-1108)
+            dte_close = compute_fractional_dte(target_expiry, bar_close_dt)
+            cur_ltp = black_76_price(close_px, strike, dte_close, bar_iv, cfg.r, opt_type)
+
+            exit_reason = ""
+            exit_spot = close_px
+            exit_px = cur_ltp
+
+            if bar_close_t >= cfg.exit_cutoff_time:
+                exit_reason = "EOD_CUTOFF"
+            else:
+                total_pnl_close = realized_pnl_today + (entry_px - cur_ltp) * qty
+                if cfg.max_loss_rs > 0 and total_pnl_close <= -abs(cfg.max_loss_rs):
+                    exit_reason = "MAX_LOSS_CAP"
+                else:
+                    spot_stop_hit = False
+                    if opt_type == "PE" and (low_px <= range_low if cfg.intrabar_stops else close_px <= range_low):
+                        spot_stop_hit = True
+                        exit_reason = "SPOT_STOP_RL"
+                        exit_spot = range_low if cfg.intrabar_stops else close_px
+                    elif opt_type == "CE" and (high_px >= range_high if cfg.intrabar_stops else close_px >= range_high):
+                        spot_stop_hit = True
+                        exit_reason = "SPOT_STOP_RH"
+                        exit_spot = range_high if cfg.intrabar_stops else close_px
+
+                    if spot_stop_hit:
+                        exit_px = black_76_price(exit_spot, strike, dte_close, bar_iv, cfg.r, opt_type)
+                        if cfg.max_loss_rs > 0 and (realized_pnl_today + (entry_px - exit_px) * qty) <= -abs(cfg.max_loss_rs):
+                            exit_reason = "MAX_LOSS_CAP"
+
+            if not exit_reason:
+                continue
+
+            assert entry_dt is not None
+            rec = _build_trade_record(
+                trade_date=t_date,
+                direction=direction,
+                opt_type=opt_type,
+                strike=strike,
+                expiry=target_expiry,
+                entry_dt=entry_dt,
+                exit_dt=bar_close_dt,
+                entry_spot=entry_spot,
+                exit_spot=exit_spot,
+                entry_px=entry_px,
+                exit_px=exit_px,
+                qty=qty,
+                slippage=cfg.slippage,
+                exit_reason=exit_reason,
+                is_reversal=is_reversal,
+                range_high=range_high,
+                range_low=range_low,
+                adx14=entry_adx,
+            )
+            trades.append(rec)
+            realized_pnl_today += (entry_px - exit_px) * qty
+            in_trade = False
+
+            can_reverse = (
+                exit_reason in ("SPOT_STOP_RL", "SPOT_STOP_RH")
+                and trades_today == 1
+                and bar_close_t < cfg.entry_cutoff_time
+                and bar_close_t < cfg.exit_cutoff_time
+                and (cfg.max_loss_rs <= 0.0 or realized_pnl_today > -abs(cfg.max_loss_rs))
+            )
+            if can_reverse:
+                opt_type = "CE" if opt_type == "PE" else "PE"
+                direction = "BEAR" if opt_type == "CE" else "BULL"
+                strike = _atm_strike(exit_spot)
+                entry_px = black_76_price(exit_spot, strike, dte_close, bar_iv, cfg.r, opt_type)
+                entry_dt = bar_close_dt
+                entry_spot = exit_spot
+                entry_adx = float(row["adx14"])
+                is_reversal = True
+                in_trade = True
+                trades_today = 2
+            else:
+                day_closed = True
+
+    return {
+        "trades": trades,
+        "metrics": _compute_metrics(trades),
+        "monthly": build_monthly_breakdown(trades),
+    }
+
+
+def main(args: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Backtest OrbOptionSellerDesk (09:20-09:30 ORB + Single Reversal)")
+    parser.add_argument("--data", type=Path, default=Path("data/nifty_vix_5m.parquet"))
+    parser.add_argument("--months", type=int, default=12, help="Trailing months to evaluate (default: 12)")
+    parser.add_argument("--lots", type=int, default=10)
+    parser.add_argument("--min-adx", type=float, default=20.0)
+    parser.add_argument("--max-loss", type=float, default=30000.0)
+    parser.add_argument("--skip-0-1-dte", action="store_true")
+    parser.add_argument("--close-only-stops", action="store_true", help="Check spot SL on 5m bar close only")
+    parser.add_argument("--out-csv", type=Path, default=Path("data/orb_option_seller_1y_trades.csv"))
+    parsed = parser.parse_args(args)
+
+    df = pd.read_parquet(parsed.data)
+    ts_col = "date" if "date" in df.columns else df.columns[0]
+    dts = pd.to_datetime(df[ts_col])
+    max_date = dts.dt.date.max()
+    start_ts = pd.Timestamp(max_date) - pd.DateOffset(months=parsed.months) + pd.Timedelta(days=1)
+    start_date = start_ts.date()
+
+    cfg = OrbSellerBacktestConfig(
+        lots=parsed.lots,
+        min_adx=parsed.min_adx,
+        max_loss_rs=parsed.max_loss,
+        skip_0_1_dte=parsed.skip_0_1_dte,
+        intrabar_stops=not parsed.close_only_stops,
+    )
+    res = run_orb_option_seller_backtest(df, config=cfg, start_date=start_date, end_date=max_date)
+
+    print(f"\n=== OrbOptionSellerDesk Backtest ({start_date} to {max_date}) ===")
+    print(tabulate([res["metrics"]], headers="keys", tablefmt="github", floatfmt=".2f"))
+    print("\n=== Month-by-Month PnL ===")
+    print(tabulate(res["monthly"], headers="keys", tablefmt="github", showindex=False, floatfmt=".2f"))
+
+    if res["trades"]:
+        parsed.out_csv.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(res["trades"]).to_csv(parsed.out_csv, index=False)
+        logger.info("Saved %d trades to %s", len(res["trades"]), parsed.out_csv)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

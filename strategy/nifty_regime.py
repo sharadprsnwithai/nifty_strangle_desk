@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 from notifications.telegram import TelegramNotifier
-from strategy.directional_orb_desk import compute_adx14, compute_mtf_rsi
+from strategy.indicators import compute_adx14, compute_mtf_rsi
 from strategy.option_chain import NIFTY_INDEX_TOKEN
 
 logger = logging.getLogger("strategy.nifty_regime")

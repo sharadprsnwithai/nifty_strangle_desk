@@ -197,55 +197,6 @@ def test_strangle_roll_untested_live_timeout_cancels_and_does_not_double_book_pn
     assert float(state.get("rolled_realized_pnl") or 0.0) == 0.0
 
 
-# --------------------------------------------------------------------------- ORB desk
-
-
-def test_orb_fetch_ltp_returns_zero_for_missing_quote():
-    from strategy.directional_orb_desk import DirectionalOrbDesk
-
-    desk = object.__new__(DirectionalOrbDesk)
-    kite = MagicMock()
-    kite.ltp.return_value = {}
-    assert desk._fetch_ltp(kite, "NFO:SOMETHING") == 0.0
-
-
-def test_orb_direction_normalisation_maps_classifier_vocabulary():
-    from strategy.directional_orb_desk import DirectionalOrbDesk
-
-    assert DirectionalOrbDesk._normalise_direction("BULLISH") == "BULL"
-    assert DirectionalOrbDesk._normalise_direction("BEARISH") == "BEAR"
-    assert DirectionalOrbDesk._normalise_direction("bullish") == "BULL"
-    assert DirectionalOrbDesk._normalise_direction("NEUTRAL") is None
-    assert DirectionalOrbDesk._normalise_direction(None) is None
-
-
-def test_orb_eod_exit_fires_even_when_quote_fetch_fails():
-    """The 15:15 square-off must never depend on a working quote."""
-    from strategy.directional_orb_desk import DirectionalOrbDesk
-
-    desk = object.__new__(DirectionalOrbDesk)
-    desk.mode = "PAPER"
-    desk.state = {
-        "status": "OPEN",
-        "symbol": "NFO:NIFTY26DEC25000CE",
-        "entry_price": 50.0,
-        "quantity": 65,
-        "current_ltp": 48.0,
-        "trailed_to_cost": False,
-        "direction": "BULL",
-    }
-    desk.save_state = MagicMock()
-    desk.exit_position = MagicMock()
-    desk.reconcile_positions = MagicMock(return_value=True)
-    desk._fetch_ltp = MagicMock(side_effect=RuntimeError("quote endpoint down"))
-
-    now = datetime(2026, 11, 30, 15, 20, tzinfo=IST)
-    desk.step(kite=MagicMock(), instruments=[], now_dt=now, exit_cutoff_time=time(15, 15))
-
-    desk.exit_position.assert_called_once()
-    assert desk.exit_position.call_args.args[1] == "EOD_CUTOFF"
-
-
 # --------------------------------------------------------------------------- order manager
 
 
@@ -254,35 +205,6 @@ def test_unknown_paper_order_is_unknown_not_complete():
     status = om.get_order_status("NOT_AN_ORDER")
     assert status["status"] == "UNKNOWN"
     assert status["filled_quantity"] == 0
-
-
-def test_orb_exit_skips_order_when_broker_already_flat(tmp_path):
-    """ORB LIVE exit must check broker positions first and skip buy_to_cover if already flat."""
-    from strategy.directional_orb_desk import DirectionalOrbDesk
-
-    kite = MagicMock()
-    kite.ltp.return_value = {"NFO:NIFTY26DEC0825750CE": {"last_price": 120.0}}
-    kite.positions.return_value = {"net": []}
-
-    om = OrderManager(mode="LIVE", kite=kite)
-    desk = DirectionalOrbDesk(order_manager=om, state_file=tmp_path / "orb.json")
-    desk.state.update({
-        "date": "2026-12-02",
-        "status": "OPEN",
-        "symbol": "NFO:NIFTY26DEC0825750CE",
-        "direction": "BEAR",
-        "opt_type": "CE",
-        "lots": 2,
-        "quantity": 130,
-        "entry_price": 160.0,
-        "current_ltp": 120.0,
-    })
-
-    pnl = desk.exit_position(kite=kite, reason="EOD_CUTOFF", order_type="MARKET")
-    assert pnl == 5200.0
-    assert desk.state["status"] == "CLOSED"
-    assert desk.state["exit_reason"] == "BROKER_RECONCILED"
-    kite.place_order.assert_not_called()
 
 
 def test_strangle_exit_skips_order_when_broker_already_flat(tmp_path):
@@ -312,66 +234,6 @@ def test_strangle_exit_skips_order_when_broker_already_flat(tmp_path):
     assert ok is True
     assert state["ce"]["status"] == "CLOSED"
     assert state["ce"]["exit_reason"] == "BROKER_RECONCILED"
-    kite.place_order.assert_not_called()
-
-
-def test_orb_pending_entry_adopts_broker_short():
-    """An unconfirmed entry that actually filled must be adopted, not left IDLE."""
-    from strategy.directional_orb_desk import DirectionalOrbDesk
-
-    desk = object.__new__(DirectionalOrbDesk)
-    desk.mode = "LIVE"
-    desk.state = {"symbol": "NFO:NIFTY26DEC25000CE", "quantity": 0, "entry_price": 0.0}
-    kite = MagicMock()
-    kite.positions.return_value = {
-        "net": [{"tradingsymbol": "NIFTY26DEC25000CE", "quantity": -65, "average_price": 41.5}]
-    }
-
-    assert desk._adopt_broker_short(kite, "NFO:NIFTY26DEC25000CE") == 65
-    assert desk.state["quantity"] == 65
-    assert desk.state["entry_price"] == 41.5
-
-
-def test_orb_pending_entry_reverts_to_idle_when_broker_confirms_flat():
-    from strategy.directional_orb_desk import DirectionalOrbDesk
-
-    desk = object.__new__(DirectionalOrbDesk)
-    desk.mode = "LIVE"
-    desk.state = {"status": "ENTRY_PENDING", "symbol": "NFO:X", "quantity": 65, "entry_price": 40.0}
-    desk.save_state = MagicMock()
-    kite = MagicMock()
-    kite.positions.return_value = {"net": []}
-
-    assert desk.step(kite=kite, instruments=[], now_dt=datetime(2026, 11, 30, 11, 0)) == "IDLE"
-    assert desk.state["status"] == "IDLE"
-
-
-def test_orb_exit_skips_order_when_broker_already_flat(tmp_path):
-    """ORB LIVE exit must check broker positions first and skip buy_to_cover if already flat."""
-    from strategy.directional_orb_desk import DirectionalOrbDesk
-
-    kite = MagicMock()
-    kite.ltp.return_value = {"NFO:NIFTY26DEC0825750CE": {"last_price": 120.0}}
-    kite.positions.return_value = {"net": []}
-
-    om = OrderManager(mode="LIVE", kite=kite)
-    desk = DirectionalOrbDesk(order_manager=om, state_file=tmp_path / "orb.json")
-    desk.state.update({
-        "date": "2026-12-02",
-        "status": "OPEN",
-        "symbol": "NFO:NIFTY26DEC0825750CE",
-        "direction": "BEAR",
-        "opt_type": "CE",
-        "lots": 2,
-        "quantity": 130,
-        "entry_price": 160.0,
-        "current_ltp": 120.0,
-    })
-
-    pnl = desk.exit_position(kite=kite, reason="EOD_CUTOFF", order_type="MARKET")
-    assert pnl == 5200.0
-    assert desk.state["status"] == "CLOSED"
-    assert desk.state["exit_reason"] == "BROKER_RECONCILED"
     kite.place_order.assert_not_called()
 
 

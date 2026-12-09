@@ -25,7 +25,7 @@ from notifications.formatters import (
 )
 from notifications.telegram import TelegramNotifier
 from strategy.broker_utils import get_broker_net_short, reconcile_pre_exit_short
-from strategy.directional_orb_desk import NIFTY_INDEX_TOKEN, compute_adx14, compute_mtf_rsi
+from strategy.indicators import NIFTY_INDEX_TOKEN, compute_adx14, compute_mtf_rsi
 from strategy.event_calendar import DEFAULT_EVENT_FILE, event_day_name
 from strategy.holidays import is_market_open
 from strategy.ledger import append_trade_ledger, observe_premium, record_exit_diagnostic

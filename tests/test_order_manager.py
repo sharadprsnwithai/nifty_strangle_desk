@@ -310,62 +310,6 @@ def test_order_manager_strips_exchange_prefix_for_live_place_order_and_freeze_sp
     assert mock_kite.place_order.call_args_list[2].kwargs["exchange"] == "NFO"
     assert mock_kite.place_order.call_args_list[2].kwargs["tradingsymbol"] == "NIFTY26D0825750CE"
 
-
-def test_directional_orb_live_entry_and_exit_strip_nfo_prefix(tmp_path):
-    from datetime import date, datetime
-    from strategy.directional_orb_desk import DirectionalOrbDesk
-
-    mock_kite = MagicMock()
-    mock_kite.EXCHANGE_NFO = "NFO"
-    mock_kite.TRANSACTION_TYPE_SELL = "SELL"
-    mock_kite.TRANSACTION_TYPE_BUY = "BUY"
-    mock_kite.ORDER_TYPE_LIMIT = "LIMIT"
-    mock_kite.PRODUCT_MIS = "MIS"
-    mock_kite.VARIETY_REGULAR = "regular"
-    mock_kite.VALIDITY_DAY = "DAY"
-    mock_kite.ltp.return_value = {"NFO:NIFTY26D0825750CE": {"last_price": 167.0}}
-    mock_kite.place_order.side_effect = ["ORD_ORB_SELL", "ORD_ORB_BUY"]
-    mock_kite.order_history.side_effect = [
-        [{"order_id": "ORD_ORB_SELL", "status": "COMPLETE", "filled_quantity": 130, "pending_quantity": 0, "average_price": 166.5}],
-        [{"order_id": "ORD_ORB_BUY", "status": "COMPLETE", "filled_quantity": 130, "pending_quantity": 0, "average_price": 140.0}],
-    ]
-
-    om = OrderManager(mode="LIVE", kite=mock_kite)
-    desk = DirectionalOrbDesk(order_manager=om, state_file=tmp_path / "orb_live.json")
-    instruments = [
-        {
-            "name": "NIFTY",
-            "instrument_type": "CE",
-            "strike": 25750.0,
-            "expiry": date(2099, 12, 8),
-            "tradingsymbol": "NIFTY26D0825750CE",
-            "lot_size": 65,
-        }
-    ]
-    signal = {
-        "direction": "BEAR",
-        "opt_type": "CE",
-        "spot": 25650.0,
-        "orb_low": 25660.0,
-        "orb_high": 25810.0,
-        "twap": 25700.0,
-        "reason": "ORB_BEAR",
-    }
-
-    entered = desk.enter_position(kite=mock_kite, instruments=instruments, signal=signal, lots=2, otm_offset=100)
-    assert entered is True
-    assert desk.state["status"] == "OPEN"
-    assert desk.state["symbol"] == "NFO:NIFTY26D0825750CE"
-    assert mock_kite.place_order.call_args_list[0].kwargs["tradingsymbol"] == "NIFTY26D0825750CE"
-    assert mock_kite.place_order.call_args_list[0].kwargs["exchange"] == "NFO"
-
-    pnl = desk.exit_position(kite=mock_kite, reason="TARGET_HIT", order_type="LIMIT")
-    assert pnl > 0
-    assert desk.state["status"] == "CLOSED"
-    assert mock_kite.place_order.call_args_list[1].kwargs["tradingsymbol"] == "NIFTY26D0825750CE"
-    assert mock_kite.place_order.call_args_list[1].kwargs["exchange"] == "NFO"
-
-
 def test_sliced_order_completed_sibling_does_not_hide_unknown_or_pending_slice():
     mock_kite = MagicMock()
     mock_kite.place_order.side_effect = ["ORD_SLICE_1", "ORD_SLICE_2"]
@@ -426,7 +370,4 @@ def test_order_manager_sell_slice_failure_without_rollback_cancels_only_and_defa
 
     assert mock_kite_rb.place_order.call_count == 3
     assert rb_exc_info.value.placed_order_ids == []
-
-
-
 

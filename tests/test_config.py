@@ -34,6 +34,8 @@ def test_load_config_success(monkeypatch, tmp_path):
 
 def test_load_config_optional_access_token(monkeypatch, tmp_path):
     monkeypatch.delenv("KITE_ACCESS_TOKEN", raising=False)
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
     env_file = tmp_path / ".env"
     env_file.write_text(
         "KITE_API_KEY=test_key\n"

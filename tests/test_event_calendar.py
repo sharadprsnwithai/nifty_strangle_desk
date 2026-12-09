@@ -1,51 +1,10 @@
-"""Tests for the NIFTY event-day calendar and event-day skip in both NIFTY desks."""
-from datetime import date, datetime, time
+"""Tests for the NIFTY event-day calendar and event-day skip in StrangleDesk."""
+from datetime import date, datetime
 from unittest.mock import MagicMock, patch
 
-import pandas as pd
-
 import strategy.strangle_desk as strangle_mod
-from strategy.directional_orb_desk import DirectionalOrbDesk
 from strategy.event_calendar import event_day_name
-from strategy.order_manager import OrderManager
 from strategy.strangle_desk import StrangleDesk
-
-
-def _orb_bars(day: date) -> pd.DataFrame:
-    base_dt = datetime.combine(day, time(9, 15))
-    closes = [25800.0] * 6 + [25840.0, 25860.0]
-    return pd.DataFrame([
-        {
-            "date": base_dt + pd.Timedelta(minutes=5 * i),
-            "open": c - 2.0,
-            "high": c + 5.0,
-            "low": c - 5.0,
-            "close": c,
-            "volume": 0,
-        }
-        for i, c in enumerate(closes)
-    ])
-
-
-def _orb_instruments(exp_date: date):
-    return [
-        {
-            "name": "NIFTY",
-            "instrument_type": "PE",
-            "strike": 25750.0,
-            "expiry": exp_date,
-            "tradingsymbol": "NIFTY26DEC25750PE",
-            "lot_size": 65,
-        },
-        {
-            "name": "NIFTY",
-            "instrument_type": "CE",
-            "strike": 25850.0,
-            "expiry": exp_date,
-            "tradingsymbol": "NIFTY26DEC25850CE",
-            "lot_size": 65,
-        },
-    ]
 
 
 # ----------------------------------------------------------------- event calendar
@@ -106,8 +65,8 @@ def test_strangle_desk_manages_existing_open_position_on_event_day(tmp_path):
         ]
     }
     kite.instruments.return_value = [
-        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26DEC0824200CE", "expiry": "2026-12-08", "strike": 24200, "lot_size": 65},
-        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26DEC0823700PE", "expiry": "2026-12-08", "strike": 23700, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26DEC0824200CE", "expiry": "2099-12-08", "strike": 24200, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26DEC0823700PE", "expiry": "2099-12-08", "strike": 23700, "lot_size": 65},
     ]
     kite.ltp.return_value = {
         "NFO:NIFTY26DEC0824200CE": {"last_price": 10.0},
@@ -122,90 +81,6 @@ def test_strangle_desk_manages_existing_open_position_on_event_day(tmp_path):
     assert res["status"] == "COMPLETED"
     om.sell.assert_not_called()
     assert om.buy_to_cover.call_count == 2
-
-
-# --------------------------------------------------------------- DirectionalOrbDesk
-
-
-def test_orb_desk_skips_new_entry_on_event_day_and_allows_when_disabled(tmp_path):
-    event_day = date(2026, 12, 4)
-    exp_date = date(2026, 12, 8)
-    kite = MagicMock()
-    kite.historical_data.return_value = _orb_bars(event_day).to_dict("records")
-    kite.ltp.return_value = {"NFO:NIFTY26DEC25750PE": {"last_price": 60.0}}
-    notifier = MagicMock()
-
-    desk = DirectionalOrbDesk(
-        order_manager=OrderManager(mode="PAPER"),
-        state_file=tmp_path / "orb.json",
-        notifier=notifier,
-    )
-    now_dt = datetime.combine(event_day, time(9, 51))
-    s1 = desk.step(kite=kite, instruments=_orb_instruments(exp_date), lots=1, min_adx=0.0,
-                   use_rsi_filter=False, enforce_regime=False, now_dt=now_dt)
-    s2 = desk.step(kite=kite, instruments=_orb_instruments(exp_date), lots=1, min_adx=0.0,
-                   use_rsi_filter=False, enforce_regime=False, now_dt=datetime.combine(event_day, time(10, 0)))
-
-    assert s1 == "SKIPPED_EVENT_DAY"
-    assert s2 == "SKIPPED_EVENT_DAY"
-    assert notifier.send_message.call_count == 1
-    kite.historical_data.assert_not_called()
-
-    # Overriding with skip_event_days=False still works once a fresh IDLE state is active
-    desk2 = DirectionalOrbDesk(order_manager=OrderManager(mode="PAPER"), state_file=tmp_path / "orb2.json")
-    s3 = desk2.step(kite=kite, instruments=_orb_instruments(exp_date), lots=1, min_adx=0.0,
-                    use_rsi_filter=False, enforce_regime=False, skip_event_days=False, now_dt=now_dt)
-    assert s3 == "OPEN"
-
-
-def test_orb_desk_still_exits_open_position_on_event_day(tmp_path):
-    event_day = date(2026, 12, 4)
-    state_file = tmp_path / "orb_open.json"
-    om = OrderManager(mode="PAPER")
-    desk = DirectionalOrbDesk(order_manager=om, state_file=state_file)
-    desk.state.update({
-        "date": event_day.isoformat(),
-        "status": "OPEN",
-        "symbol": "NFO:NIFTY26DEC25750PE",
-        "direction": "BULL",
-        "opt_type": "PE",
-        "quantity": 65,
-        "entry_price": 60.0,
-    })
-    desk.save_state()
-
-    kite = MagicMock()
-    kite.ltp.return_value = {"NFO:NIFTY26DEC25750PE": {"last_price": 30.0}}
-    status = desk.step(kite=kite, instruments=[], now_dt=datetime.combine(event_day, time(15, 15)))
-    assert status == "CLOSED"
-    assert desk.state["exit_reason"] == "EOD_CUTOFF"
-
-
-def test_orb_desk_entry_pending_adopts_broker_short_on_event_day(tmp_path):
-    event_day = date(2026, 12, 4)
-    kite = MagicMock()
-    kite.positions.return_value = {
-        "net": [{"tradingsymbol": "NIFTY26DEC25750PE", "quantity": -65, "average_price": 62.0}]
-    }
-    kite.ltp.return_value = {"NFO:NIFTY26DEC25750PE": {"last_price": 55.0}}
-
-    om = OrderManager(mode="LIVE", kite=kite)
-    desk = DirectionalOrbDesk(order_manager=om, state_file=tmp_path / "orb_pending.json")
-    desk.state.update({
-        "date": event_day.isoformat(),
-        "status": "ENTRY_PENDING",
-        "symbol": "NFO:NIFTY26DEC25750PE",
-        "direction": "BULL",
-        "opt_type": "PE",
-        "quantity": 65,
-        "entry_price": 60.0,
-    })
-    desk.save_state()
-
-    status = desk.step(kite=kite, instruments=[], now_dt=datetime.combine(event_day, time(11, 0)))
-    assert status == "OPEN"
-    assert desk.state["quantity"] == 65
-    assert desk.state["entry_price"] == 62.0
 
 
 def test_run_strategy_cli_forwards_skip_event_days_flag(tmp_path, monkeypatch):
