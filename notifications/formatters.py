@@ -340,3 +340,48 @@ def format_nifty_regime_classified(
         f"Morning Range: {float(range_pct):.2f}% | India VIX: {html.escape(str(india_vix))}\n"
         f"<i>Rationale:</i> {html.escape(rationale)}"
     )
+
+
+def format_mcx_spread_entry(
+    mode: str,
+    symbol: str,
+    direction: str,
+    short_tsym: str,
+    long_tsym: str,
+    lots: int,
+    credit: float,
+    spot: float,
+    ema20: float,
+    dte_cal: int,
+) -> str:
+    return (
+        f"🟡 <b>[MCX-{html.escape(mode)}] {html.escape(symbol)} {html.escape(direction)} ENTRY</b>\n"
+        f"• <b>SELL:</b> <code>{html.escape(short_tsym)}</code> x {lots}\n"
+        f"• <b>BUY Hedge:</b> <code>{html.escape(long_tsym)}</code> x {lots}\n"
+        f"• <b>Net Credit:</b> ₹{credit:,.2f}/unit | <b>DTE:</b> {dte_cal}d\n"
+        f"• <b>Fut Spot:</b> {spot:,.1f} | <b>EMA20:</b> {ema20:,.1f}"
+    )
+
+
+def format_mcx_spread_exit(
+    mode: str,
+    symbol: str,
+    reason: str,
+    short_tsym: str,
+    long_tsym: str,
+    entry_credit: float,
+    exit_spread: float,
+    net_pnl: float,
+    costs: float,
+) -> str:
+    emoji = "✅" if net_pnl >= 0 else "❌"
+    return (
+        f"{emoji} <b>[MCX-{html.escape(mode)}] {html.escape(symbol)} EXIT ({html.escape(reason)})</b>\n"
+        f"• <b>Short:</b> <code>{html.escape(short_tsym)}</code> | <b>Long:</b> <code>{html.escape(long_tsym)}</code>\n"
+        f"• <b>Credit:</b> ₹{entry_credit:,.2f} → <b>Buyback:</b> ₹{exit_spread:,.2f}\n"
+        f"• <b>Costs:</b> ₹{costs:,.2f} | <b>Net P&amp;L:</b> ₹{net_pnl:+,.2f}"
+    )
+
+
+def format_mcx_spread_error(err_msg: str) -> str:
+    return f"🚨 <b>MCX Spread Desk Error</b>: {html.escape(err_msg)}"

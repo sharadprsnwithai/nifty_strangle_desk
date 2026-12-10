@@ -2,13 +2,14 @@ import os
 import json
 import logging
 import time
-import tempfile
 from datetime import date, datetime, time as dt_time, timedelta
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
 from kiteconnect import KiteConnect
 from kite.client import is_token_error
-from strategy.order_manager import OrderManager
+from notifications.formatters import format_state_fallback_warning
+from strategy.protocols import OrderExecutionPort
+from strategy.state_store import JsonStateStore
 from strategy.option_chain import (
     DEFAULT_MIN_LEG_PREMIUM,
     find_strangle_strikes,
@@ -79,7 +80,7 @@ class StrangleDesk:
 
     def __init__(
         self,
-        order_manager: OrderManager,
+        order_manager: OrderExecutionPort,
         state_file: Optional[Path] = None,
         notifier: Optional[TelegramNotifier] = None,
         regime_file: Optional[Path | str] = None,
@@ -93,6 +94,7 @@ class StrangleDesk:
         self.regime_file = Path(regime_file) if regime_file is not None else (self.state_file.parent / "nifty_regime.json")
         self.regime_classifier = regime_classifier
         self.event_file = Path(event_file) if event_file is not None else DEFAULT_EVENT_FILE
+        self._store = JsonStateStore(self.state_file, enable_fallback=True, on_fallback=self._handle_state_fallback)
         self.state: Optional[Dict[str, Any]] = None
 
     def get_regime(self, kite: Any = None, now_dt: Optional[datetime] = None) -> Optional[str]:
@@ -121,59 +123,38 @@ class StrangleDesk:
 
         return None
 
+    def _handle_state_fallback(self, primary: Path, err: Exception, fallback: Path) -> None:
+        if self.notifier:
+            try:
+                self.notifier.send_message(format_state_fallback_warning(primary, err, fallback))
+            except Exception as notify_err:
+                logger.warning("Telegram state-fallback alert failed: %s", notify_err)
+
+    def _get_store(self) -> JsonStateStore:
+        store = getattr(self, "_store", None)
+        resolved = Path(self.state_file).resolve()
+        if store is None or store.state_file != resolved:
+            store = JsonStateStore(resolved, enable_fallback=True, on_fallback=self._handle_state_fallback)
+            self._store = store
+        return store
+
     def _get_fallback_file(self) -> Path:
-        fallback_dir = Path(tempfile.gettempdir()) / "trading_state"
-        return fallback_dir / self.state_file.name
+        return self._get_store().fallback_file
 
     def save_state(self, state: Dict[str, Any]) -> None:
         """Atomically saves strangle state to disk with fallback resilience against filesystem/mount errors."""
         self.state = state
-        try:
-            self.state_file.parent.mkdir(parents=True, exist_ok=True)
-            temp_file = self.state_file.with_suffix(".tmp")
-            temp_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
-            temp_file.replace(self.state_file)
-        except Exception as e:
-            logger.error("Primary state save failed at %s (%s). Attempting fallback...", self.state_file, e)
-            try:
-                fallback_file = self._get_fallback_file()
-                fallback_file.parent.mkdir(parents=True, exist_ok=True)
-                temp_fallback = fallback_file.with_suffix(".tmp")
-                temp_fallback.write_text(json.dumps(state, indent=2), encoding="utf-8")
-                temp_fallback.replace(fallback_file)
-                logger.warning("Strangle state saved to fallback path: %s", fallback_file)
-                if self.notifier:
-                    self.notifier.send_message(
-                        f"⚠️ <b>State Warning</b>: Primary state save failed at <code>{self.state_file}</code> ({e}). "
-                        f"State saved to fallback <code>{fallback_file}</code>."
-                    )
-            except Exception as fb_err:
-                logger.critical("All state save attempts failed: %s (Fallback error: %s). Preserving state in memory.", e, fb_err)
+        self._get_store().save(state)
 
     def load_state(self) -> Optional[Dict[str, Any]]:
-        target_file = self.state_file
-        if not target_file.exists():
-            fallback_file = self._get_fallback_file()
-            if fallback_file.exists():
-                logger.info("Primary state file not found; loading from fallback: %s", fallback_file)
-                target_file = fallback_file
-            else:
-                return None
-        try:
-            content = target_file.read_text(encoding="utf-8")
-            self.state = json.loads(content)
-            return self.state
-        except Exception as e:
-            logger.error("Failed to load state from %s: %s", target_file, e)
+        loaded = self._get_store().load()
+        if loaded is None:
             return None
+        self.state = loaded
+        return self.state
 
     def clear_state(self) -> None:
-        for f in (self.state_file, self._get_fallback_file()):
-            if f.exists():
-                try:
-                    f.unlink()
-                except Exception as e:
-                    logger.warning("Could not delete state file %s: %s", f, e)
+        self._get_store().clear()
         self.state = None
 
     def _record_completed_ledger(self, state: Dict[str, Any], exit_reason: str = "") -> None:

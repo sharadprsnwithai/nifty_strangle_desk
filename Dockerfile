@@ -1,7 +1,8 @@
-# Multi-stage production Dockerfile for Sharad's NIFTY Desks
+# Multi-stage production Dockerfile for Sharad's NIFTY & MCX Desks
 # Targets:
 #   - runtime (default): minimal image for strangle-desk
-#   - directional-orb: pandas + numpy runtime for directional-orb-desk
+#   - orb-option-seller: runtime for orb-option-seller-desk
+#   - mcx-goldm-spread: runtime for mcx-goldm-spread-desk
 
 FROM python:3.12-slim-bookworm AS builder-base
 
@@ -41,7 +42,7 @@ COPY config.py main.py run_strategy.py ./
 COPY kite/ ./kite/
 COPY notifications/ ./notifications/
 COPY strategy/ ./strategy/
-COPY scripts/run_orb_option_seller_desk.py ./scripts/
+COPY scripts/run_orb_option_seller_desk.py scripts/run_mcx_goldm_spread_desk.py ./scripts/
 
 RUN mkdir -p /app/data /app/logs
 
@@ -56,3 +57,8 @@ COPY --from=builder-runtime /app/.venv /app/.venv
 FROM runtime AS orb-option-seller
 ENTRYPOINT ["python", "scripts/run_orb_option_seller_desk.py"]
 CMD ["--paper", "--lots", "10", "--poll", "5", "--entry-cutoff", "15:00", "--exit-time", "15:10", "--min-adx", "20"]
+
+
+FROM runtime AS mcx-goldm-spread
+ENTRYPOINT ["python", "scripts/run_mcx_goldm_spread_desk.py"]
+CMD ["--paper", "--symbol", "GOLDM", "--lots", "2", "--poll", "60", "--state-file", "/app/data/mcx_goldm_spread_state.json"]

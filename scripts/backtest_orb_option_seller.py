@@ -61,6 +61,7 @@ class OrbSellerBacktestConfig:
     skip_event_days: bool = True
     skip_0_1_dte: bool = False
     max_loss_rs: float = 30000.0
+    profit_target_rs: float = 0.0
     slippage: float = 0.50
     iv: float = 0.13
     r: float = 0.065
@@ -361,6 +362,8 @@ def run_orb_option_seller_backtest(
                 total_pnl_close = realized_pnl_today + (entry_px - cur_ltp) * qty
                 if cfg.max_loss_rs > 0 and total_pnl_close <= -abs(cfg.max_loss_rs):
                     exit_reason = "MAX_LOSS_CAP"
+                elif cfg.profit_target_rs > 0 and total_pnl_close >= cfg.profit_target_rs:
+                    exit_reason = "PROFIT_TARGET"
                 else:
                     spot_stop_hit = False
                     if opt_type == "PE" and (low_px <= range_low if cfg.intrabar_stops else close_px <= range_low):
@@ -440,6 +443,7 @@ def main(args: Optional[List[str]] = None) -> int:
     parser.add_argument("--lots", type=int, default=10)
     parser.add_argument("--min-adx", type=float, default=20.0)
     parser.add_argument("--max-loss", type=float, default=30000.0)
+    parser.add_argument("--profit-target", type=float, default=0.0, help="Daily profit target in Rs (0 = disabled)")
     parser.add_argument("--skip-0-1-dte", action="store_true")
     parser.add_argument("--close-only-stops", action="store_true", help="Check spot SL on 5m bar close only")
     parser.add_argument("--out-csv", type=Path, default=Path("data/orb_option_seller_1y_trades.csv"))
@@ -456,6 +460,7 @@ def main(args: Optional[List[str]] = None) -> int:
         lots=parsed.lots,
         min_adx=parsed.min_adx,
         max_loss_rs=parsed.max_loss,
+        profit_target_rs=parsed.profit_target,
         skip_0_1_dte=parsed.skip_0_1_dte,
         intrabar_stops=not parsed.close_only_stops,
     )

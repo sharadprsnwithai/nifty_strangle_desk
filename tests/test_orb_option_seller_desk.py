@@ -756,3 +756,28 @@ def test_empty_bars_does_not_skip_bar_and_reversal_pending_recovers(tmp_path: Pa
     assert desk.state["opt_type"] == "CE"
     assert desk.state["trades_today"] == 2
     assert desk.state["reversal_pending"] is False
+
+
+def test_orb_desk_state_fallback_triggers_telegram_alert(tmp_path: Path) -> None:
+    notifier_msgs: List[str] = []
+
+    class _Notifier:
+        def send_message(self, msg: str) -> None:
+            notifier_msgs.append(msg)
+
+    desk = OrbOptionSellerDesk(
+        OrderManager(mode="PAPER"),
+        state_file=tmp_path / "orb_state.json",
+        notifier=_Notifier(),  # type: ignore[arg-type]
+        event_file=tmp_path / "no_events.json",
+    )
+    fallback_path = desk._store.fallback_file
+    if fallback_path.exists():
+        fallback_path.unlink()
+
+    with patch.object(desk._store, "_atomic_write_json", side_effect=[OSError("disk full"), None]):
+        desk.save_state()
+
+    assert len(notifier_msgs) == 1
+    assert "State Warning" in notifier_msgs[0]
+    assert "disk full" in notifier_msgs[0]

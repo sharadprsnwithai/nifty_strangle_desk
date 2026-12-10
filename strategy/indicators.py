@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Optional
+from typing import Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -81,3 +81,67 @@ def compute_adx14(df: pd.DataFrame) -> pd.Series:
     minus_di = 100.0 * pd.Series(minus_dm, index=df.index).ewm(alpha=1 / 14, adjust=False).mean() / atr14
     dx = 100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
     return dx.ewm(alpha=1 / 14, adjust=False).mean().fillna(0.0)
+
+
+def compute_supertrend(
+    df: pd.DataFrame,
+    period: int = 10,
+    multiplier: float = 3.0,
+) -> Tuple[pd.Series, pd.Series]:
+    """Compute standard Wilder ATR Supertrend returning (st_val, st_dir in {+1, -1})."""
+    if period <= 0:
+        raise ValueError(f"period must be positive, got {period}")
+    if multiplier <= 0:
+        raise ValueError(f"multiplier must be positive, got {multiplier}")
+
+    n = len(df)
+    if n == 0:
+        return pd.Series(dtype=float, index=df.index), pd.Series(dtype=int, index=df.index)
+
+    high = df["high"].astype(float).to_numpy()
+    low = df["low"].astype(float).to_numpy()
+    close = df["close"].astype(float).to_numpy()
+
+    prev_c = np.roll(close, 1)
+    prev_c[0] = close[0]
+    tr = np.maximum(high - low, np.maximum(np.abs(high - prev_c), np.abs(low - prev_c)))
+    atr = pd.Series(tr).ewm(alpha=1.0 / period, adjust=False).mean().to_numpy()
+
+    hl2 = 0.5 * (high + low)
+    upper_basic = hl2 + multiplier * atr
+    lower_basic = hl2 - multiplier * atr
+
+    upper = np.copy(upper_basic)
+    lower = np.copy(lower_basic)
+    st_val = np.zeros(n, dtype=float)
+    st_dir = np.ones(n, dtype=int)
+
+    for i in range(1, n):
+        upper[i] = (
+            upper_basic[i]
+            if (upper_basic[i] < upper[i - 1] or close[i - 1] > upper[i - 1])
+            else upper[i - 1]
+        )
+        lower[i] = (
+            lower_basic[i]
+            if (lower_basic[i] > lower[i - 1] or close[i - 1] < lower[i - 1])
+            else lower[i - 1]
+        )
+
+        if st_dir[i - 1] == 1:
+            if close[i] < lower[i]:
+                st_dir[i] = -1
+                st_val[i] = upper[i]
+            else:
+                st_dir[i] = 1
+                st_val[i] = lower[i]
+        else:
+            if close[i] > upper[i]:
+                st_dir[i] = 1
+                st_val[i] = lower[i]
+            else:
+                st_dir[i] = -1
+                st_val[i] = upper[i]
+
+    st_val[0] = lower[0]
+    return pd.Series(st_val, index=df.index), pd.Series(st_dir, index=df.index)

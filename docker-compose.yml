@@ -56,5 +56,33 @@ services:
       - ./.env:/app/.env
     entrypoint: ["python", "scripts/run_orb_option_seller_desk.py"]
     # Live Production (10 Lots, 09:20-09:30 Range Break + Single Reversal, TWAP/EMA/ADX/MTF-RSI, 5s candle buffer, no daily max-loss cap, 15:10 square-off):
-    command: ["--live", "--lots", "10", "--poll", "5", "--candle-buffer", "5", "--entry-cutoff", "15:00", "--exit-time", "15:10", "--min-adx", "20"]
+    command: ["--live", "--lots", "10", "--poll", "5", "--candle-buffer", "5", "--entry-cutoff", "15:00", "--exit-time", "15:15", "--min-adx", "20"]
+
+  mcx-goldm-spread-desk:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: mcx-goldm-spread
+    container_name: mcx_goldm_spread_desk
+    image: ${DOCKER_USER:-sharadprsn}/mcx_goldm_spread_desk:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=Asia/Kolkata
+      - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-5}
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./.env:/app/.env
+    entrypoint: ["python", "scripts/run_mcx_goldm_spread_desk.py"]
+    # Paper Mode (GOLDM Only, 2 Lots, Final 4-10 DTE Positional Credit Spreads, Atomic JSON state in /app/data/mcx_goldm_spread_state.json):
+    command: ["--paper", "--symbol", "GOLDM", "--lots", "2", "--poll", "60", "--state-file", "/app/data/mcx_goldm_spread_state.json"]
 

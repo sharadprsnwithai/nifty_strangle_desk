@@ -177,3 +177,17 @@ def test_purge_old_logs_deletes_older_than_10_days(tmp_path):
     assert "strangle_desk_2026-10-27.log" not in remaining_names
     assert "strangle_desk_2026-10-08.log" not in remaining_names
     assert "old_backup.log" not in remaining_names
+
+
+def test_purge_old_logs_preserves_all_active_desk_logs(tmp_path):
+    today = datetime.date(2026, 11, 7)
+    past_ts = (datetime.datetime(2026, 11, 7) - datetime.timedelta(days=20)).timestamp()
+    active_names = ("strangle_desk.log", "etf_swing.log", "orb_option_seller_desk.log", "mcx_goldm_spread_desk.log")
+    for name in active_names:
+        p = tmp_path / name
+        p.write_text("active log", encoding="utf-8")
+        os.utime(p, (past_ts, past_ts))
+
+    deleted = purge_old_logs(tmp_path, max_age_days=5, reference_date=today)
+    assert deleted == []
+    assert {f.name for f in tmp_path.iterdir()} == set(active_names)

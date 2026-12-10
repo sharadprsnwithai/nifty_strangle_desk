@@ -22,6 +22,7 @@ from notifications.formatters import (
     format_orb_exit,
     format_orb_partial_exit,
     format_orb_skipped_event,
+    format_state_fallback_warning,
 )
 from notifications.telegram import TelegramNotifier
 from strategy.broker_utils import get_broker_net_short, reconcile_pre_exit_short
@@ -243,20 +244,31 @@ class OrbOptionSellerDesk:
         )
         self.state_file = Path(state_file) if state_file else (data_dir / default_name)
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        self._store = JsonStateStore(self.state_file, enable_fallback=True)
+        self._store = JsonStateStore(self.state_file, enable_fallback=True, on_fallback=self._handle_state_fallback)
         self.event_file = Path(event_file) if event_file is not None else DEFAULT_EVENT_FILE
         self.state: Dict[str, Any] = self._load_or_init_state()
 
+    def _handle_state_fallback(self, primary: Path, err: Exception, fallback: Path) -> None:
+        logger.warning("[%s] Primary state save failed at %s (%s); fell back to %s.", self.mode, primary, err, fallback)
+        self._notify(format_state_fallback_warning(primary, err, fallback))
+
+    def _get_store(self) -> JsonStateStore:
+        store = getattr(self, "_store", None)
+        resolved = Path(self.state_file).resolve()
+        if store is None or store.state_file != resolved:
+            store = JsonStateStore(resolved, enable_fallback=True, on_fallback=self._handle_state_fallback)
+            self._store = store
+        return store
+
     def _load_or_init_state(self) -> Dict[str, Any]:
         today_str = _now_ist_naive().strftime("%Y-%m-%d")
-        data = self._store.load()
+        data = self._get_store().load()
         if isinstance(data, dict) and data.get("date") == today_str and data.get("mode", self.mode) == self.mode:
             return OrbSellerState.from_dict(data).to_dict()
         return OrbSellerState.empty(today_str, self.mode).to_dict()
 
     def save_state(self) -> None:
-        store = getattr(self, "_store", None) or JsonStateStore(self.state_file, enable_fallback=True)
-        store.save(self.state)
+        self._get_store().save(self.state)
         self._last_state_save_ts = py_time.time()
 
     def _notify(self, msg: str) -> None:

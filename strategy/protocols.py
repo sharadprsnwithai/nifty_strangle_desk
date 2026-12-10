@@ -41,6 +41,15 @@ class OrderExecutionPort(Protocol):
         **kwargs: Any,
     ) -> Dict[str, Any]: ...
 
+    def buy(
+        self,
+        symbol: str,
+        quantity: int,
+        price: float,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Dict[str, Any]: ...
+
     def buy_to_cover(
         self,
         symbol: str,

@@ -1,5 +1,5 @@
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 import pytest
 from strategy.order_manager import OrderManager
 from strategy.strangle_desk import StrangleDesk
@@ -371,4 +371,59 @@ def test_order_manager_sell_slice_failure_without_rollback_cancels_only_and_defa
 
     assert mock_kite_rb.place_order.call_count == 3
     assert rb_exc_info.value.placed_order_ids == []
+
+
+def test_strangle_desk_accepts_execution_port_and_state_fallback_alert(tmp_path):
+    from strategy.protocols import OrderExecutionPort
+
+    class _StubPort:
+        mode = "PAPER"
+        kite = None
+        lot_size = 65
+
+        def set_lot_size(self, lot_size: int) -> None:
+            self.lot_size = lot_size
+
+        def sell(self, symbol: str, quantity: int, price: float, *args, **kwargs):
+            return {"order_id": "S1", "status": "COMPLETE", "filled_quantity": quantity, "average_price": price}
+
+        def buy(self, symbol: str, quantity: int, price: float, *args, **kwargs):
+            return {"order_id": "B1", "status": "COMPLETE", "filled_quantity": quantity, "average_price": price}
+
+        def buy_to_cover(self, symbol: str, quantity: int, price: float, *args, **kwargs):
+            return {"order_id": "C1", "status": "COMPLETE", "filled_quantity": quantity, "average_price": price}
+
+        def get_order_status(self, order_id: str):
+            return {"order_id": order_id, "status": "COMPLETE", "filled_quantity": 0, "average_price": 0.0}
+
+        def cancel_order(self, order_id: str) -> bool:
+            return True
+
+    port = _StubPort()
+    assert isinstance(port, OrderExecutionPort)
+
+    sent = []
+
+    class _FlakyNotifier:
+        def send_message(self, msg: str) -> None:
+            sent.append(msg)
+            if len(sent) == 2:
+                raise RuntimeError("telegram down")
+
+    state_file = tmp_path / "strangle_state.json"
+    desk = StrangleDesk(order_manager=port, state_file=state_file, notifier=_FlakyNotifier())
+    assert desk._get_fallback_file() == desk._store.fallback_file
+
+    with patch.object(desk._store, "_atomic_write_json", side_effect=[OSError("mount ro"), None]):
+        desk.save_state({"status": "OPEN"})
+    assert len(sent) == 1
+    assert "State Warning" in sent[0]
+    assert "mount ro" in sent[0]
+
+    # Even if notifier raises on fallback, save_state must not propagate it
+    with patch.object(desk._store, "_atomic_write_json", side_effect=[OSError("mount ro"), None]):
+        desk.save_state({"status": "OPEN"})
+    assert len(sent) == 2
+
+    desk.clear_state()
 
