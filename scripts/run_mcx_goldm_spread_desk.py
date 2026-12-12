@@ -76,8 +76,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--symbol", default="GOLDM", choices=["GOLDM", "SILVERM"], help="MCX instrument (default: GOLDM)")
     parser.add_argument("--lots", type=int, default=2, help="Number of lots (default: 2)")
     parser.add_argument("--entry-time", default="18:00", help="Daily entry evaluation IST HH:MM (default: 18:00)")
-    parser.add_argument("--dte-min", type=int, default=5, help="Minimum calendar DTE for entry (default: 5)")
-    parser.add_argument("--dte-max", type=int, default=14, help="Maximum calendar DTE for entry (default: 14)")
+    parser.add_argument("--dte-min", type=int, default=4, help="Minimum calendar DTE for entry (default: 4)")
+    parser.add_argument("--dte-max", type=int, default=10, help="Maximum calendar DTE for entry (default: 10)")
+    parser.add_argument("--tp-pct", type=float, default=0.50, help="Take-profit decay fraction (default: 0.50)")
+    parser.add_argument("--one-trade-per-expiry", action="store_true", help="Block re-entry in same expiry even after TP")
     parser.add_argument("--poll", type=int, default=60, help="Poll interval seconds (default: 60)")
     parser.add_argument("--ignore-holidays", action="store_true", help="Bypass MCX session/holiday clock checks")
     parser.add_argument("--once", action="store_true", help="Run a single step and exit (PAPER only)")
@@ -113,6 +115,8 @@ def main(args: Optional[Sequence[str]] = None) -> int:
         product="NRML",
         dte_min=parsed.dte_min,
         dte_max=parsed.dte_max,
+        tp_pct=parsed.tp_pct,
+        one_trade_per_expiry=parsed.one_trade_per_expiry,
         entry_time_ist=parsed.entry_time,
         poll_interval_sec=parsed.poll,
         ignore_holidays=parsed.ignore_holidays,

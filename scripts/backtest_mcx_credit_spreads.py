@@ -33,8 +33,13 @@ def run_mcx_credit_spreads(
     symbol: str,
     lots: int = 2,
     months: int = 12,
+    dte_min: int = 4,
+    dte_max: int = 10,
     tp_pct: float = 0.50,
     sl_mult: float = 2.0,
+    one_trade_per_expiry: bool = False,
+    min_credit_abs: float = 10.0,
+    min_credit_width_ratio: float = 0.05,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     sym = symbol.upper()
     inst = MCX_MINI_CONFIGS[sym]
@@ -64,6 +69,7 @@ def run_mcx_credit_spreads(
     qty = lots * spec.lot_size
     trades: List[Dict[str, Any]] = []
     pos: Optional[Dict[str, Any]] = None
+    blocked_expiry: Optional[date] = None
 
     for idx, row in daily.iterrows():
         if int(idx) < 20:
@@ -86,13 +92,15 @@ def run_mcx_credit_spreads(
 
             reason = ""
             if t_date >= expiry or (expiry - t_date).days <= 1:
-                reason = "EXPIRY"
+                reason = "EXPIRY_T_MINUS_1"
             elif spread_cur <= pos["credit"] * (1.0 - tp_pct):
-                reason = "TP_50"
+                reason = f"TP_{int(round(tp_pct * 100))}"
             elif spread_cur >= pos["credit"] * sl_mult:
                 reason = "SL_100"
 
             if reason:
+                if one_trade_per_expiry:
+                    blocked_expiry = expiry
                 exit_fee = (
                     compute_order_charges("BUY", short_exit, spec.lot_size, lots)["total"]
                     + compute_order_charges("SELL", long_exit, spec.lot_size, lots)["total"]
@@ -119,7 +127,9 @@ def run_mcx_credit_spreads(
 
         expiry = resolve_mcx_monthly_expiry(t_date, inst.expiry_day_of_month)
         cal_dte = (expiry - t_date).days
-        if not (4 <= cal_dte <= 10):
+        if not (dte_min <= cal_dte <= dte_max):
+            continue
+        if one_trade_per_expiry and blocked_expiry == expiry:
             continue
 
         if spot > ema20 and ema20 > prev_ema20:
@@ -144,7 +154,10 @@ def run_mcx_credit_spreads(
         short_ent = compute_fill_price("SELL", sb, sa, spec.tick_size, lots)
         long_ent = compute_fill_price("BUY", lb, la, spec.tick_size, lots)
         credit = round(short_ent - long_ent, 2)
-        if credit <= spec.tick_size * 2:
+        width = abs(short_k - long_k)
+        if credit <= max(spec.tick_size * 2, min_credit_abs):
+            continue
+        if width > 0 and (credit / width) < min_credit_width_ratio:
             continue
 
         entry_fee = (
@@ -172,12 +185,30 @@ def main() -> int:
     parser.add_argument("--symbols", nargs="+", default=["GOLDM", "SILVERM", "CRUDEM"], choices=list(MCX_MINI_CONFIGS))
     parser.add_argument("--lots", type=int, default=2)
     parser.add_argument("--months", type=int, default=12)
+    parser.add_argument("--dte-min", type=int, default=4)
+    parser.add_argument("--dte-max", type=int, default=10)
+    parser.add_argument("--tp-pct", type=float, default=0.50)
+    parser.add_argument("--sl-mult", type=float, default=2.0)
+    parser.add_argument("--one-trade-per-expiry", action="store_true")
     args = parser.parse_args()
 
     for sym in args.symbols:
         bars = fetch_mcx_bars(sym, period="2y", force_yf=True)
-        tdf, summary = run_mcx_credit_spreads(bars, sym, lots=args.lots, months=args.months)
-        print(f"\n=== MCX {sym} Final-10-DTE Credit Spreads ({args.months}M, {args.lots} lots) ===")
+        tdf, summary = run_mcx_credit_spreads(
+            bars,
+            sym,
+            lots=args.lots,
+            months=args.months,
+            dte_min=args.dte_min,
+            dte_max=args.dte_max,
+            tp_pct=args.tp_pct,
+            sl_mult=args.sl_mult,
+            one_trade_per_expiry=args.one_trade_per_expiry,
+        )
+        print(
+            f"\n=== MCX {sym} {args.dte_min}-{args.dte_max} DTE Credit Spreads "
+            f"({args.months}M, {args.lots} lots, TP={int(round(args.tp_pct * 100))}%, 1/exp={args.one_trade_per_expiry}) ==="
+        )
         print(summary)
         if not tdf.empty:
             tdf.to_csv(ROOT_DIR / "data" / f"backtest_mcx_{sym.lower()}_credit_spreads_{args.months}m.csv", index=False)

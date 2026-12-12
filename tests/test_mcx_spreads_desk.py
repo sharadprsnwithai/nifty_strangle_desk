@@ -112,12 +112,12 @@ def test_desk_paper_entry_json_persistence_and_tp50_exit(tmp_path: Path) -> None
     assert desk2.state.long_filled_qty == 2
     assert desk2.state.short_filled_qty == 2
 
-    # Dec 24, 2026 at 14:00 IST -> spread decays to <= 35% of entry credit -> TP_65 exit
+    # Dec 24, 2026 at 14:00 IST -> spread decays to <= 50% of entry credit -> TP_50 exit
     kite.short_bid, kite.short_ask = 650.0, 660.0
     kite.long_bid, kite.long_ask = 260.0, 270.0
     res2 = desk2.step(now_ist=datetime(2026, 12, 24, 14, 0))
     assert res2["action"] == "EXITED"
-    assert res2["reason"] == "TP_65"
+    assert res2["reason"] == "TP_50"
     assert res2["net_pnl"] > 0
     assert desk2.state.status == "IDLE"
     assert len(desk2.state.closed_trades) == 1
@@ -154,7 +154,16 @@ def test_desk_blocks_same_expiry_reentry_after_sl_100(tmp_path: Path) -> None:
 
 def test_desk_blocks_same_expiry_reentry_after_tp_65(tmp_path: Path) -> None:
     state_path = tmp_path / "mcx_goldm_spread_state.json"
-    cfg = McxSpreadConfig(symbol="GOLDM", lots=2, mode="PAPER", state_file=str(state_path))
+    cfg = McxSpreadConfig(
+        symbol="GOLDM",
+        lots=2,
+        mode="PAPER",
+        dte_min=5,
+        dte_max=14,
+        tp_pct=0.65,
+        one_trade_per_expiry=True,
+        state_file=str(state_path),
+    )
     kite = FakeKite()
     desk = McxGoldmSpreadDesk(
         kite=kite,
@@ -329,8 +338,8 @@ def test_desk_emits_structured_decision_and_warning_logs(tmp_path: Path, caplog:
     kite.long_bid, kite.long_ask = 260.0, 270.0
     res_exit = desk.step(now_ist=datetime(2026, 12, 24, 14, 0))
     assert res_exit["action"] == "EXITED"
-    assert any("Exit triggered (TP_65)" in r.message and r.levelno == logging.INFO for r in caplog.records)
-    assert any("Spread EXITED (TP_65)" in r.message and r.levelno == logging.INFO for r in caplog.records)
+    assert any("Exit triggered (TP_50)" in r.message and r.levelno == logging.INFO for r in caplog.records)
+    assert any("Spread EXITED (TP_50)" in r.message and r.levelno == logging.INFO for r in caplog.records)
 
 
 def test_desk_live_reconciliation_empty_and_sign_guards(tmp_path: Path, caplog: Any) -> None:
