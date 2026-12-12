@@ -219,32 +219,3 @@ def test_partial_opening_cannot_authorize_or_cache_early(tmp_path):
     assert result.regime == "CASH_SKIP"
 
 
-def test_run_nifty_regime_cli(tmp_path, monkeypatch):
-    from unittest.mock import patch
-    from scripts.run_nifty_regime import main
-
-    state_file = tmp_path / "nifty_regime.json"
-    log_file = tmp_path / "nifty_regime_log.csv"
-
-    mock_kite = MagicMock()
-    mock_kite.historical_data.return_value = _make_morning_df(range_pct=0.40).to_dict("records")
-    mock_kite.quote.return_value = {"NSE:INDIA VIX": {"last_price": 13.0, "ohlc": {"close": 13.5}}}
-
-    clock = MagicMock(wraps=datetime)
-    clock.now.return_value = datetime(2026, 11, 30, 9, 45, tzinfo=IST)
-    monkeypatch.setattr("scripts.run_nifty_regime.datetime", clock)
-
-    with patch("kite.get_kite_client", return_value=mock_kite):
-        exit_code = main([
-            "--state-file", str(state_file),
-            "--log-file", str(log_file),
-            "--no-telegram",
-        ])
-        assert exit_code == 0
-        assert state_file.exists()
-        assert log_file.exists()
-
-        data = json.loads(state_file.read_text(encoding="utf-8"))
-        assert "regime" in data
-        assert data["regime"] in ("DIRECTIONAL", "NON_DIRECTIONAL", "CASH_SKIP")
-

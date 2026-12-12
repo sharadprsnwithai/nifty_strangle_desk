@@ -14,14 +14,17 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from scripts.backtest_mcx_supertrend_hourly import (
+from strategy.mcx_spreads.backtest_helpers import (
     MCX_MINI_CONFIGS,
     _normalize_ist_bars,
+    _round_strike,
+    _summarize_trades,
+    _synth_quote,
+    compute_fill_price,
+    compute_order_charges,
     fetch_mcx_bars,
     resolve_mcx_monthly_expiry,
 )
-from scripts.backtest_mcx_vol_regime import _synth_quote, compute_fill_price, compute_order_charges
-from scripts.backtest_stock_options_ideas import _round_strike, _summarize_trades
 from strategy.options_model import compute_fractional_dte
 
 

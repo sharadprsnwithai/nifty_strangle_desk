@@ -57,3 +57,27 @@ def test_telegram_notifier_falls_back_to_plaintext_on_http_400():
     with patch("urllib.request.urlopen", side_effect=[http_400, fallback_cm]):
         success = notifier.send_message("🚨 Error: Available Rs 100 < Estimated Rs 200")
         assert success is True
+
+
+def test_telegram_notifier_splits_oversized_messages_on_newlines():
+    import json
+    from notifications.telegram import MAX_TELEGRAM_MESSAGE_LEN
+
+    notifier = TelegramNotifier(bot_token="bot_token_123", chat_id="chat_id_456")
+    long_line = "X" * 500
+    msg = "\n".join([f"{i:02d}: {long_line}" for i in range(12)])
+    assert len(msg) > MAX_TELEGRAM_MESSAGE_LEN
+
+    mock_resp = MagicMock()
+    mock_resp.getcode.return_value = 200
+
+    with patch("urllib.request.urlopen") as mock_urlopen:
+        mock_urlopen.return_value.__enter__.return_value = mock_resp
+        assert notifier.send_message(msg) is True
+        assert mock_urlopen.call_count >= 2
+        sent_parts = [
+            json.loads(call.args[0].data.decode("utf-8"))["text"]
+            for call in mock_urlopen.call_args_list
+        ]
+        assert all(len(part) <= MAX_TELEGRAM_MESSAGE_LEN for part in sent_parts)
+        assert "\n".join(sent_parts) == msg

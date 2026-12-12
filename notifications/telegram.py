@@ -2,9 +2,38 @@ import json
 import logging
 import urllib.request
 import urllib.error
-from typing import Optional
+from typing import List, Optional
 
 logger = logging.getLogger("notifications.telegram")
+MAX_TELEGRAM_MESSAGE_LEN = 3900
+
+
+def _split_telegram_chunks(message: str, max_len: int = MAX_TELEGRAM_MESSAGE_LEN) -> List[str]:
+    """Split oversized messages on newline boundaries to stay under Telegram's 4096-char cap."""
+    if len(message) <= max_len:
+        return [message]
+    chunks: List[str] = []
+    current_lines: List[str] = []
+    current_len = 0
+    for line in message.splitlines():
+        while len(line) > max_len:
+            if current_lines:
+                chunks.append("\n".join(current_lines))
+                current_lines = []
+                current_len = 0
+            chunks.append(line[:max_len])
+            line = line[max_len:]
+        added_len = len(line) + (1 if current_lines else 0)
+        if current_len + added_len > max_len and current_lines:
+            chunks.append("\n".join(current_lines))
+            current_lines = [line]
+            current_len = len(line)
+        else:
+            current_lines.append(line)
+            current_len += added_len
+    if current_lines:
+        chunks.append("\n".join(current_lines))
+    return chunks or [message[:max_len]]
 
 
 class TelegramNotifier:
@@ -19,19 +48,11 @@ class TelegramNotifier:
         self.chat_id = (chat_id or "").strip()
         self.enabled = bool(self.bot_token and self.chat_id)
 
-    def send_message(self, message: str) -> bool:
-        """
-        Sends an HTML-formatted message to the configured Telegram chat.
-        Returns True on successful delivery, False otherwise.
-        """
-        if not self.enabled:
-            logger.debug("Telegram notifications disabled (missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID).")
-            return False
-
+    def _post_chunk(self, chunk: str) -> bool:
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
         payload = {
             "chat_id": self.chat_id,
-            "text": message,
+            "text": chunk,
             "parse_mode": "HTML",
             "disable_web_page_preview": True
         }
@@ -58,7 +79,7 @@ class TelegramNotifier:
                 try:
                     plain_payload = {
                         "chat_id": self.chat_id,
-                        "text": message,
+                        "text": chunk,
                         "disable_web_page_preview": True
                     }
                     fallback_data = json.dumps(plain_payload).encode("utf-8")
@@ -81,3 +102,18 @@ class TelegramNotifier:
         except Exception as e:
             logger.warning("Unexpected error sending Telegram alert: %s", e)
             return False
+
+    def send_message(self, message: str) -> bool:
+        """
+        Sends an HTML-formatted message to the configured Telegram chat, splitting oversized
+        payloads safely on newline boundaries. Returns True if all chunks succeed.
+        """
+        if not self.enabled:
+            logger.debug("Telegram notifications disabled (missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID).")
+            return False
+
+        all_ok = True
+        for chunk in _split_telegram_chunks(message):
+            if not self._post_chunk(chunk):
+                all_ok = False
+        return all_ok

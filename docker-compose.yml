@@ -84,5 +84,5 @@ services:
       - ./.env:/app/.env
     entrypoint: ["python", "scripts/run_mcx_goldm_spread_desk.py"]
     # Paper Mode (GOLDM Only, 2 Lots, Final 4-10 DTE Positional Credit Spreads, Atomic JSON state in /app/data/mcx_goldm_spread_state.json):
-    command: ["--paper", "--symbol", "GOLDM", "--lots", "2", "--poll", "60", "--state-file", "/app/data/mcx_goldm_spread_state.json"]
+    command: ["--live", "--symbol", "GOLDM", "--lots", "2", "--poll", "60", "--state-file", "/app/data/mcx_goldm_spread_state.json"]
 
