@@ -126,7 +126,13 @@ def test_desk_paper_entry_json_persistence_and_tp50_exit(tmp_path: Path) -> None
 
 def test_desk_blocks_same_expiry_reentry_after_sl_100(tmp_path: Path) -> None:
     state_path = tmp_path / "mcx_goldm_spread_state.json"
-    cfg = McxSpreadConfig(symbol="GOLDM", lots=2, mode="PAPER", state_file=str(state_path))
+    cfg = McxSpreadConfig(
+        symbol="GOLDM",
+        lots=2,
+        mode="PAPER",
+        block_reentry_on_sl=True,
+        state_file=str(state_path),
+    )
     kite = FakeKite()
     desk = McxGoldmSpreadDesk(
         kite=kite,
@@ -456,3 +462,96 @@ def test_desk_syncs_order_manager_kite_on_refresh_and_handles_network_errors(tmp
     err_res = desk.step(now_ist=datetime(2026, 12, 22, 18, 5))
     assert err_res["action"] == "ERROR"
     assert "transient network drop" in err_res["error"]
+
+
+def test_desk_t_minus_1_exits_even_with_zero_long_bid_and_runtime_error_notifies(tmp_path: Path) -> None:
+    sent: List[str] = []
+
+    class FakeNotifier:
+        def send_message(self, msg: str) -> None:
+            sent.append(msg)
+
+    cfg = McxSpreadConfig(symbol="GOLDM", lots=1, mode="PAPER", state_file=str(tmp_path / "state.json"))
+    kite = FakeKite(fut_ltp=129056.0, short_bid=2988.5, short_ask=2996.0, long_bid=1648.5, long_ask=1654.0)
+    desk = McxGoldmSpreadDesk(
+        kite=kite,
+        order_manager=OrderManager("PAPER", product="NRML"),
+        config=cfg,
+        notifier=FakeNotifier(),
+        ledger_path=tmp_path / "ledger.csv",
+    )
+    assert desk.step(now_ist=datetime(2026, 12, 21, 18, 10))["action"] == "ENTERED"
+
+    # Zero long bid on T-1 evening must still trigger EXPIRY_T_MINUS_1 instead of HOLD
+    kite.long_bid = 0.0
+    kite.short_ask = 2500.0
+    res_t1 = desk.step(now_ist=datetime(2026, 12, 28, 18, 5))
+    assert res_t1["action"] == "EXITED"
+    assert res_t1["reason"] == "EXPIRY_T_MINUS_1"
+
+    # RuntimeError inside step() must be caught and alerted via Telegram
+    def boom_instruments(_ex: Any = None) -> List[Dict[str, Any]]:
+        raise RuntimeError("Kite rate-limit breaker")
+
+    desk.state.blocked_expiry = ""
+    desk._instruments_cache_date = None
+    setattr(kite, "instruments", boom_instruments)
+    err_res = desk.step(now_ist=datetime(2026, 12, 22, 18, 15))
+    assert err_res["action"] == "ERROR"
+    assert any("Kite rate-limit breaker" in m for m in sent)
+
+
+def test_desk_sl_100_exit_retry_preserves_blocked_expiry(tmp_path: Path) -> None:
+    cfg = McxSpreadConfig(
+        symbol="GOLDM",
+        lots=1,
+        mode="PAPER",
+        block_reentry_on_sl=True,
+        state_file=str(tmp_path / "state.json"),
+    )
+    kite = FakeKite(fut_ltp=129056.0, short_bid=2988.5, short_ask=2996.0, long_bid=1648.5, long_ask=1654.0)
+    desk = McxGoldmSpreadDesk(
+        kite=kite,
+        order_manager=OrderManager("PAPER", product="NRML"),
+        config=cfg,
+        ledger_path=tmp_path / "ledger.csv",
+    )
+    assert desk.step(now_ist=datetime(2026, 12, 21, 18, 10))["action"] == "ENTERED"
+    assert desk.state.entry_credit == 1334.5
+
+    # Simulate SL_100 trigger where short exit failed and left state in EXITING_SHORT
+    kite.short_ask = 4400.0
+    kite.long_bid = 1600.0
+    desk.state.status = "EXITING_SHORT"
+    desk.state.pending_exit_reason = "SL_100"
+    desk.save_state()
+
+    res = desk.step(now_ist=datetime(2026, 12, 22, 18, 15))
+    assert res["action"] == "EXITED"
+    assert res["reason"] == "SL_100"
+    assert desk.state.blocked_expiry == "2026-12-29"
+
+
+def test_desk_allows_same_expiry_reentry_after_sl_100_by_default(tmp_path: Path) -> None:
+    cfg = McxSpreadConfig(symbol="GOLDM", lots=2, mode="PAPER", state_file=str(tmp_path / "state.json"))
+    assert cfg.block_reentry_on_sl is False
+    kite = FakeKite()
+    desk = McxGoldmSpreadDesk(
+        kite=kite,
+        order_manager=OrderManager("PAPER", product="NRML"),
+        config=cfg,
+        ledger_path=tmp_path / "ledger.csv",
+    )
+    assert desk.step(now_ist=datetime(2026, 12, 21, 18, 5))["action"] == "ENTERED"
+
+    kite.short_bid, kite.short_ask = 3500.0, 3510.0
+    kite.long_bid, kite.long_ask = 600.0, 610.0
+    exit_res = desk.step(now_ist=datetime(2026, 12, 22, 14, 0))
+    assert exit_res["action"] == "EXITED"
+    assert exit_res["reason"] == "SL_100"
+    assert desk.state.blocked_expiry == ""
+
+    kite.short_bid, kite.short_ask = 2988.5, 2996.0
+    kite.long_bid, kite.long_ask = 1648.5, 1654.0
+    next_res = desk.step(now_ist=datetime(2026, 12, 23, 18, 5))
+    assert next_res["action"] == "ENTERED"

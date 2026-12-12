@@ -72,6 +72,12 @@ class _FakeKite:
 
     def cancel_order(self, variety: str = "regular", order_id: str = "") -> bool:
         self.cancelled.append(order_id)
+        if order_id in self._histories and self._histories[order_id]:
+            last = dict(self._histories[order_id][-1])
+            if str(last.get("status") or "").upper() not in ("COMPLETE", "REJECTED", "CANCELLED"):
+                last["status"] = "CANCELLED"
+                last["pending_quantity"] = 0
+                self._histories[order_id].append(last)
         return True
 
     def order_history(self, order_id: str) -> List[Dict[str, Any]]:
@@ -491,8 +497,8 @@ def test_half_up_rounding_peer_orb_exclusion_and_range_persistence(tmp_path: Pat
     assert strike == 25050.0
     assert sym == "NFO:NIFTY25050PE"
 
-    # Peer directional_orb_state.json holds NIFTY25050PE -> excludes it and shifts to NIFTY25000PE
-    orb_state_path = tmp_path / "directional_orb_state.json"
+    # Peer orb_option_seller_state.json holds NIFTY25050PE -> excludes it and shifts to NIFTY25000PE
+    orb_state_path = tmp_path / "orb_option_seller_state.json"
     orb_state_path.write_text(
         json.dumps({"date": today.strftime("%Y-%m-%d"), "status": "OPEN", "symbol": "NFO:NIFTY25050PE"}),
         encoding="utf-8",
@@ -781,3 +787,50 @@ def test_orb_desk_state_fallback_triggers_telegram_alert(tmp_path: Path) -> None
     assert len(notifier_msgs) == 1
     assert "State Warning" in notifier_msgs[0]
     assert "disk full" in notifier_msgs[0]
+
+
+def test_orb_non_terminal_cancel_defers_market_escalation(tmp_path: Path) -> None:
+    kite = _FakeKite(
+        ltps={"NFO:NIFTY25050PE": 140.0},
+        net_positions=[{"tradingsymbol": "NIFTY25050PE", "quantity": -650, "average_price": 120.0}],
+    )
+    om = OrderManager(mode="LIVE", kite=kite)
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "orb.json", event_file=tmp_path / "no_events.json")
+    desk.state.update({"status": "OPEN", "symbol": "NFO:NIFTY25050PE", "quantity": 650, "entry_price": 120.0, "lot_size": 65})
+
+    with patch.object(desk, "_verify_order_fill", return_value=(False, 0, 140.0, "NON_TERMINAL_CANCEL")), \
+         patch.object(om, "buy_to_cover", return_value={"order_id": "EXIT_ORD_1"}) as mock_btc:
+        closed = desk.exit_position(kite, "SPOT_STOP_RL", order_type="LIMIT")
+
+    assert closed is False
+    assert mock_btc.call_count == 1
+    assert desk.state["exit_order_id"] == "EXIT_ORD_1"
+
+
+def test_orb_recover_exit_slice_fills_blends_untracked_qty_at_fallback_ltp(tmp_path: Path) -> None:
+    kite = _FakeKite(net_positions=[])
+    om = OrderManager(mode="LIVE", kite=kite)
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "orb.json")
+
+    with patch.object(desk, "_verify_order_fill", return_value=(True, 1755, 130.0, "COMPLETE")), \
+         patch("strategy.orb_option_seller_desk.get_broker_net_short", return_value=(0, 0.0)):
+        qty, avg_px = desk._recover_exit_slice_fills(kite, "NFO:NIFTY25050PE", 1950, ["SLICE_1"], fallback_ltp=140.0)
+
+    assert qty == 1950
+    # (1755 * 130 + 195 * 140) / 1950 = 131.0 (not 117.0)
+    assert avg_px == 131.0
+
+
+def test_compute_mtf_rsi_converts_utc_timestamps_to_ist() -> None:
+    from datetime import timezone
+    from strategy.indicators import compute_mtf_rsi
+
+    rows = []
+    for i in range(25):
+        dt_utc = datetime(2026, 11, 3, 3, 45, tzinfo=timezone.utc) + timedelta(minutes=5 * i)
+        rows.append({"date": dt_utc, "open": 25000 + i, "high": 25005 + i, "low": 24995 + i, "close": 25002 + i})
+    df = pd.DataFrame(rows)
+    res = compute_mtf_rsi(df, now_dt=datetime(2026, 11, 3, 11, 0))
+    assert not res.empty
+    assert res["dt"].min() == datetime(2026, 11, 3, 9, 15)
+

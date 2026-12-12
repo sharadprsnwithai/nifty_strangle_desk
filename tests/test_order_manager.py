@@ -427,3 +427,157 @@ def test_strangle_desk_accepts_execution_port_and_state_fallback_alert(tmp_path)
 
     desk.clear_state()
 
+
+def test_order_manager_recovers_unacked_place_order_from_kite_orders():
+    mock_kite = MagicMock()
+    mock_kite.EXCHANGE_NFO = "NFO"
+    mock_kite.TRANSACTION_TYPE_SELL = "SELL"
+    mock_kite.PRODUCT_MIS = "MIS"
+    mock_kite.ORDER_TYPE_LIMIT = "LIMIT"
+    mock_kite.place_order.side_effect = TimeoutError("ReadTimeout after submit")
+    mock_kite.orders.return_value = [
+        {
+            "order_id": "RECOVERED_OID_1",
+            "tradingsymbol": "NIFTY26NOV24200CE",
+            "transaction_type": "SELL",
+            "quantity": 650,
+            "product": "MIS",
+            "status": "OPEN",
+        }
+    ]
+
+    om = OrderManager(mode="LIVE", kite=mock_kite)
+    res = om.sell("NFO:NIFTY26NOV24200CE", 650, 32.0, order_type="LIMIT")
+    assert res["order_id"] == "RECOVERED_OID_1"
+
+
+def test_order_manager_propagates_token_error_on_status_and_cancel():
+    from kiteconnect.exceptions import TokenException
+
+    mock_kite = MagicMock()
+    mock_kite.order_history.side_effect = TokenException("Session expired")
+    mock_kite.cancel_order.side_effect = TokenException("Session expired")
+
+    om = OrderManager(mode="LIVE", kite=mock_kite)
+    with patch("kite.client.ensure_kite_session", side_effect=TokenException("Still expired")):
+        with pytest.raises(TokenException):
+            om.get_order_status("ORD_1")
+        with pytest.raises(TokenException):
+            om.cancel_order("ORD_1")
+
+
+def test_order_manager_slices_banknifty_and_mcx_freeze_limits():
+    assert OrderManager._split_freeze_quantities(1200, "NFO:BANKNIFTY26DEC52000CE", lot_size=30) == [900, 300]
+    assert OrderManager._split_freeze_quantities(150, "MCX:GOLDM26DEC80000PE", lot_size=65) == [100, 50]
+
+
+def test_json_state_store_prefers_newer_fallback_over_stale_primary(tmp_path):
+    import os
+    from strategy.state_store import JsonStateStore
+
+    primary = tmp_path / "state.json"
+    store = JsonStateStore(primary, enable_fallback=True)
+    store.clear()
+    primary.write_text('{"status": "IDLE", "step": 1}', encoding="utf-8")
+    store.fallback_file.parent.mkdir(parents=True, exist_ok=True)
+    store.fallback_file.write_text('{"status": "OPEN", "step": 2}', encoding="utf-8")
+    os.utime(primary, (1000.0, 1000.0))
+    os.utime(store.fallback_file, (2000.0, 2000.0))
+
+    loaded = store.load()
+    assert loaded is not None
+    assert loaded["status"] == "OPEN"
+    assert loaded["step"] == 2
+    store.clear()
+
+
+def test_order_manager_persists_sliced_orders_across_restart(tmp_path):
+    slice_file = tmp_path / "sliced_orders.json"
+    mock_kite = MagicMock()
+    mock_kite.place_order.side_effect = ["ORD_S1", "ORD_S2"]
+
+    om1 = OrderManager(mode="LIVE", kite=mock_kite, slice_state_file=slice_file)
+    res = om1.sell("NIFTY26NOV24200CE", 1950, 30.5, order_type="MARKET")
+    assert res["order_ids"] == ["ORD_S1", "ORD_S2"]
+    assert slice_file.exists()
+
+    # Simulate container restart with a fresh OrderManager instance
+    mock_kite_2 = MagicMock()
+    mock_kite_2.order_history.side_effect = [
+        [{"order_id": "ORD_S1", "status": "COMPLETE", "filled_quantity": 1755, "pending_quantity": 0, "average_price": 30.0}],
+        [{"order_id": "ORD_S2", "status": "OPEN", "filled_quantity": 0, "pending_quantity": 195, "average_price": 0.0}],
+    ]
+    om2 = OrderManager(mode="LIVE", kite=mock_kite_2, slice_state_file=slice_file)
+
+    agg = om2.get_order_status("ORD_S1")
+    assert agg["status"] == "OPEN"
+    assert agg["filled_quantity"] == 1755
+    assert agg["pending_quantity"] == 195
+
+    assert om2.cancel_order("ORD_S1") is True
+    assert mock_kite_2.cancel_order.call_count == 2
+    assert [c.kwargs["order_id"] for c in mock_kite_2.cancel_order.call_args_list] == ["ORD_S1", "ORD_S2"]
+
+
+def test_order_manager_buy_to_cover_slice_failure_summarizes_settled_fills():
+    mock_kite = MagicMock()
+    mock_kite.place_order.side_effect = ["ORD_EXIT_1", RuntimeError("RMS disconnect on slice 2")]
+    mock_kite.order_history.return_value = [
+        {"order_id": "ORD_EXIT_1", "status": "CANCELLED", "filled_quantity": 1000, "pending_quantity": 0, "average_price": 42.5}
+    ]
+
+    om = OrderManager(mode="LIVE", kite=mock_kite)
+    with pytest.raises(RuntimeError, match="RMS disconnect on slice 2") as exc_info:
+        om.buy_to_cover("NIFTY26NOV24200CE", 1950, 45.0, order_type="LIMIT")
+
+    mock_kite.cancel_order.assert_called_once_with(variety="regular", order_id="ORD_EXIT_1")
+    assert exc_info.value.placed_order_ids == ["ORD_EXIT_1"]
+    assert exc_info.value.filled_quantity == 1000
+    assert exc_info.value.average_price == 42.5
+
+
+def test_strangle_desk_restores_exit_order_ids_across_restart(tmp_path):
+    state_file = tmp_path / "trades_today.json"
+    mock_kite = MagicMock()
+    mock_kite.positions.return_value = {
+        "net": [{"exchange": "NFO", "tradingsymbol": "NIFTY26NOV24200CE", "quantity": -1950}]
+    }
+    mock_kite.order_history.side_effect = [
+        # Prior exit slices: slice 1 filled 1755, slice 2 cancelled 0
+        [{"order_id": "EXIT_S1", "status": "COMPLETE", "filled_quantity": 1755, "pending_quantity": 0, "average_price": 10.0}],
+        [{"order_id": "EXIT_S2", "status": "CANCELLED", "filled_quantity": 0, "pending_quantity": 0, "average_price": 0.0}],
+        # Remainder exit (195 qty) completes
+        [{"order_id": "EXIT_REM", "status": "COMPLETE", "filled_quantity": 195, "pending_quantity": 0, "average_price": 12.0}],
+    ]
+    mock_kite.place_order.return_value = "EXIT_REM"
+
+    # Fresh OrderManager WITHOUT slice_state_file; desk must restore slices from state["ce"]["exit_order_ids"]
+    slice_file = tmp_path / "strangle_sliced_orders.json"
+    om = OrderManager(mode="LIVE", kite=mock_kite, slice_state_file=slice_file)
+    desk = StrangleDesk(order_manager=om, state_file=state_file)
+    state = {
+        "date": "2026-12-12",
+        "status": "OPEN",
+        "quantity": 1950,
+        "ce": {
+            "symbol": "NFO:NIFTY26NOV24200CE",
+            "status": "OPEN",
+            "entry_price": 50.0,
+            "exit_order_id": "EXIT_S1",
+            "exit_order_ids": ["EXIT_S1", "EXIT_S2"],
+            "exit_order_recorded_qty": 0,
+        },
+        "pe": {"symbol": "NFO:NIFTY26NOV24000PE", "status": "OPEN", "entry_price": 50.0},
+    }
+
+    ok = desk._safe_exit_leg("ce", "NFO:NIFTY26NOV24200CE", 1950, 11.0, "SL_HIT", "MARKET", 0.05, state)
+    assert ok is True
+    assert state["ce"]["status"] == "CLOSED"
+    assert state["ce"]["exit_filled_qty"] == 1950
+    assert mock_kite.place_order.call_count == 1
+    assert mock_kite.place_order.call_args.kwargs["quantity"] == 195
+    assert "exit_order_ids" not in state["ce"]
+    assert not slice_file.exists()
+
+
+

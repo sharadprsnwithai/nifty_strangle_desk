@@ -3,6 +3,7 @@ import sys
 import argparse
 from pathlib import Path
 import logging
+from typing import Any, Dict
 from config import load_config
 from kite import get_kite_client
 from strategy.option_chain import find_strangle_strikes
@@ -96,7 +97,6 @@ def run_strategy_cli(args=None) -> int:
     )
 
     notifier = TelegramNotifier(bot_token=config.telegram_bot_token, chat_id=config.telegram_chat_id)
-    om = OrderManager(mode=mode, kite=kite if mode == "LIVE" else None, product=parsed.product)
 
     state_file_path = None
     if parsed.state_file:
@@ -104,7 +104,17 @@ def run_strategy_cli(args=None) -> int:
     elif parsed.data_dir:
         state_file_path = Path(parsed.data_dir) / "trades_today.json"
 
-    desk_kwargs = {}
+    slice_dir = state_file_path.parent if state_file_path is not None else Path("data")
+    om = OrderManager(
+        mode=mode,
+        kite=kite if mode == "LIVE" else None,
+        product=parsed.product,
+        slice_state_file=slice_dir / "strangle_sliced_orders.json",
+    )
+
+    desk_kwargs: Dict[str, Any] = {}
+    if state_file_path is not None:
+        desk_kwargs["event_file"] = state_file_path.parent / "nifty_event_days.json"
     if parsed.regime_file:
         desk_kwargs["regime_file"] = parsed.regime_file
     if parsed.regime_filter:
@@ -154,7 +164,10 @@ def run_strategy_cli(args=None) -> int:
         desk.perform_daily_morning_login(kite=kite)
         return 0
 
-    if kite is not None:
+    from strategy.holidays import is_market_open
+
+    run_startup_check = parsed.once or parsed.dry_run or parsed.ignore_holidays or is_market_open()[0]
+    if kite is not None and run_startup_check:
         try:
             prof = kite.profile()
             if isinstance(prof, dict):

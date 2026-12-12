@@ -5,7 +5,7 @@ description = "Intraday option selling desk with Kite Connect API and TOTP authe
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "kiteconnect>=5.0.0",
+    "kiteconnect>=5.2.0",
     "pyotp>=2.9.0",
     "requests>=2.31.0",
     "python-dotenv>=1.0.0",
@@ -48,7 +48,7 @@ dev = [
 ]
 
 [tool.ruff.lint]
-select = ["E9", "F63", "F7", "F82"]
+select = ["E9", "F63", "F7", "F811", "F82"]
 
 [tool.mypy]
 explicit_package_bases = true

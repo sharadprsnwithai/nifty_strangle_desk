@@ -95,3 +95,20 @@ def test_is_mcx_session_open_hours_and_weekends() -> None:
     assert is_mcx_session_open(datetime(2026, 12, 10, 18, 30))[0] is True
     assert is_mcx_session_open(datetime(2026, 12, 10, 8, 30))[0] is False
     assert is_mcx_session_open(datetime(2026, 12, 12, 18, 30))[0] is False
+    # May 1 evening session is open on MCX; Good Friday is closed
+    assert is_mcx_session_open(datetime(2026, 5, 1, 18, 30))[0] is True
+    assert is_mcx_session_open(datetime(2026, 4, 3, 18, 30))[0] is False
+    # Winter (US EST) closes 23:55 IST; summer (US EDT) closes 23:30 IST
+    assert is_mcx_session_open(datetime(2026, 12, 10, 23, 45))[0] is True
+    assert is_mcx_session_open(datetime(2026, 7, 10, 23, 45))[0] is False
+
+
+def test_coerce_date_and_backtest_specs() -> None:
+    from strategy.mcx_spreads.backtest_helpers import MCX_MINI_CONFIGS
+    from strategy.mcx_spreads.signals import _coerce_date
+
+    assert _coerce_date("") is None
+    assert _coerce_date("not-a-date") is None
+    assert MCX_MINI_CONFIGS["GOLDM"].spec.tick_size == 0.50
+    assert MCX_MINI_CONFIGS["SILVERM"].spec.strike_step == 1000.0
+    assert MCX_MINI_CONFIGS["SILVERM"].spec.tick_size == 0.50

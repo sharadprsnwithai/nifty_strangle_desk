@@ -1,8 +1,25 @@
+import json
 import logging
 from datetime import date, datetime
-from typing import Tuple, Optional, Dict
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger("strategy.holidays")
+_IST = ZoneInfo("Asia/Kolkata")
+_US_EASTERN = ZoneInfo("America/New_York")
+DEFAULT_HOLIDAY_FILE = Path("data/exchange_holidays.json")
+
+
+def _now_ist_naive() -> datetime:
+    return datetime.now(_IST).replace(tzinfo=None)
+
+
+def _mcx_default_close_time(check_date: date) -> str:
+    """MCX closes at 23:30 IST during US Daylight Saving Time and 23:55 IST in US Standard Time."""
+    noon_ny = datetime(check_date.year, check_date.month, check_date.day, 12, 0, tzinfo=_US_EASTERN)
+    dst_offset = noon_ny.dst()
+    return "23:30" if (dst_offset is not None and dst_offset.total_seconds() > 0) else "23:55"
 
 # NSE Trading Holidays for 2026 (Equity and Equity Derivatives Segment)
 NSE_HOLIDAYS_2026: Dict[date, str] = {
@@ -36,6 +53,39 @@ NSE_FIXED_HOLIDAYS: Dict[Tuple[int, int], str] = {
 }
 
 _NSE_WARNED_YEARS: set = set()
+_MCX_WARNED_YEARS: set = set()
+
+
+def _parse_holiday_map(raw_map: Any) -> Dict[date, str]:
+    parsed: Dict[date, str] = {}
+    if not isinstance(raw_map, dict):
+        return parsed
+    for k, v in raw_map.items():
+        try:
+            parsed[date.fromisoformat(str(k))] = str(v)
+        except ValueError:
+            continue
+    return parsed
+
+
+def load_exchange_holidays(
+    extra_file: Optional[Path] = None,
+) -> Tuple[Dict[date, str], Dict[date, str], Dict[date, str]]:
+    """Return (nse_holidays, mcx_full_holidays, mcx_evening_only_holidays) merged with optional JSON overrides."""
+    nse = dict(NSE_HOLIDAYS_2026)
+    mcx_full = dict(MCX_FULL_HOLIDAYS_2026)
+    mcx_evening = dict(MCX_EVENING_ONLY_HOLIDAYS_2026)
+    target = Path(extra_file) if extra_file is not None else DEFAULT_HOLIDAY_FILE
+    if not target.exists():
+        return nse, mcx_full, mcx_evening
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        nse.update(_parse_holiday_map(data.get("nse_holidays")))
+        mcx_full.update(_parse_holiday_map(data.get("mcx_full_holidays")))
+        mcx_evening.update(_parse_holiday_map(data.get("mcx_evening_only_holidays")))
+    except Exception as exc:
+        logger.warning("Ignoring unreadable exchange holiday file %s: %s", target, exc)
+    return nse, mcx_full, mcx_evening
 
 
 def is_trading_holiday(check_date: Optional[date] = None) -> Tuple[bool, Optional[str]]:
@@ -46,7 +96,7 @@ def is_trading_holiday(check_date: Optional[date] = None) -> Tuple[bool, Optiona
         (is_holiday: bool, reason: Optional[str])
     """
     if check_date is None:
-        check_date = datetime.now().date()
+        check_date = _now_ist_naive().date()
     elif isinstance(check_date, datetime):
         check_date = check_date.date()
 
@@ -58,16 +108,18 @@ def is_trading_holiday(check_date: Optional[date] = None) -> Tuple[bool, Optiona
         return True, "Weekend (Sunday)"
 
     # Official NSE holiday check
-    if check_date in NSE_HOLIDAYS_2026:
-        return True, f"NSE Holiday: {NSE_HOLIDAYS_2026[check_date]}"
+    nse_holidays, _, _ = load_exchange_holidays()
+    if check_date in nse_holidays:
+        return True, f"NSE Holiday: {nse_holidays[check_date]}"
     fixed_nse = NSE_FIXED_HOLIDAYS.get((check_date.month, check_date.day))
     if fixed_nse:
         return True, f"NSE Holiday: {fixed_nse}"
     if check_date.year > 2026 and check_date.year not in _NSE_WARNED_YEARS:
         _NSE_WARNED_YEARS.add(check_date.year)
         logger.warning(
-            "NSE variable holiday calendar is not populated for %d; update strategy/holidays.py.",
+            "NSE variable holiday calendar is not populated for %d; update strategy/holidays.py or %s.",
             check_date.year,
+            DEFAULT_HOLIDAY_FILE,
         )
 
     return False, None
@@ -95,7 +147,7 @@ def is_market_open(
         return True, "Market OPEN (Bypassed)"
 
     if now is None:
-        now = datetime.now()
+        now = _now_ist_naive()
 
     is_holiday, reason = is_trading_holiday(now.date())
     if is_holiday:
@@ -122,7 +174,7 @@ def is_premarket_window(
     if ignore_holidays:
         return True
     if now is None:
-        now = datetime.now()
+        now = _now_ist_naive()
     is_holiday, _ = is_trading_holiday(now.date())
     if is_holiday:
         return False
@@ -158,7 +210,7 @@ MCX_EVENING_ONLY_HOLIDAYS_2026: Dict[date, str] = {
 def is_mcx_trading_holiday(check_date: Optional[date] = None) -> Tuple[bool, Optional[str]]:
     """Checks if check_date is a full-day MCX non-trading day (weekend or full MCX closure)."""
     if check_date is None:
-        check_date = datetime.now().date()
+        check_date = _now_ist_naive().date()
     elif isinstance(check_date, datetime):
         check_date = check_date.date()
 
@@ -168,39 +220,50 @@ def is_mcx_trading_holiday(check_date: Optional[date] = None) -> Tuple[bool, Opt
     if weekday == 6:
         return True, "Weekend (Sunday)"
 
-    if check_date in MCX_FULL_HOLIDAYS_2026:
-        return True, f"MCX Holiday: {MCX_FULL_HOLIDAYS_2026[check_date]}"
+    _, mcx_full, _ = load_exchange_holidays()
+    if check_date in mcx_full:
+        return True, f"MCX Holiday: {mcx_full[check_date]}"
     fixed_mcx = NSE_FIXED_HOLIDAYS.get((check_date.month, check_date.day))
     if fixed_mcx and check_date.month != 5:  # Maharashtra Day (May 1) has MCX evening session
         return True, f"MCX Holiday: {fixed_mcx}"
+    if check_date.year > 2026 and check_date.year not in _MCX_WARNED_YEARS:
+        _MCX_WARNED_YEARS.add(check_date.year)
+        logger.warning(
+            "MCX variable holiday calendar is not populated for %d; update strategy/holidays.py or %s.",
+            check_date.year,
+            DEFAULT_HOLIDAY_FILE,
+        )
     return False, None
 
 
 def is_mcx_market_open(
     now: Optional[datetime] = None,
     market_open_time: str = "09:00",
-    market_close_time: str = "23:30",
+    market_close_time: Optional[str] = None,
     ignore_holidays: bool = False,
 ) -> Tuple[bool, str]:
     """
     Checks if MCX commodity derivatives segment is currently open.
-    Handles full-day closures and morning-closed / evening-open (17:00+) MCX holidays.
+    Handles full-day closures, morning-closed/evening-open (17:00+) MCX holidays,
+    and US DST close shifts (23:30 IST in US DST, 23:55 IST in US Standard Time).
     """
     if ignore_holidays:
         return True, "MCX Market OPEN (Bypassed)"
 
     if now is None:
-        now = datetime.now()
+        now = _now_ist_naive()
 
     is_holiday, reason = is_mcx_trading_holiday(now.date())
     if is_holiday:
         return False, f"MCX closed today ({reason})"
 
+    _, _, mcx_evening = load_exchange_holidays()
     time_str = now.strftime("%H:%M")
-    effective_open = "17:00" if now.date() in MCX_EVENING_ONLY_HOLIDAYS_2026 else market_open_time
+    effective_open = "17:00" if now.date() in mcx_evening else market_open_time
+    effective_close = market_close_time or _mcx_default_close_time(now.date())
     if time_str < effective_open:
         return False, f"MCX Pre-market (Current: {time_str} IST, opens at {effective_open} IST)"
-    if time_str >= market_close_time:
-        return False, f"MCX Post-market (Current: {time_str} IST, closed at {market_close_time} IST)"
+    if time_str >= effective_close:
+        return False, f"MCX Post-market (Current: {time_str} IST, closed at {effective_close} IST)"
 
     return True, "MCX Market OPEN"

@@ -171,6 +171,8 @@ class NiftyRegimeClassifier:
         adx14 = float(features.get("adx14", 20.0))
         ema9_above = bool(features.get("ema9_above_ema21", False))
 
+        regime: Literal["DIRECTIONAL", "NON_DIRECTIONAL", "CASH_SKIP"]
+        direction: Literal["BULLISH", "BEARISH", "NEUTRAL"]
         # Deterministic 0.60% rule
         if range_pct >= 0.60 and adx14 >= 18.0:
             regime = "DIRECTIONAL"
@@ -362,7 +364,7 @@ class NiftyRegimeClassifier:
 
         effective_df = df_5m if df_5m is not None else pd.DataFrame()
         features = extract_0945_features(effective_df, vix_data=vix_data, now_dt=now)
-        regime = "CASH_SKIP"
+        regime: Literal["DIRECTIONAL", "NON_DIRECTIONAL", "CASH_SKIP"] = "CASH_SKIP"
         if features:
             width, adx = features["range_pct"], features["adx14"]
             if width < 0.50 and adx < 18:

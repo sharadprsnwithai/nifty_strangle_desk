@@ -18,7 +18,7 @@ class McxSpreadConfig:
     entry_time_ist: str = "18:00"
     tp_pct: float = 0.50
     sl_mult: float = 2.0
-    block_reentry_on_sl: bool = True
+    block_reentry_on_sl: bool = False
     one_trade_per_expiry: bool = False
     max_spread_pct: float = 0.015
     min_oi: int = 100
@@ -72,7 +72,7 @@ class McxSpreadConfig:
             entry_time_ist=str(data.get("entry_time_ist", "18:00")),
             tp_pct=float(raw_tp) if raw_tp is not None else 0.50,
             sl_mult=float(raw_sl) if raw_sl is not None else 2.0,
-            block_reentry_on_sl=bool(data.get("block_reentry_on_sl", True)),
+            block_reentry_on_sl=bool(data.get("block_reentry_on_sl", False)),
             one_trade_per_expiry=bool(data.get("one_trade_per_expiry", False)),
             max_spread_pct=float(raw_spread) if raw_spread is not None else 0.015,
             min_oi=int(raw_oi) if raw_oi is not None else 100,
@@ -96,6 +96,7 @@ class SpreadPositionState:
     """Lossless JSON-persisted spread lifecycle state across restarts."""
 
     status: str = "IDLE"
+    mode: str = ""
     symbol: str = "GOLDM"
     direction: str = ""
     opt_type: str = ""
@@ -124,6 +125,7 @@ class SpreadPositionState:
     exit_long_order_id: str = ""
     unresolved_order_id: str = ""
     unresolved_order_side: str = ""
+    pending_exit_reason: str = ""
     last_spot: float = 0.0
     last_spread_buyback: float = 0.0
     last_checked_at: str = ""
@@ -135,6 +137,7 @@ class SpreadPositionState:
     def from_dict(cls, data: Dict[str, Any]) -> "SpreadPositionState":
         known = {
             "status",
+            "mode",
             "symbol",
             "direction",
             "opt_type",
@@ -163,6 +166,7 @@ class SpreadPositionState:
             "exit_long_order_id",
             "unresolved_order_id",
             "unresolved_order_side",
+            "pending_exit_reason",
             "last_spot",
             "last_spread_buyback",
             "last_checked_at",
@@ -174,6 +178,7 @@ class SpreadPositionState:
         closed_list = list(raw_closed) if isinstance(raw_closed, list) else []
         return cls(
             status=str(data.get("status", "IDLE")),
+            mode=str(data.get("mode", "")),
             symbol=str(data.get("symbol", "GOLDM")),
             direction=str(data.get("direction", "")),
             opt_type=str(data.get("opt_type", "")),
@@ -202,6 +207,7 @@ class SpreadPositionState:
             exit_long_order_id=str(data.get("exit_long_order_id", "")),
             unresolved_order_id=str(data.get("unresolved_order_id", "")),
             unresolved_order_side=str(data.get("unresolved_order_side", "")),
+            pending_exit_reason=str(data.get("pending_exit_reason", "")),
             last_spot=float(data.get("last_spot", 0.0) or 0.0),
             last_spread_buyback=float(data.get("last_spread_buyback", 0.0) or 0.0),
             last_checked_at=str(data.get("last_checked_at", "")),
@@ -245,5 +251,6 @@ class SpreadPositionState:
         self.exit_long_order_id = ""
         self.unresolved_order_id = ""
         self.unresolved_order_side = ""
+        self.pending_exit_reason = ""
         self.last_spot = 0.0
         self.last_spread_buyback = 0.0

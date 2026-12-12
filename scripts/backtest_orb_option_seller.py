@@ -60,7 +60,7 @@ class OrbSellerBacktestConfig:
     use_rsi_filter: bool = True
     skip_event_days: bool = True
     skip_0_1_dte: bool = False
-    max_loss_rs: float = 30000.0
+    max_loss_rs: float = 0.0
     profit_target_rs: float = 0.0
     slippage: float = 0.50
     iv: float = 0.13
@@ -442,7 +442,7 @@ def main(args: Optional[List[str]] = None) -> int:
     parser.add_argument("--months", type=int, default=12, help="Trailing months to evaluate (default: 12)")
     parser.add_argument("--lots", type=int, default=10)
     parser.add_argument("--min-adx", type=float, default=20.0)
-    parser.add_argument("--max-loss", type=float, default=30000.0)
+    parser.add_argument("--max-loss", type=float, default=0.0, help="Daily max loss cap in Rs (0 = disabled, matches live)")
     parser.add_argument("--profit-target", type=float, default=0.0, help="Daily profit target in Rs (0 = disabled)")
     parser.add_argument("--skip-0-1-dte", action="store_true")
     parser.add_argument("--close-only-stops", action="store_true", help="Check spot SL on 5m bar close only")

@@ -80,8 +80,9 @@ def interprocess_auth_lock(
                 pass
 
             if time.time() - start_time >= timeout_seconds:
-                logger.warning("Auth lock wait timed out after %.1fs; proceeding anyway.", timeout_seconds)
-                break
+                raise TimeoutError(
+                    f"Timed out waiting {timeout_seconds:.1f}s for Kite auth lock ({lock_path})."
+                )
             time.sleep(poll_seconds)
 
     try:

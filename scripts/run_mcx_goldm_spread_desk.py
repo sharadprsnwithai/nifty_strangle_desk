@@ -79,6 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dte-min", type=int, default=4, help="Minimum calendar DTE for entry (default: 4)")
     parser.add_argument("--dte-max", type=int, default=10, help="Maximum calendar DTE for entry (default: 10)")
     parser.add_argument("--tp-pct", type=float, default=0.50, help="Take-profit decay fraction (default: 0.50)")
+    parser.add_argument("--block-reentry-on-sl", action="store_true", help="Block re-entry in same expiry after SL_100 (default: False, matches backtest)")
     parser.add_argument("--one-trade-per-expiry", action="store_true", help="Block re-entry in same expiry even after TP")
     parser.add_argument("--poll", type=int, default=60, help="Poll interval seconds (default: 60)")
     parser.add_argument("--ignore-holidays", action="store_true", help="Bypass MCX session/holiday clock checks")
@@ -107,7 +108,13 @@ def main(args: Optional[Sequence[str]] = None) -> int:
     cfg = load_config()
     kite = get_kite_client(config=None, check_market_hours=False, ignore_holidays=True)
     notifier = TelegramNotifier(bot_token=cfg.telegram_bot_token, chat_id=cfg.telegram_chat_id)
-    om = OrderManager(mode=mode, kite=kite if mode == "LIVE" else None, product="NRML")
+    mcx_slice_dir = Path(parsed.state_file).parent if parsed.state_file else Path("data")
+    om = OrderManager(
+        mode=mode,
+        kite=kite if mode == "LIVE" else None,
+        product="NRML",
+        slice_state_file=mcx_slice_dir / f"mcx_{parsed.symbol.lower()}_sliced_orders.json",
+    )
     desk_cfg = McxSpreadConfig(
         symbol=parsed.symbol,
         lots=parsed.lots,
@@ -116,6 +123,7 @@ def main(args: Optional[Sequence[str]] = None) -> int:
         dte_min=parsed.dte_min,
         dte_max=parsed.dte_max,
         tp_pct=parsed.tp_pct,
+        block_reentry_on_sl=parsed.block_reentry_on_sl,
         one_trade_per_expiry=parsed.one_trade_per_expiry,
         entry_time_ist=parsed.entry_time,
         poll_interval_sec=parsed.poll,

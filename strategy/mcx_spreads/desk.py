@@ -17,6 +17,7 @@ from notifications.formatters import (
     format_state_fallback_warning,
 )
 from strategy.broker_utils import strip_exchange_prefix
+from strategy.holidays import is_mcx_trading_holiday
 from strategy.ledger import append_trade_ledger
 from strategy.mcx_spreads.executor import McxSpreadExecutor
 from strategy.mcx_spreads.models import McxSpreadConfig, SpreadPositionState
@@ -38,6 +39,17 @@ from strategy.state_store import JsonStateStore
 
 logger = logging.getLogger("strategy.mcx_spreads.desk")
 _IST = ZoneInfo("Asia/Kolkata")
+
+
+def _next_mcx_trading_day(day: date) -> date:
+    """Return the next MCX trading weekday, skipping weekends and MCX holidays."""
+    cand = day + timedelta(days=1)
+    for _ in range(10):
+        is_hol, _ = is_mcx_trading_holiday(cand)
+        if cand.weekday() < 5 and not is_hol:
+            return cand
+        cand += timedelta(days=1)
+    return cand
 
 
 class McxQuoteFeed(QuoteFeed, Protocol):
@@ -82,6 +94,7 @@ class McxGoldmSpreadDesk:
         self._instruments_cache: List[Dict[str, Any]] = []
         self._last_skip_log_key: Optional[Tuple[date, str, str]] = None
         self._empty_reconcile_count: int = 0
+        self._last_entry_fail_at: Optional[datetime] = None
         self.load_state()
 
     def _log_prefix(self) -> str:
@@ -118,7 +131,22 @@ class McxGoldmSpreadDesk:
     def load_state(self) -> None:
         raw = self.state_store.load()
         if raw:
-            self.state = SpreadPositionState.from_dict(raw)
+            loaded = SpreadPositionState.from_dict(raw)
+            if loaded.mode and loaded.mode != self.config.mode:
+                logger.warning(
+                    "%s State mode mismatch (state=%s vs desk=%s) in %s; resetting to fresh IDLE state.",
+                    self._log_prefix(),
+                    loaded.mode,
+                    self.config.mode,
+                    self.state_store.state_file,
+                )
+                self.state = SpreadPositionState(
+                    symbol=self.spec.name,
+                    contract_multiplier=self.spec.contract_multiplier,
+                    mode=self.config.mode,
+                )
+                return
+            self.state = loaded
             if self.state.status != "IDLE":
                 logger.info(
                     "%s Loaded non-IDLE persisted state from %s: status=%s, short=%s (%d), long=%s (%d), expiry=%s, unresolved=%s.",
@@ -202,6 +230,11 @@ class McxGoldmSpreadDesk:
             self._empty_reconcile_count = 0
             self.state.reset_active_leg()
             self.save_state()
+            self._notify(
+                format_mcx_spread_error(
+                    f"Reconciliation reset {short_bare}/{long_bare}: Kite returned empty net positions across {empty_cnt} consecutive polls."
+                )
+            )
             return False
 
         self._empty_reconcile_count = 0
@@ -231,7 +264,26 @@ class McxGoldmSpreadDesk:
             logger.warning("%s LIVE positions flat at broker for %s / %s; resetting local state.", self._log_prefix(), short_bare, long_bare)
             self.state.reset_active_leg()
             self.save_state()
+            self._notify(
+                format_mcx_spread_error(
+                    f"LIVE positions flat at broker for {short_bare}/{long_bare}; local state reset to IDLE."
+                )
+            )
             return False
+
+        if short_live > 0 and long_live == 0:
+            logger.critical(
+                "%s CRITICAL: Short leg %s (%d lots) is UNHEDGED at broker (long %s missing)!",
+                self._log_prefix(),
+                short_bare,
+                short_live,
+                long_bare,
+            )
+            self._notify(
+                format_mcx_spread_error(
+                    f"CRITICAL: Short leg {short_bare} ({short_live} lots) is UNHEDGED (long {long_bare} missing at broker)!"
+                )
+            )
 
         if short_live != self.state.short_filled_qty or long_live != self.state.long_filled_qty:
             logger.warning(
@@ -334,15 +386,20 @@ class McxGoldmSpreadDesk:
             logger.debug("%s Waiting on unresolved order: %s", self._log_prefix(), err)
             return {"action": "WAITING_ORDER", "error": err}
 
+        if not self._reconcile_live_positions():
+            return {"action": "RECONCILED_FLAT"}
+
         if self.state.status in ("EXITING_SHORT", "EXITING_LONG", "ENTERING_HEDGE", "ENTERING_SHORT"):
-            quotes = self._call_kite("exit quotes", lambda: self.kite.quote([self.state.short_tsym, self.state.long_tsym]))
-            sq = quotes.get(self.state.short_tsym, {})
-            lq = quotes.get(self.state.long_tsym, {})
+            quotes = self._call_kite("exit quotes", lambda: self.kite.quote([self.state.short_tsym, self.state.long_tsym])) or {}
+            sq = quotes.get(self.state.short_tsym) or {}
+            lq = quotes.get(self.state.long_tsym) or {}
             _, s_ask, _ = extract_bid_ask_oi(sq)
             l_bid, _, _ = extract_bid_ask_oi(lq)
-            reason = "CRASH_RECOVERY" if self.state.status.startswith("ENTERING") else "EXIT_RETRY"
-            short_px = s_ask or self.state.short_entry_price
-            long_px = l_bid or self.state.long_entry_price
+            reason = self.state.pending_exit_reason or (
+                "CRASH_RECOVERY" if self.state.status.startswith("ENTERING") else "EXIT_RETRY"
+            )
+            short_px = s_ask or float(sq.get("last_price") or 0.0) or self.state.short_entry_price
+            long_px = l_bid or max(self.spec.tick_size, float(lq.get("last_price") or self.spec.tick_size))
             logger.warning(
                 "%s Recovering non-IDLE state %s via %s (short=%s qty=%d @ <=%.2f, long=%s qty=%d @ >=%.2f).",
                 self._log_prefix(),
@@ -357,18 +414,37 @@ class McxGoldmSpreadDesk:
             )
             return self._execute_exit(now_ist, short_px, long_px, reason)
 
-        if not self._reconcile_live_positions():
-            return {"action": "RECONCILED_FLAT"}
-
         syms = [self.state.short_tsym, self.state.long_tsym]
         if self.state.fut_symbol:
             syms.append(self.state.fut_symbol)
-        quotes = self._call_kite("monitor quotes", lambda: self.kite.quote(syms))
-        sq = quotes.get(self.state.short_tsym, {})
-        lq = quotes.get(self.state.long_tsym, {})
+        quotes = self._call_kite("monitor quotes", lambda: self.kite.quote(syms)) or {}
+        sq = quotes.get(self.state.short_tsym) or {}
+        lq = quotes.get(self.state.long_tsym) or {}
         _, s_ask, _ = extract_bid_ask_oi(sq)
         l_bid, _, _ = extract_bid_ask_oi(lq)
-        if s_ask <= 0 or l_bid <= 0:
+
+        opt_exp = _coerce_date(self.state.opt_expiry)
+        dte_cal = (opt_exp - now_ist.date()).days if opt_exp is not None else 99
+        next_mcx_day = _next_mcx_trading_day(now_ist.date())
+        is_t_minus_1 = (opt_exp is not None) and (
+            opt_exp <= now_ist.date() or (opt_exp <= next_mcx_day and now_ist.time() >= time(18, 0))
+        )
+
+        if is_t_minus_1:
+            exit_short_px = s_ask or float(sq.get("last_price") or 0.0) or self.state.short_entry_price
+            exit_long_px = l_bid or max(self.spec.tick_size, float(lq.get("last_price") or self.spec.tick_size))
+            logger.info(
+                "%s Exit triggered (EXPIRY_T_MINUS_1): dte=%d, short_px=%.2f, long_px=%.2f.",
+                self._log_prefix(),
+                dte_cal,
+                exit_short_px,
+                exit_long_px,
+            )
+            self.state.pending_exit_reason = "EXPIRY_T_MINUS_1"
+            self.save_state()
+            return self._execute_exit(now_ist, exit_short_px, exit_long_px, "EXPIRY_T_MINUS_1")
+
+        if s_ask <= 0:
             logger.warning(
                 "%s Missing live bid/ask during monitor (%s ask=%.2f, %s bid=%.2f); holding.",
                 self._log_prefix(),
@@ -379,19 +455,16 @@ class McxGoldmSpreadDesk:
             )
             return {"action": "HOLD", "note": "Missing live bid/ask during monitor"}
 
-        spread_buyback = round(s_ask - l_bid, 2)
+        eff_l_bid = l_bid if l_bid > 0 else 0.0
+        spread_buyback = max(0.0, round(s_ask - eff_l_bid, 2))
         if self.state.fut_symbol and self.state.fut_symbol in quotes:
-            self.state.last_spot = float(quotes[self.state.fut_symbol].get("last_price", 0.0) or 0.0)
+            self.state.last_spot = float((quotes[self.state.fut_symbol] or {}).get("last_price", 0.0) or 0.0)
         self.state.last_spread_buyback = spread_buyback
         self.state.last_checked_at = now_ist.isoformat()
         self.save_state()
 
-        opt_exp = _coerce_date(self.state.opt_expiry)
-        dte_cal = (opt_exp - now_ist.date()).days if opt_exp is not None else 99
         exit_reason = ""
-        if dte_cal <= 0 or (dte_cal <= 1 and now_ist.time() >= time(18, 0)):
-            exit_reason = "EXPIRY_T_MINUS_1"
-        elif spread_buyback <= (1.0 - self.config.tp_pct) * self.state.entry_credit:
+        if spread_buyback <= (1.0 - self.config.tp_pct) * self.state.entry_credit:
             exit_reason = f"TP_{int(round(self.config.tp_pct * 100))}"
         elif spread_buyback >= self.config.sl_mult * self.state.entry_credit:
             exit_reason = "SL_100"
@@ -409,6 +482,7 @@ class McxGoldmSpreadDesk:
             )
             return {"action": "HOLD", "spread_buyback": spread_buyback, "entry_credit": self.state.entry_credit, "dte": dte_cal}
 
+        exit_long_px = l_bid if l_bid > 0 else max(self.spec.tick_size, float(lq.get("last_price") or self.spec.tick_size))
         logger.info(
             "%s Exit triggered (%s): spread_buyback=%.2f vs entry_credit=%.2f (dte=%d, spot=%.2f).",
             self._log_prefix(),
@@ -418,7 +492,9 @@ class McxGoldmSpreadDesk:
             dte_cal,
             self.state.last_spot,
         )
-        return self._execute_exit(now_ist, s_ask, l_bid, exit_reason)
+        self.state.pending_exit_reason = exit_reason
+        self.save_state()
+        return self._execute_exit(now_ist, s_ask, exit_long_px, exit_reason)
 
     def _execute_exit(
         self,
@@ -432,7 +508,7 @@ class McxGoldmSpreadDesk:
         snap_long = self.state.long_tsym
         snap_dir = self.state.direction
         snap_type = self.state.opt_type
-        snap_lots = self.state.lots or self.config.lots
+        snap_lots = self.state.short_filled_qty or self.state.long_filled_qty or self.state.lots or self.config.lots
         snap_short_ent = self.state.short_entry_price
         snap_long_ent = self.state.long_entry_price
         snap_credit = self.state.entry_credit
@@ -450,6 +526,17 @@ class McxGoldmSpreadDesk:
         ):
             self.state.blocked_expiry = snap_opt_expiry
             self.save_state()
+
+        if ext.short_fill <= 0 and ext.long_fill <= 0:
+            self._last_skip_log_key = None
+            logger.info("%s Spread EXITED (%s) with zero fills; skipped PnL/ledger recording.", self._log_prefix(), reason)
+            return {
+                "action": "EXITED",
+                "reason": reason,
+                "short_fill": 0.0,
+                "long_fill": 0.0,
+                "net_pnl": 0.0,
+            }
 
         exit_spread = round(ext.short_fill - ext.long_fill, 2)
         gross_pnl, costs, net_pnl = self._calculate_spread_pnl(
@@ -509,6 +596,9 @@ class McxGoldmSpreadDesk:
             logger.debug("%s Before entry time %s (now=%s).", self._log_prefix(), self.config.entry_time_ist, now_ist.strftime("%H:%M:%S"))
             return {"action": "IDLE", "reason": f"Before entry time {self.config.entry_time_ist}"}
 
+        if self._last_entry_fail_at is not None and 0.0 <= (now_ist - self._last_entry_fail_at).total_seconds() < 300.0:
+            return {"action": "IDLE", "reason": "Entry failure cooldown active"}
+
         today = now_ist.date()
         instruments = self._get_mcx_instruments(today)
         pair: Optional[McxContractPair] = resolve_goldm_contracts(
@@ -556,8 +646,8 @@ class McxGoldmSpreadDesk:
             return {"action": "IDLE", "reason": msg}
 
         opt_quotes = self._call_kite("option quotes", lambda: self.kite.quote([short_tsym, long_tsym]))
-        sq = (opt_quotes or {}).get(short_tsym, {})
-        lq = (opt_quotes or {}).get(long_tsym, {})
+        sq = (opt_quotes or {}).get(short_tsym) or {}
+        lq = (opt_quotes or {}).get(long_tsym) or {}
         ok, liq_reason, expected_credit = validate_spread_liquidity(
             sq,
             lq,
@@ -597,6 +687,7 @@ class McxGoldmSpreadDesk:
             dte_cal=dte_cal,
         )
 
+        self.state.mode = self.config.mode
         self.state.opt_expiry = pair.opt_expiry.isoformat()
         self.state.fut_symbol = pair.fut_symbol
         self.state.entry_time = now_ist.isoformat()
@@ -616,6 +707,7 @@ class McxGoldmSpreadDesk:
         )
         ent = self.executor.enter_spread(self.state, candidate, lots=self.config.lots)
         if not ent.ok:
+            self._last_entry_fail_at = now_ist
             logger.warning(
                 "%s Spread entry failed (%s %s/%s): %s",
                 self._log_prefix(),
@@ -626,6 +718,8 @@ class McxGoldmSpreadDesk:
             )
             self._notify(format_mcx_spread_error(f"Entry failed: {ent.error}"))
             return {"action": "ENTRY_FAILED", "error": ent.error}
+
+        self._last_entry_fail_at = None
 
         self._last_skip_log_key = None
         logger.info(
@@ -672,7 +766,7 @@ class McxGoldmSpreadDesk:
             if self.state.status != "IDLE":
                 return self._manage_active_position(cur)
             return self._evaluate_entry(cur)
-        except (OSError, KeyError, TypeError, ValueError, KiteException, requests.RequestException) as exc:
+        except (OSError, KeyError, TypeError, ValueError, AttributeError, RuntimeError, KiteException, requests.RequestException) as exc:
             logger.exception("%s Desk step error: %s", self._log_prefix(), exc)
             self._notify(format_mcx_spread_error(str(exc)))
             return {"action": "ERROR", "error": str(exc)}

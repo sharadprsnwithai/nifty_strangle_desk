@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
 
-from strategy.holidays import NSE_FIXED_HOLIDAYS
+from strategy.holidays import is_mcx_market_open
 
 
 @dataclass(frozen=True)
@@ -46,10 +46,13 @@ def _coerce_date(val: Any) -> Optional[date]:
         return val.date()
     if isinstance(val, date):
         return val
-    if val is None:
+    if val is None or (isinstance(val, str) and not val.strip()):
         return None
     try:
-        return pd.Timestamp(val).date()
+        ts = pd.Timestamp(val)
+        if pd.isna(ts):
+            return None
+        return ts.date()
     except (ValueError, TypeError):
         return None
 
@@ -58,20 +61,8 @@ def is_mcx_session_open(
     now_ist: Optional[datetime] = None,
     ignore_holidays: bool = False,
 ) -> Tuple[bool, str]:
-    """Check whether MCX commodity trading is active (Mon-Fri, 09:00-23:30 IST)."""
-    if ignore_holidays:
-        return True, "MCX OPEN (Bypassed)"
-
-    cur = now_ist or datetime.now()
-    if cur.weekday() >= 5:
-        return False, "Weekend (MCX closed)"
-    if (cur.month, cur.day) in NSE_FIXED_HOLIDAYS:
-        return False, f"National Holiday: {NSE_FIXED_HOLIDAYS[(cur.month, cur.day)]}"
-
-    cur_t = cur.time()
-    if cur_t < time(9, 0) or cur_t > time(23, 30):
-        return False, f"Outside MCX hours (09:00-23:30 IST, now={cur_t.strftime('%H:%M')})"
-    return True, "MCX OPEN"
+    """Check whether MCX commodity trading is active (delegating to MCX holiday & DST calendar)."""
+    return is_mcx_market_open(now=now_ist, ignore_holidays=ignore_holidays)
 
 
 def resolve_goldm_contracts(
@@ -205,17 +196,24 @@ def validate_spread_liquidity(
     wing_width: float,
     min_credit_width_ratio: float,
     min_credit_abs: float,
+    min_depth_qty: int = 0,
 ) -> Tuple[bool, str, float]:
-    """Verify bid-ask tightness, minimum OI on both legs, and sufficient net credit."""
+    """Verify bid-ask tightness, optional top-of-book size, minimum OI, and sufficient net credit."""
     s_bid, s_ask, s_oi = extract_bid_ask_oi(short_quote)
     l_bid, l_ask, l_oi = extract_bid_ask_oi(long_quote)
 
-    for leg_name, bid, ask, oi in (
-        ("SHORT", s_bid, s_ask, s_oi),
-        ("LONG", l_bid, l_ask, l_oi),
+    for leg_name, quote, side_key, bid, ask, oi in (
+        ("SHORT", short_quote, "buy", s_bid, s_ask, s_oi),
+        ("LONG", long_quote, "sell", l_bid, l_ask, l_oi),
     ):
         if bid <= 0 or ask <= 0 or ask < bid:
             return False, f"{leg_name} invalid depth bid={bid} ask={ask}", 0.0
+        if min_depth_qty > 0:
+            levels = (quote.get("depth") or {}).get(side_key) or []
+            if levels and isinstance(levels[0], dict) and "quantity" in levels[0]:
+                top_qty = int(levels[0].get("quantity") or 0)
+                if top_qty < min_depth_qty:
+                    return False, f"{leg_name} thin top depth {top_qty} < {min_depth_qty}", 0.0
         mid = 0.5 * (bid + ask)
         spread_pct = (ask - bid) / mid if mid > 0 else 1.0
         if spread_pct > max_spread_pct:

@@ -1,6 +1,7 @@
 """Atomic JSON state persistence with temporary fallback directory support."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -27,7 +28,8 @@ class JsonStateStore:
     @property
     def fallback_file(self) -> Path:
         """Secondary path in system temp directory used if primary mount fails."""
-        return Path(tempfile.gettempdir()) / "trading_state" / self.state_file.name
+        digest = hashlib.sha256(str(self.state_file).encode("utf-8")).hexdigest()[:8]
+        return Path(tempfile.gettempdir()) / "trading_state" / f"{self.state_file.stem}_{digest}{self.state_file.suffix}"
 
     @staticmethod
     def _atomic_write_json(target: Path, payload: Dict[str, Any]) -> None:
@@ -62,19 +64,31 @@ class JsonStateStore:
                 return False
 
     def load(self) -> Optional[Dict[str, Any]]:
-        """Load JSON state from primary path or fallback path when primary is absent."""
-        target = self.state_file
-        if not target.exists():
-            if self.enable_fallback and self.fallback_file.exists():
-                logger.info("Primary state file not found; loading from fallback: %s", self.fallback_file)
-                target = self.fallback_file
-            else:
-                return None
-        try:
-            return json.loads(target.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
-            logger.error("Failed to load state from %s: %s", target, exc)
+        """Load JSON state, preferring the newest valid file between primary and fallback."""
+        candidates = [self.state_file]
+        if self.enable_fallback and self.fallback_file.exists():
+            candidates.append(self.fallback_file)
+        existing = [p for p in candidates if p.exists()]
+        if not existing:
             return None
+
+        def _mtime_key(p: Path) -> tuple[float, int]:
+            try:
+                mtime = p.stat().st_mtime
+            except OSError:
+                mtime = -1.0
+            # Tie-break in favor of primary state_file when mtimes match.
+            return (mtime, 1 if p == self.state_file else 0)
+
+        for target in sorted(existing, key=_mtime_key, reverse=True):
+            try:
+                data = json.loads(target.read_text(encoding="utf-8"))
+                if target != self.state_file:
+                    logger.info("Loaded newer/valid state from fallback: %s", target)
+                return data
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                logger.error("Failed to load state from %s: %s", target, exc)
+        return None
 
     def clear(self) -> None:
         """Delete both primary and fallback state files if present."""

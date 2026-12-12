@@ -31,7 +31,7 @@ from strategy.event_calendar import DEFAULT_EVENT_FILE, event_day_name
 from strategy.holidays import is_market_open
 from strategy.ledger import append_trade_ledger, observe_premium, record_exit_diagnostic
 from strategy.option_chain import get_active_orb_symbols, get_active_strangle_symbols
-from strategy.protocols import OrderExecutionPort, SessionRefresher, set_order_lot_size
+from strategy.protocols import OrderExecutionPort, SessionRefresher, clear_order_slices, register_order_slices, set_order_lot_size
 from strategy.specs import DEFAULT_EXIT_MIN_BUFFER_RS, DEFAULT_RECONCILE_INTERVAL_SEC
 from strategy.state_store import JsonStateStore
 
@@ -524,10 +524,19 @@ class OrbOptionSellerDesk:
                 if is_token_error(cancel_err):
                     raise
                 logger.warning("Cancel order %s on timeout failed: %s", order_id, cancel_err)
+            cancel_deadline = py_time.time() + 5
             st = self.order_manager.get_order_status(order_id)
+            while str(st.get("status") or "").upper() not in ("COMPLETE", "REJECTED", "CANCELLED"):
+                if py_time.time() >= cancel_deadline:
+                    break
+                py_time.sleep(1)
+                st = self.order_manager.get_order_status(order_id)
+            post_status = str(st.get("status") or "").upper()
             filled_qty = int(st.get("filled_quantity") or 0)
             avg_px = float(st.get("average_price") or 0.0)
             px = avg_px if avg_px > 0 else fallback_price
+            if post_status not in ("COMPLETE", "REJECTED", "CANCELLED"):
+                return (filled_qty > 0), filled_qty, px, "NON_TERMINAL_CANCEL"
             return (filled_qty > 0), filled_qty, px, ("TIMEOUT_PARTIAL" if filled_qty > 0 else "TIMEOUT_CANCELLED")
         except Exception as exc:
             if is_token_error(exc):
@@ -566,17 +575,31 @@ class OrbOptionSellerDesk:
             if not net_positions:
                 logger.warning("[%s] Reconciliation: Kite returned an empty net-position list. Skipping closed-leg inference this cycle.", self.mode)
                 return True
-            broker_qty = sum(int(p.get("quantity") or 0) for p in net_positions if p.get("tradingsymbol") == tsym)
+            matching_rows = [p for p in net_positions if p.get("tradingsymbol") == tsym]
+            broker_qty = sum(int(p.get("quantity") or 0) for p in matching_rows)
             if broker_qty >= 0:
                 ref_dt = _to_ist_naive(now_dt) if now_dt else datetime.now()
                 entry_px = float(self.state.get("entry_price") or 0.0)
                 open_qty = int(self.state.get("quantity") or 0)
-                exit_px = float(self.state.get("current_ltp") or 0.0) or entry_px
+                broker_buy_px = next(
+                    (
+                        float(p.get("buy_price") or p.get("average_price") or 0.0)
+                        for p in matching_rows
+                        if float(p.get("buy_price") or p.get("average_price") or 0.0) > 0
+                    ),
+                    0.0,
+                )
+                exit_px = broker_buy_px or float(self.state.get("current_ltp") or 0.0) or entry_px
                 reconciled_pnl = round((entry_px - exit_px) * open_qty, 2) if (entry_px > 0 and open_qty > 0) else 0.0
+                clear_order_slices(self.order_manager, self.state.get("entry_order_id"), self.state.get("exit_order_id"))
                 self.state.update({
                     "status": "CLOSED",
                     "quantity": 0,
                     "exit_pending_reason": None,
+                    "entry_order_id": None,
+                    "entry_order_ids": None,
+                    "exit_order_id": None,
+                    "exit_order_ids": None,
                     "exit_price": exit_px,
                     "exit_time": ref_dt.strftime("%H:%M:%S"),
                     "exit_reason": "BROKER_RECONCILED",
@@ -647,6 +670,7 @@ class OrbOptionSellerDesk:
             "direction": signal["direction"],
             "opt_type": signal["opt_type"],
             "lots": lots,
+            "lot_size": inst_lot_size,
             "quantity": qty,
             "entry_price": ltp,
             "current_ltp": ltp,
@@ -663,8 +687,15 @@ class OrbOptionSellerDesk:
                 order_type=order_type,
                 buffer_pct=limit_buffer_pct,
             )
+            entry_oid = str(order_res.get("order_id") or "")
+            entry_oids = list(order_res.get("order_ids") or []) if isinstance(order_res, dict) else []
+            if entry_oid:
+                self.state["entry_order_id"] = entry_oid
+                if len(entry_oids) > 1:
+                    self.state["entry_order_ids"] = entry_oids
+                self.save_state()
             ok, filled_qty, fill_px, fill_msg = self._verify_order_fill(
-                order_id=str(order_res.get("order_id") or ""),
+                order_id=entry_oid,
                 fallback_price=ltp,
                 expected_qty=qty,
                 timeout_sec=15,
@@ -680,13 +711,15 @@ class OrbOptionSellerDesk:
                 filled_qty = adopted
                 fill_px = float(self.state.get("entry_price") or ltp)
             else:
-                if adopted < 0:
+                if adopted < 0 or fill_msg == "NON_TERMINAL_CANCEL":
                     self._notify(format_orb_entry_unresolved(self.mode, symbol, fill_msg))
                     return False
                 self.state.update({
                     "status": failure_status,
                     "trades_today": failure_trades,
                     "symbol": None,
+                    "entry_order_id": None,
+                    "entry_order_ids": None,
                     "quantity": 0,
                     "reversal_pending": False,
                 })
@@ -707,6 +740,8 @@ class OrbOptionSellerDesk:
 
         self.state.update({
             "status": "OPEN",
+            "entry_order_id": None,
+            "entry_order_ids": None,
             "lots": max(1, filled_qty // max(1, inst_lot_size)),
             "quantity": filled_qty,
             "entry_price": fill_px,
@@ -764,6 +799,8 @@ class OrbOptionSellerDesk:
                 remaining_short = max(0, initial_open_qty - filled_qty)
             confirmed_closed = max(0, initial_open_qty - remaining_short)
             if confirmed_closed > filled_qty:
+                extra_closed = confirmed_closed - filled_qty
+                weighted_px += extra_closed * fallback_ltp
                 filled_qty = confirmed_closed
         avg_px = (weighted_px / filled_qty) if (filled_qty > 0 and weighted_px > 0) else fallback_ltp
         return min(initial_open_qty, filled_qty), avg_px
@@ -782,6 +819,27 @@ class OrbOptionSellerDesk:
         symbol = str(self.state.get("symbol") or "")
         qty = int(self.state.get("quantity") or 0)
         entry_px = float(self.state.get("entry_price") or 0.0)
+        set_order_lot_size(self.order_manager, int(self.state.get("lot_size") or self.lot_size))
+
+        if self.mode == "LIVE":
+            prev_exit_oid = str(self.state.get("exit_order_id") or "")
+            if prev_exit_oid:
+                register_order_slices(self.order_manager, prev_exit_oid, self.state.get("exit_order_ids") or [])
+                prev_st = self.order_manager.get_order_status(prev_exit_oid)
+                if str(prev_st.get("status") or "").upper() not in ("COMPLETE", "REJECTED", "CANCELLED"):
+                    self.order_manager.cancel_order(prev_exit_oid)
+                    cancel_deadline = py_time.time() + 3
+                    while str(prev_st.get("status") or "").upper() not in ("COMPLETE", "REJECTED", "CANCELLED"):
+                        if py_time.time() >= cancel_deadline:
+                            break
+                        py_time.sleep(1)
+                        prev_st = self.order_manager.get_order_status(prev_exit_oid)
+                if str(prev_st.get("status") or "").upper() not in ("COMPLETE", "REJECTED", "CANCELLED"):
+                    logger.warning("[RBR-LIVE] Prior exit order %s still non-terminal (%s); deferring retry.", prev_exit_oid, prev_st.get("status"))
+                    return False
+                self.state["exit_order_id"] = None
+                self.state["exit_order_ids"] = None
+                self.save_state()
 
         already_flat, effective_qty = reconcile_pre_exit_short(
             kite if self.mode == "LIVE" else None,
@@ -790,16 +848,21 @@ class OrbOptionSellerDesk:
             label=f"RBR-{self.mode}",
         )
         if already_flat:
+            clear_order_slices(self.order_manager, self.state.get("entry_order_id"), self.state.get("exit_order_id"))
             flat_px = float(self.state.get("current_ltp") or entry_px)
             flat_pnl = round((entry_px - flat_px) * qty, 2)
             self.state.update({
                 "status": "CLOSED",
                 "quantity": 0,
                 "exit_pending_reason": None,
+                "exit_order_id": None,
+                "exit_price": flat_px,
                 "exit_time": ref_dt.strftime("%H:%M:%S"),
                 "exit_reason": f"{reason}_BROKER_ALREADY_FLAT",
+                "realized_pnl": round(float(self.state.get("realized_pnl", 0.0)) + flat_pnl, 2),
             })
             self.save_state()
+            self._append_ledger(symbol, qty, entry_px, flat_px, f"{reason}_BROKER_ALREADY_FLAT", flat_pnl, ref_dt)
             self._notify(format_orb_already_flat(symbol, reason, flat_pnl))
             return True
 
@@ -811,6 +874,9 @@ class OrbOptionSellerDesk:
         total_filled = 0
         total_val = 0.0
         rem_qty = qty
+
+        non_terminal_exit = {"flag": False}
+        placed_exit_oids: List[str] = []
 
         def _attempt_exit_leg(leg_qty: int, leg_order_type: str, leg_reason: str) -> Tuple[int, float]:
             res: Dict[str, Any] = {}
@@ -824,17 +890,26 @@ class OrbOptionSellerDesk:
                     buffer_pct=limit_buffer_pct,
                     min_buffer_rs=DEFAULT_EXIT_MIN_BUFFER_RS if leg_order_type.upper() == "LIMIT" else 0.0,
                 )
-                ok, fq, fpx, _ = self._verify_order_fill(
-                    order_id=str(res.get("order_id") or ""),
+                primary_id = str(res.get("order_id") or "")
+                if primary_id:
+                    placed_exit_oids.append(primary_id)
+                ok, fq, fpx, vmsg = self._verify_order_fill(
+                    order_id=primary_id,
                     fallback_price=exit_ref_px,
                     expected_qty=leg_qty,
                     timeout_sec=15,
                 )
+                if vmsg == "NON_TERMINAL_CANCEL" and primary_id:
+                    non_terminal_exit["flag"] = True
+                    self.state["exit_order_id"] = primary_id
+                    if isinstance(res, dict) and res.get("order_ids"):
+                        self.state["exit_order_ids"] = list(res["order_ids"])
+                    self.save_state()
+                    return min(leg_qty, fq) if ok and fq > 0 else 0, fpx
                 if ok and fq > 0:
                     return min(leg_qty, fq), fpx
                 # Note: OrderManager.get_order_status(primary_id) already aggregates all slices
                 # when buy_to_cover returned normally; only pass primary_id to avoid double-counting.
-                primary_id = str(res.get("order_id") or "")
                 ids = [primary_id] if primary_id else []
                 return self._recover_exit_slice_fills(kite, symbol, leg_qty, ids, exit_ref_px)
             except Exception as exc:
@@ -850,13 +925,13 @@ class OrbOptionSellerDesk:
             total_val += fq1 * px1
             rem_qty = max(0, rem_qty - fq1)
 
-        if rem_qty > 0 and order_type.upper() != "MARKET":
+        if rem_qty > 0 and not non_terminal_exit["flag"] and order_type.upper() != "MARKET":
             fq2, px2 = _attempt_exit_leg(rem_qty, "MARKET", f"{reason}_MARKET_ESC")
             if fq2 > 0:
                 total_filled += fq2
                 total_val += fq2 * px2
                 rem_qty = max(0, rem_qty - fq2)
-        elif total_filled == 0 and rem_qty > 0 and order_type.upper() == "MARKET":
+        elif total_filled == 0 and rem_qty > 0 and not non_terminal_exit["flag"] and order_type.upper() == "MARKET":
             fq2, px2 = _attempt_exit_leg(rem_qty, "LIMIT", f"{reason}_LIMIT_FALLBACK")
             if fq2 > 0:
                 total_filled += fq2
@@ -867,9 +942,16 @@ class OrbOptionSellerDesk:
             return False
 
         avg_fill_px = round(total_val / total_filled, 2)
+        prev_exit_qty = int(self.state.get("exit_filled_qty") or 0)
+        prev_exit_px = float(self.state.get("exit_price") or 0.0) if prev_exit_qty > 0 else 0.0
+        cum_exit_qty = prev_exit_qty + total_filled
+        cum_exit_px = round(((prev_exit_qty * prev_exit_px) + (total_filled * avg_fill_px)) / cum_exit_qty, 2) if cum_exit_qty > 0 else avg_fill_px
+
         if rem_qty > 0:
             partial_pnl = round((entry_px - avg_fill_px) * total_filled, 2)
             self.state["quantity"] = rem_qty
+            self.state["exit_filled_qty"] = cum_exit_qty
+            self.state["exit_price"] = cum_exit_px
             self.state["realized_pnl"] = round(float(self.state.get("realized_pnl", 0.0)) + partial_pnl, 2)
             self.state["exit_pending_reason"] = reason
             self.save_state()
@@ -877,12 +959,22 @@ class OrbOptionSellerDesk:
             self._notify(format_orb_partial_exit(self.mode, symbol, total_filled, rem_qty))
             return False
 
+        clear_order_slices(
+            self.order_manager,
+            self.state.get("entry_order_id"),
+            self.state.get("exit_order_id"),
+            *placed_exit_oids,
+        )
         pnl = round((entry_px - avg_fill_px) * qty, 2)
+        total_trade_pnl = round((entry_px - cum_exit_px) * cum_exit_qty, 2) if prev_exit_qty > 0 else pnl
         self.state.update({
             "status": "CLOSED",
             "quantity": 0,
             "exit_pending_reason": None,
-            "exit_price": avg_fill_px,
+            "exit_order_id": None,
+            "exit_order_ids": None,
+            "exit_filled_qty": cum_exit_qty,
+            "exit_price": cum_exit_px,
             "exit_time": ref_dt.strftime("%H:%M:%S"),
             "exit_reason": reason,
             "realized_pnl": round(float(self.state.get("realized_pnl", 0.0)) + pnl, 2),
@@ -895,13 +987,13 @@ class OrbOptionSellerDesk:
                 "mode": self.mode,
                 "symbol": symbol,
                 "entry_price": entry_px,
-                "exit_price": avg_fill_px,
-                "pnl": pnl,
+                "exit_price": cum_exit_px,
+                "pnl": total_trade_pnl,
                 "reason": reason,
             },
         )
         self._append_ledger(symbol, qty, entry_px, avg_fill_px, reason, pnl, ref_dt)
-        self._notify(format_orb_exit(self.mode, reason, symbol, qty, avg_fill_px, entry_px, pnl))
+        self._notify(format_orb_exit(self.mode, reason, symbol, cum_exit_qty, cum_exit_px, entry_px, total_trade_pnl))
         return True
 
     def _append_ledger(
@@ -958,11 +1050,20 @@ class OrbOptionSellerDesk:
         status = str(self.state.get("status") or "IDLE")
 
         if status == "ENTRY_PENDING":
+            entry_oid = str(self.state.get("entry_order_id") or "")
+            if self.mode == "LIVE" and entry_oid:
+                est = self.order_manager.get_order_status(entry_oid)
+                if str(est.get("status") or "").upper() not in ("COMPLETE", "REJECTED", "CANCELLED"):
+                    self.order_manager.cancel_order(entry_oid)
+                    est = self.order_manager.get_order_status(entry_oid)
+                    if str(est.get("status") or "").upper() not in ("COMPLETE", "REJECTED", "CANCELLED"):
+                        return "ENTRY_PENDING"
             adopted = self._adopt_broker_short(kite, self.state.get("symbol"))
             if adopted < 0:
                 return "ENTRY_PENDING"
             if adopted > 0:
                 self.state["status"] = "OPEN"
+                self.state["entry_order_id"] = None
                 self.state["quantity"] = adopted
                 self.save_state()
                 status = "OPEN"
@@ -972,6 +1073,7 @@ class OrbOptionSellerDesk:
                     "status": "CLOSED" if was_reversal else "IDLE",
                     "trades_today": 1 if was_reversal else 0,
                     "symbol": None,
+                    "entry_order_id": None,
                     "quantity": 0,
                     "reversal_pending": False,
                 })
@@ -1055,16 +1157,15 @@ class OrbOptionSellerDesk:
                 logger.warning("[%s] Completed 09:20-09:30 range bars missing on %s; waiting for range data.", self.mode, naive_now.date())
 
             expected_prev_bar = cur_bar_start - timedelta(minutes=5)
-            if (
-                not bars_df.empty
-                and elapsed_in_bar < max(candle_buffer_sec, 20)
-            ):
+            prev_bar_arrived = True
+            if not bars_df.empty:
                 ts_col = "date" if "date" in bars_df.columns else ("timestamps" if "timestamps" in bars_df.columns else bars_df.columns[0])
                 bar_dts = pd.to_datetime(bars_df[ts_col])
                 if bar_dts.dt.tz is not None:
                     bar_dts = bar_dts.dt.tz_convert(_IST).dt.tz_localize(None)
                 completed_dts = bar_dts[bar_dts < cur_bar_start]
-                if completed_dts.empty or completed_dts.max() < expected_prev_bar:
+                prev_bar_arrived = not completed_dts.empty and completed_dts.max() >= expected_prev_bar
+                if not prev_bar_arrived and elapsed_in_bar < max(candle_buffer_sec, 60):
                     return "IDLE"
 
             signal = self.evaluate_signal(
@@ -1077,7 +1178,8 @@ class OrbOptionSellerDesk:
                 now_dt=naive_now,
                 candle_buffer_sec=candle_buffer_sec,
             )
-            self._last_checked_bar_start = cur_bar_start
+            if prev_bar_arrived:
+                self._last_checked_bar_start = cur_bar_start
             if signal:
                 self.enter_position(
                     kite=kite,
@@ -1112,13 +1214,17 @@ class OrbOptionSellerDesk:
             logger.warning("[%s] No valid spot quote for NSE:NIFTY 50; spot SL skipped this cycle.", self.mode)
 
         if now_t >= exit_cutoff_time:
-            self.state["exit_pending_reason"] = "EOD_CUTOFF"
+            if self.state.get("exit_pending_reason") != "EOD_CUTOFF":
+                self.state["exit_pending_reason"] = "EOD_CUTOFF"
+                self.save_state()
             self.exit_position(kite, "EOD_CUTOFF", order_type=order_type, limit_buffer_pct=limit_buffer_pct, now_dt=naive_now)
             return str(self.state["status"])
 
         total_pnl = float(self.state.get("realized_pnl", 0.0)) + ((entry_px - cur_ltp) * qty if quote_ok else 0.0)
         if quote_ok and max_loss_rs > 0 and total_pnl <= -abs(max_loss_rs):
-            self.state["exit_pending_reason"] = "MAX_LOSS_CAP"
+            if self.state.get("exit_pending_reason") != "MAX_LOSS_CAP":
+                self.state["exit_pending_reason"] = "MAX_LOSS_CAP"
+                self.save_state()
             self.exit_position(kite, "MAX_LOSS_CAP", order_type=order_type, limit_buffer_pct=limit_buffer_pct, now_dt=naive_now)
             return str(self.state["status"])
 
@@ -1216,7 +1322,7 @@ class OrbOptionSellerDesk:
                     if caller_instruments is None:
                         active_instruments = None
 
-                if active_instruments is None:
+                if not active_instruments:
                     try:
                         active_instruments = kite.instruments("NFO")
                     except Exception as exc:
@@ -1249,7 +1355,6 @@ class OrbOptionSellerDesk:
                         logger.info("Refreshed Kite session after token error; continuing.")
                     except Exception as refresh_err:
                         logger.error("Kite session refresh failed: %s", refresh_err)
-                        raise
                 else:
                     logger.exception("Error in ORB option seller step: %s", exc)
                 py_time.sleep(poll_seconds)

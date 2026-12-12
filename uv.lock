@@ -2928,7 +2928,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "google-genai", marker = "extra == 'llm'", specifier = ">=1.0,<2" },
-    { name = "kiteconnect", specifier = ">=5.0.0" },
+    { name = "kiteconnect", specifier = ">=5.2.0" },
     { name = "lightgbm", marker = "extra == 'ml'", specifier = ">=4.3.0" },
     { name = "numpy", specifier = ">=1.24.0" },
     { name = "numpy", marker = "extra == 'backtest'", specifier = ">=1.24.0" },

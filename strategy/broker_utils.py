@@ -82,6 +82,14 @@ def reconcile_pre_exit_position(
     try:
         net_positions = kite.positions().get("net", [])
         if isinstance(net_positions, list):
+            if not net_positions:
+                logger.warning(
+                    "[LIVE] Pre-exit check: %sKite returned an empty net-position list; proceeding with exit of %s (%d qty).",
+                    prefix,
+                    symbol,
+                    expected_qty,
+                )
+                return False, expected_qty
             broker_qty = sum(
                 int(pos.get("quantity") or 0)
                 for pos in net_positions

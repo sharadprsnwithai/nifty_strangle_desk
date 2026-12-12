@@ -6,10 +6,16 @@ import logging
 import time as time_mod
 from typing import Any, Dict, Optional, Tuple
 
+from kite.client import is_token_error
+from strategy.broker_utils import (
+    get_broker_net_short,
+    reconcile_pre_exit_long,
+    reconcile_pre_exit_short,
+)
 from strategy.mcx_spreads.models import SpreadPositionState
 from strategy.mcx_spreads.signals import SpreadCandidate
 from strategy.mcx_spreads.specs import McxSpreadInstrumentSpec
-from strategy.protocols import OrderExecutionPort
+from strategy.protocols import OrderExecutionPort, PositionBook, clear_order_slices
 from strategy.state_store import JsonStateStore
 
 logger = logging.getLogger("strategy.mcx_spreads.executor")
@@ -99,6 +105,7 @@ class McxSpreadExecutor:
             order_type="LIMIT",
             product=self.product,
             tick_size=self.spec.tick_size,
+            buffer_pct=0.02,
         )
         oid = str(res.get("order_id", ""))
         status_str, filled, avg_px = self._await_order_terminal(res, price)
@@ -114,7 +121,10 @@ class McxSpreadExecutor:
             sell_price,
         )
         try:
-            _, _, rb_filled, _ = self._sell_long_wing(state.long_tsym, state.long_filled_qty, sell_price)
+            rb_oid, rb_status, rb_filled, _ = self._sell_long_wing(state.long_tsym, state.long_filled_qty, sell_price)
+            if rb_status not in _TERMINAL_STATUSES and rb_oid:
+                state.unresolved_order_id = rb_oid
+                state.unresolved_order_side = "EXIT_LONG"
             state.long_filled_qty = max(0, state.long_filled_qty - rb_filled)
             if state.long_filled_qty > 0:
                 logger.warning(
@@ -130,6 +140,8 @@ class McxSpreadExecutor:
                     rb_filled,
                 )
         except Exception as exc:
+            if is_token_error(exc):
+                raise
             logger.error("[MCX-EXEC] Long wing rollback failed for %s (remaining=%d): %s", state.long_tsym, state.long_filled_qty, exc)
 
     def enter_spread(
@@ -187,6 +199,7 @@ class McxSpreadExecutor:
                 order_type="LIMIT",
                 product=self.product,
                 tick_size=self.spec.tick_size,
+                buffer_pct=0.015,
             )
             long_oid = str(long_res.get("order_id", ""))
             state.long_order_id = long_oid
@@ -224,6 +237,8 @@ class McxSpreadExecutor:
                 self.state_store.save(state.to_dict())
                 return ExecutionResult(False, 0.0, long_fill, long_oid, "", f"Long leg incomplete ({status_l}, {filled_l}/{lots})")
         except Exception as exc:
+            if is_token_error(exc):
+                raise
             logger.warning("[MCX-EXEC] Long wing entry failed for %s: %s", candidate.long_tsym, exc)
             self._rollback_long_wing(state, candidate.long_bid)
             if state.long_filled_qty == 0 and state.short_filled_qty == 0:
@@ -251,6 +266,7 @@ class McxSpreadExecutor:
                 order_type="LIMIT",
                 product=self.product,
                 tick_size=self.spec.tick_size,
+                buffer_pct=0.015,
             )
             short_oid = str(short_res.get("order_id", ""))
             state.short_order_id = short_oid
@@ -287,7 +303,12 @@ class McxSpreadExecutor:
                 )
                 if excess_long > 0:
                     try:
-                        _, _, trim_filled, _ = self._sell_long_wing(candidate.long_tsym, excess_long, candidate.long_bid)
+                        trim_oid, trim_status, trim_filled, _ = self._sell_long_wing(
+                            candidate.long_tsym, excess_long, candidate.long_bid
+                        )
+                        if trim_status not in _TERMINAL_STATUSES and trim_oid:
+                            state.unresolved_order_id = trim_oid
+                            state.unresolved_order_side = "EXIT_LONG"
                         state.long_filled_qty = max(0, state.long_filled_qty - trim_filled)
                         logger.info(
                             "[MCX-EXEC] Trimmed excess long wing %s: sold=%d, remaining_long=%d, short=%d.",
@@ -297,14 +318,50 @@ class McxSpreadExecutor:
                             state.short_filled_qty,
                         )
                     except Exception as rb_exc:
+                        if is_token_error(rb_exc):
+                            raise
                         logger.error("[MCX-EXEC] Failed trimming excess long hedge: %s", rb_exc)
+                if (
+                    state.short_filled_qty > 0
+                    and state.long_filled_qty == state.short_filled_qty
+                    and not state.unresolved_order_id
+                ):
+                    entry_credit = round(short_fill - long_fill, 2)
+                    if entry_credit > 0:
+                        state.status = "OPEN"
+                        state.lots = state.short_filled_qty
+                        state.entry_credit = entry_credit
+                        self.state_store.save(state.to_dict())
+                        logger.info(
+                            "[MCX-EXEC] Spread OPEN after partial short match (%s): lots=%d, credit=%.2f.",
+                            self.spec.name,
+                            state.lots,
+                            state.entry_credit,
+                        )
+                        return ExecutionResult(True, short_fill, long_fill, long_oid, short_oid, None)
                 if state.long_filled_qty == 0 and state.short_filled_qty == 0:
                     state.reset_active_leg()
                 self.state_store.save(state.to_dict())
                 return ExecutionResult(False, short_fill, long_fill, long_oid, short_oid, f"Short leg incomplete ({status_s}, {filled_s}/{lots})")
 
+            entry_credit = round(short_fill - long_fill, 2)
+            if entry_credit <= 0:
+                logger.warning(
+                    "[MCX-EXEC] Non-positive net credit (%.2f = %.2f - %.2f) on filled spread; exiting immediately.",
+                    entry_credit,
+                    short_fill,
+                    long_fill,
+                )
+                state.status = "OPEN"
+                state.entry_credit = entry_credit
+                self.state_store.save(state.to_dict())
+                self.exit_spread(state, short_fill, long_fill, "NON_POSITIVE_CREDIT")
+                return ExecutionResult(
+                    False, short_fill, long_fill, long_oid, short_oid, f"Non-positive net credit ({entry_credit:.2f})"
+                )
+
             state.status = "OPEN"
-            state.entry_credit = round(short_fill - long_fill, 2)
+            state.entry_credit = entry_credit
             self.state_store.save(state.to_dict())
             logger.info(
                 "[MCX-EXEC] Spread OPEN (%s): short=%s qty=%d @ %.2f (oid=%s) | long=%s qty=%d @ %.2f (oid=%s) | credit=%.2f.",
@@ -321,6 +378,31 @@ class McxSpreadExecutor:
             )
             return ExecutionResult(True, short_fill, long_fill, long_oid, short_oid, None)
         except Exception as exc:
+            if is_token_error(exc):
+                raise
+            if getattr(exc, "unconfirmed_submit", False):
+                kite = getattr(self.order_manager, "kite", None)
+                if isinstance(kite, PositionBook):
+                    try:
+                        live_short, broker_short_px = get_broker_net_short(kite, candidate.short_tsym)
+                    except Exception:
+                        live_short, broker_short_px = 0, 0.0
+                    if live_short > 0:
+                        matched = min(live_short, state.long_filled_qty)
+                        short_px = broker_short_px if broker_short_px > 0 else candidate.short_bid
+                        state.short_filled_qty = matched
+                        state.lots = matched
+                        state.short_entry_price = short_px
+                        state.entry_credit = round(short_px - long_fill, 2)
+                        state.status = "OPEN"
+                        self.state_store.save(state.to_dict())
+                        logger.warning(
+                            "[MCX-EXEC] Adopted unconfirmed short fill for %s (broker_short=%d, matched=%d); keeping hedge.",
+                            candidate.short_tsym,
+                            live_short,
+                            matched,
+                        )
+                        return ExecutionResult(True, short_px, long_fill, long_oid, short_oid, None)
             logger.warning(
                 "[MCX-EXEC] Short sell failed for %s (%s); rolling back long wing.",
                 candidate.short_tsym,
@@ -445,6 +527,16 @@ class McxSpreadExecutor:
                 long_bid,
             )
 
+        if state.short_filled_qty > 0 and getattr(self.order_manager, "mode", "PAPER") == "LIVE":
+            kite = getattr(self.order_manager, "kite", None)
+            if isinstance(kite, PositionBook):
+                still_open_s, remaining_s = reconcile_pre_exit_short(kite, state.short_tsym, state.short_filled_qty)
+                if not still_open_s:
+                    remaining_s = 0
+                if remaining_s != state.short_filled_qty:
+                    state.short_filled_qty = remaining_s
+                    self.state_store.save(state.to_dict())
+
         if state.short_filled_qty > 0:
             state.status = "EXITING_SHORT"
             self.state_store.save(state.to_dict())
@@ -458,6 +550,7 @@ class McxSpreadExecutor:
                     order_type="LIMIT",
                     product=self.product,
                     tick_size=self.spec.tick_size,
+                    buffer_pct=0.02,
                 )
                 short_oid = str(s_res.get("order_id", ""))
                 state.exit_short_order_id = short_oid
@@ -498,9 +591,21 @@ class McxSpreadExecutor:
                         f"Short buyback incomplete ({status_s}, remaining={state.short_filled_qty})",
                     )
             except Exception as exc:
+                if is_token_error(exc):
+                    raise
                 logger.warning("[MCX-EXEC] Short buyback failed for %s (%s): %s", state.short_tsym, reason, exc)
                 self.state_store.save(state.to_dict())
                 return ExecutionResult(False, state.short_exit_price, state.long_exit_price, long_oid, short_oid, str(exc))
+
+        if state.long_filled_qty > 0 and getattr(self.order_manager, "mode", "PAPER") == "LIVE":
+            kite = getattr(self.order_manager, "kite", None)
+            if isinstance(kite, PositionBook):
+                still_open_l, remaining_l = reconcile_pre_exit_long(kite, state.long_tsym, state.long_filled_qty)
+                if not still_open_l:
+                    remaining_l = 0
+                if remaining_l != state.long_filled_qty:
+                    state.long_filled_qty = remaining_l
+                    self.state_store.save(state.to_dict())
 
         if state.long_filled_qty > 0:
             if short_oid:
@@ -553,12 +658,15 @@ class McxSpreadExecutor:
                         f"Long exit incomplete ({status_l}, remaining={state.long_filled_qty})",
                     )
             except Exception as exc:
+                if is_token_error(exc):
+                    raise
                 logger.warning("[MCX-EXEC] Long wing exit failed for %s (%s): %s", state.long_tsym, reason, exc)
                 self.state_store.save(state.to_dict())
                 return ExecutionResult(False, state.short_exit_price, state.long_exit_price, long_oid, short_oid, str(exc))
 
         final_short_fill = state.short_exit_price
         final_long_fill = state.long_exit_price
+        clear_order_slices(self.order_manager, state.long_order_id, state.short_order_id, state.unresolved_order_id, short_oid, long_oid)
         state.reset_active_leg()
         self.state_store.save(state.to_dict())
         logger.info(

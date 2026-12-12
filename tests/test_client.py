@@ -310,4 +310,15 @@ def test_nifty_regime_recovers_from_premarket_stale_token(mock_config, tmp_path)
     assert raw_kite.quote.called
 
 
+def test_interprocess_auth_lock_raises_timeout_instead_of_proceeding_unlocked(tmp_path):
+    from kite.client import interprocess_auth_lock
+
+    lock_path = tmp_path / ".kite_auth.lock"
+    lock_path.write_text("pid=99999\n", encoding="utf-8")
+    with pytest.raises(TimeoutError, match="Timed out waiting"):
+        with interprocess_auth_lock(lock_path=lock_path, timeout_seconds=0.05, poll_seconds=0.01, stale_seconds=90.0):
+            pass
+
+
+
 

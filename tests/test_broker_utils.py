@@ -38,7 +38,7 @@ def test_get_broker_net_long_returns_zero_when_flat_or_short():
 
 
 def test_reconcile_pre_exit_long_handles_flat_partial_and_full():
-    flat_kite = _mock_kite([])
+    flat_kite = _mock_kite([{"tradingsymbol": "ABC", "quantity": 0}])
     assert reconcile_pre_exit_long(flat_kite, "NFO:ABC", 550, label="BUYER") == (True, 0)
 
     partial_kite = _mock_kite([{"tradingsymbol": "ABC", "quantity": 275, "average_price": 10.0}])
@@ -96,3 +96,9 @@ def test_get_broker_net_position_nets_opposite_rows_and_filters_other_symbols():
     assert get_broker_net_short(kite, "NFO:ABC") == (0, 0.0)
     assert reconcile_pre_exit_short(kite, "NFO:ABC", 100) == (True, 0)
     assert reconcile_pre_exit_long(kite, "NFO:ABC", 500) == (False, 350)
+
+
+def test_reconcile_pre_exit_empty_net_list_does_not_skip_exit():
+    empty_net_kite = _mock_kite([])
+    assert reconcile_pre_exit_short(empty_net_kite, "NFO:ABC", 130, label="ORB") == (False, 130)
+    assert reconcile_pre_exit_long(empty_net_kite, "NFO:ABC", 550, label="MCX") == (False, 550)

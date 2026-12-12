@@ -90,21 +90,24 @@ def run_backtest_cli(args=None) -> int:
     parser.add_argument("--lot-size", type=int, default=65, help="Lot size (default: 65)")
     parser.add_argument("--strategy-max-loss", "--max-loss", type=float, default=0.0, dest="strategy_max_loss", help="Strategy total loss exit in Rs across all legs (<= 0 disables, default: 0.0 / No SL)")
     parser.add_argument("--no-max-loss", dest="strategy_max_loss", action="store_const", const=0.0, help="Disable strategy-level portfolio max loss stop loss")
-    parser.add_argument("--use-leg-sl", dest="use_leg_sl", action="store_true", default=True, help="Enable single-leg exit on stop loss (default: True)")
+    parser.add_argument("--use-leg-sl", dest="use_leg_sl", action="store_true", default=False, help="Enable single-leg exit on stop loss (default: False, matches live --no-sl)")
     parser.add_argument("--no-leg-sl", dest="use_leg_sl", action="store_false", help="Disable single-leg exit (use simultaneous dual-leg exit)")
     parser.add_argument("--leg-sl-pct", type=float, default=0.70, help="Single-leg stop loss percentage as decimal (e.g. 0.50 for 50%%, 0.70 for 70%%, default: 0.70)")
     parser.add_argument("--trail-cost", dest="trail_opposite_to_cost", action="store_true", default=False, help="Trail opposite leg to cost/breakeven after stop-loss (default: False)")
     parser.add_argument("--no-trail-cost", dest="trail_opposite_to_cost", action="store_false", help="Disable trailing opposite leg to cost")
     parser.add_argument("--no-sl", action="store_true", help="Disable all stop losses (disables leg SL, trail-to-cost, and portfolio max loss)")
-    parser.add_argument("--roll-untested", dest="roll_untested", action="store_true", default=True, help="Roll untested leg to ATM on 80%% decay target when combined P&L <= 0 (default: True)")
+    parser.add_argument("--roll-untested", dest="roll_untested", action="store_true", default=False, help="Roll untested leg to ATM on 80%% decay target when combined P&L <= 0 (default: False, matches live --no-roll-untested)")
     parser.add_argument("--no-roll-untested", dest="roll_untested", action="store_false", help="Disable rolling untested leg on decay target")
     parser.add_argument("--entry-time", type=str, default="10:00", help="Intraday entry time HH:MM (default: 10:00)")
-    parser.add_argument("--exit-cutoff", type=str, default="15:15", help="Intraday square-off cutoff time HH:MM (default: 15:15)")
+    parser.add_argument("--exit-cutoff", type=str, default="15:10", help="Intraday square-off cutoff time HH:MM (default: 15:10)")
     parser.add_argument("--expiry-weekday", type=int, default=1, help="Expiry weekday (0=Mon, 1=Tue, ..., 3=Thu. Default: 1 for Tuesday)")
     parser.add_argument("--iv", type=float, default=0.13, help="Option IV (default: 0.13)")
     parser.add_argument("--strike-mode", choices=["ATR", "PRICE"], default="ATR", help="Strike selection mode (ATR: 1.25x ATR distance, PRICE: Rs 30 premium, default: ATR)")
     parser.add_argument("--atr-multiplier", type=float, default=1.25, help="ATR multiplier for strike distance (default: 1.25)")
     parser.add_argument("--target-price", type=float, default=30.0, help="Target premium in Rs for PRICE strike mode (default: 30.0)")
+    parser.add_argument("--min-leg-premium", type=float, default=20.0, help="Move both sides to next week expiry if either selected leg premium is below this Rs threshold (default: 20.0)")
+    parser.add_argument("--skip-event-days", dest="skip_event_days", action="store_true", default=True, help="Skip NIFTY Budget/Election/RBI MPC event days (default: True)")
+    parser.add_argument("--no-skip-event-days", dest="skip_event_days", action="store_false", help="Allow entries on NIFTY event days")
     parser.add_argument("--morning-filter", dest="morning_filter", action="store_true", default=True, help="Enable 09:15-10:00 AM range trend filter (default: True)")
     parser.add_argument("--no-morning-filter", dest="morning_filter", action="store_false", help="Disable morning trend filter")
     parser.add_argument("--morning-filter-pct", type=float, default=0.60, help="Morning range percentage threshold to skip session (default: 0.60)")
@@ -144,6 +147,8 @@ def run_backtest_cli(args=None) -> int:
             use_atr_strikes=(parsed.strike_mode.upper() == "ATR"),
             atr_multiplier=parsed.atr_multiplier,
             target_price=parsed.target_price,
+            skip_event_days=parsed.skip_event_days,
+            min_leg_premium=parsed.min_leg_premium,
         )
 
         summary = results["summary"]

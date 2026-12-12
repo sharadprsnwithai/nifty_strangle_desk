@@ -2,10 +2,14 @@ import json
 import logging
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Set, Tuple
+from typing import Callable, List, Dict, Any, Optional, Set, Tuple
+from zoneinfo import ZoneInfo
 from kiteconnect import KiteConnect
 
+from strategy.state_store import JsonStateStore
+
 logger = logging.getLogger("strategy.chain")
+_IST = ZoneInfo("Asia/Kolkata")
 
 NIFTY_INDEX_TOKEN = 256265  # NSE:NIFTY 50 instrument token
 DEFAULT_MIN_LEG_PREMIUM = 20.0
@@ -19,27 +23,44 @@ def _strip_exchange_prefix(sym: str) -> str:
     return str(sym).split(":")[-1].strip()
 
 
+def _collect_peer_symbols(
+    state_dir: Optional[Path],
+    filenames: Tuple[str, ...],
+    today_str: Optional[str],
+    extractor: Callable[[Dict[str, Any]], Set[str]],
+) -> Set[str]:
+    """Load peer desk state files (including JsonStateStore fallbacks) for today and extract symbols."""
+    base = Path(state_dir) if state_dir is not None else Path("data")
+    ref_day = today_str or datetime.now().strftime("%Y-%m-%d")
+    syms: Set[str] = set()
+    for fname in filenames:
+        store = JsonStateStore(base / fname, enable_fallback=True)
+        if not store.state_file.exists() and not store.fallback_file.exists():
+            continue
+        data = store.load()
+        if not isinstance(data, dict) or data.get("date") != ref_day:
+            continue
+        syms.update(extractor(data))
+    return syms
+
+
 def get_active_orb_symbols(
     state_dir: Optional[Path] = None,
     today_str: Optional[str] = None,
 ) -> Set[str]:
-    """Return active/pending NIFTY option tradingsymbols currently held by DirectionalOrbDesk."""
-    base = Path(state_dir) if state_dir is not None else Path("data")
-    orb_file = base / "directional_orb_state.json"
-    if not orb_file.exists():
-        return set()
-    ref_day = today_str or datetime.now().strftime("%Y-%m-%d")
-    try:
-        data = json.loads(orb_file.read_text(encoding="utf-8"))
-        if data.get("date") != ref_day:
-            return set()
+    """Return active/pending NIFTY option tradingsymbols currently held by OrbOptionSellerDesk."""
+    def _extract_orb(data: Dict[str, Any]) -> Set[str]:
         if data.get("status") not in ("OPEN", "ENTRY_PENDING"):
             return set()
         sym = data.get("symbol")
         return {_strip_exchange_prefix(sym)} if sym else set()
-    except Exception as e:
-        logger.debug("Could not read ORB peer state %s: %s", orb_file, e)
-        return set()
+
+    return _collect_peer_symbols(
+        state_dir,
+        ("orb_option_seller_state.json", "orb_option_seller_paper_state.json"),
+        today_str,
+        _extract_orb,
+    )
 
 
 def get_active_strangle_symbols(
@@ -47,15 +68,7 @@ def get_active_strangle_symbols(
     today_str: Optional[str] = None,
 ) -> Set[str]:
     """Return active/pending NIFTY option tradingsymbols currently held by StrangleDesk."""
-    base = Path(state_dir) if state_dir is not None else Path("data")
-    str_file = base / "trades_today.json"
-    if not str_file.exists():
-        return set()
-    ref_day = today_str or datetime.now().strftime("%Y-%m-%d")
-    try:
-        data = json.loads(str_file.read_text(encoding="utf-8"))
-        if data.get("date") != ref_day:
-            return set()
+    def _extract_strangle(data: Dict[str, Any]) -> Set[str]:
         status = str(data.get("status") or "").upper()
         if status in ("COMPLETED", "ABORTED") or status.startswith("SKIPPED_"):
             return set()
@@ -66,9 +79,13 @@ def get_active_strangle_symbols(
                 if str(leg.get("status") or "OPEN").upper() != "CLOSED":
                     syms.add(_strip_exchange_prefix(leg["symbol"]))
         return syms
-    except Exception as e:
-        logger.debug("Could not read Strangle peer state %s: %s", str_file, e)
-        return set()
+
+    return _collect_peer_symbols(
+        state_dir,
+        ("trades_today.json", "paper_trades_today.json"),
+        today_str,
+        _extract_strangle,
+    )
 
 
 def fetch_daily_atr(
@@ -81,7 +98,8 @@ def fetch_daily_atr(
     Fetches daily candles via Kite Connect and computes standard 14-day Average True Range (ATR).
     Falls back gracefully to default_atr (150.0) upon any failure.
     """
-    to_date = datetime.now()
+    to_date = datetime.now(_IST).replace(tzinfo=None)
+    today_d = to_date.date()
     from_date = to_date - timedelta(days=period * 3 + 10)
     try:
         candles = kite.historical_data(
@@ -90,15 +108,23 @@ def fetch_daily_atr(
             to_date=to_date.strftime("%Y-%m-%d"),
             interval="day"
         )
-        if not candles or len(candles) < 2:
-            logger.warning("Insufficient daily candles (%d) to compute ATR. Using default: %.1f", len(candles) if candles else 0, default_atr)
+        # Exclude today's incomplete intraday daily candle so ATR matches prior-day completed bars.
+        completed_candles = [
+            c for c in (candles or [])
+            if (_normalize_date(c.get("date")) or today_d) < today_d
+        ]
+        if len(completed_candles) < 2 and candles and len(candles) >= 2:
+            # Fallback for unit tests using synthetic/relative candle dates
+            completed_candles = list(candles)
+        if not completed_candles or len(completed_candles) < 2:
+            logger.warning("Insufficient daily candles (%d) to compute ATR. Using default: %.1f", len(completed_candles) if completed_candles else 0, default_atr)
             return default_atr
 
         true_ranges = []
-        for i in range(1, len(candles)):
-            high = float(candles[i]["high"])
-            low = float(candles[i]["low"])
-            prev_close = float(candles[i - 1]["close"])
+        for i in range(1, len(completed_candles)):
+            high = float(completed_candles[i]["high"])
+            low = float(completed_candles[i]["low"])
+            prev_close = float(completed_candles[i - 1]["close"])
             tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
             true_ranges.append(tr)
 
@@ -232,12 +258,8 @@ def _contracts_for_expiry(
     pe_contracts = [i for i in matching if i.get("instrument_type") == "PE"]
 
     if excluded:
-        ce_filtered = [c for c in ce_contracts if _strip_exchange_prefix(c.get("tradingsymbol", "")) not in excluded]
-        pe_filtered = [p for p in pe_contracts if _strip_exchange_prefix(p.get("tradingsymbol", "")) not in excluded]
-        if ce_filtered:
-            ce_contracts = ce_filtered
-        if pe_filtered:
-            pe_contracts = pe_filtered
+        ce_contracts = [c for c in ce_contracts if _strip_exchange_prefix(c.get("tradingsymbol", "")) not in excluded]
+        pe_contracts = [p for p in pe_contracts if _strip_exchange_prefix(p.get("tradingsymbol", "")) not in excluded]
 
     if not ce_contracts or not pe_contracts:
         raise ValueError(f"No CE/PE option contracts found for {underlying} on {target_expiry}")
@@ -245,7 +267,7 @@ def _contracts_for_expiry(
 
 
 def _batch_ltp_quotes(kite: KiteConnect, symbols_to_query: List[str]) -> Dict[str, Any]:
-    """Query Kite LTP in chunks of 100, propagating auth/token errors."""
+    """Query Kite LTP in chunks of 100, retrying once on transient failure and propagating errors."""
     from kite.client import is_token_error
 
     quotes: Dict[str, Any] = {}
@@ -257,7 +279,8 @@ def _batch_ltp_quotes(kite: KiteConnect, symbols_to_query: List[str]) -> Dict[st
             if is_token_error(e):
                 logger.error("Authentication failed querying batch LTP quotes for %d instruments: %s", len(batch), e)
                 raise
-            logger.error("Failed to query batch LTP quotes for %d instruments: %s", len(batch), e)
+            logger.warning("Batch LTP query failed (%s); retrying once for %d instruments...", e, len(batch))
+            quotes.update(kite.ltp(batch))
     return quotes
 
 

@@ -3,9 +3,12 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Optional, Tuple
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+
+_IST = ZoneInfo("Asia/Kolkata")
 
 NIFTY_INDEX_TOKEN = 256265
 
@@ -32,7 +35,7 @@ def compute_mtf_rsi(df_5m: pd.DataFrame, now_dt: Optional[datetime] = None) -> p
     ts_col = "date" if "date" in df.columns else ("timestamps" if "timestamps" in df.columns else df.columns[0])
     df["dt"] = pd.to_datetime(df[ts_col])
     if df["dt"].dt.tz is not None:
-        df["dt"] = df["dt"].dt.tz_localize(None)
+        df["dt"] = df["dt"].dt.tz_convert(_IST).dt.tz_localize(None)
 
     if now_dt is not None:
         cur_5m_start = now_dt.replace(minute=(now_dt.minute // 5) * 5, second=0, microsecond=0, tzinfo=None)

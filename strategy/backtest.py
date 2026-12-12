@@ -111,6 +111,7 @@ def run_backtest_simulation(
     target_price: float = 30.0,
     per_bar_iv: bool = False,
     skip_event_days: bool = False,
+    min_leg_premium: float = 0.0,
 ) -> Dict[str, Any]:
     """
     Runs day-by-day historical simulation of the 10:00 AM short strangle.
@@ -200,23 +201,27 @@ def run_backtest_simulation(
         iv = bar_iv(entry_bar, iv)
 
         target_expiry, is_0dte = get_weekly_expiry_for_date(t_date, expiry_weekday=expiry_weekday)
-        entry_dte = compute_fractional_dte(target_expiry, entry_dt)
 
-        # Strike Selection: Dynamic ATR or Static Price
-        if use_atr_strikes:
-            current_atr = daily_atr.get(t_date, 150.0) if daily_atr is not None else 150.0
-            if pd.isna(current_atr) or current_atr <= 0:
-                current_atr = 150.0
-            strike_offset = max(current_atr * atr_multiplier, 150.0)
-            ce_strike = round((spot_10am + strike_offset) / 50.0) * 50.0
-            pe_strike = round((spot_10am - strike_offset) / 50.0) * 50.0
-            ce_entry = black_76_price(spot_10am, ce_strike, entry_dte, iv, r, "CE")
-            pe_entry = black_76_price(spot_10am, pe_strike, entry_dte, iv, r, "PE")
-        else:
-            ce_strike, ce_theo_price = select_strike_above_target(spot_10am, entry_dte, iv, "CE", target_price, r)
-            pe_strike, pe_theo_price = select_strike_above_target(spot_10am, entry_dte, iv, "PE", target_price, r)
-            ce_entry = ce_theo_price
-            pe_entry = pe_theo_price
+        def _pick_strikes_for_expiry(exp_date: date) -> Tuple[float, float, float, float, float]:
+            dte_val = compute_fractional_dte(exp_date, entry_dt)
+            if use_atr_strikes:
+                current_atr = daily_atr.get(t_date, 150.0) if daily_atr is not None else 150.0
+                if pd.isna(current_atr) or current_atr <= 0:
+                    current_atr = 150.0
+                strike_offset = max(current_atr * atr_multiplier, 150.0)
+                c_strike = round((spot_10am + strike_offset) / 50.0) * 50.0
+                p_strike = round((spot_10am - strike_offset) / 50.0) * 50.0
+                c_ent = black_76_price(spot_10am, c_strike, dte_val, iv, r, "CE")
+                p_ent = black_76_price(spot_10am, p_strike, dte_val, iv, r, "PE")
+                return dte_val, c_strike, c_ent, p_strike, p_ent
+            c_strike, c_ent = select_strike_above_target(spot_10am, dte_val, iv, "CE", target_price, r)
+            p_strike, p_ent = select_strike_above_target(spot_10am, dte_val, iv, "PE", target_price, r)
+            return dte_val, c_strike, c_ent, p_strike, p_ent
+
+        entry_dte, ce_strike, ce_entry, pe_strike, pe_entry = _pick_strikes_for_expiry(target_expiry)
+        if min_leg_premium > 0 and not is_0dte and (ce_entry < min_leg_premium or pe_entry < min_leg_premium):
+            target_expiry = target_expiry + timedelta(days=7)
+            entry_dte, ce_strike, ce_entry, pe_strike, pe_entry = _pick_strikes_for_expiry(target_expiry)
 
         ce_sl = round(ce_entry * (1.0 + leg_sl_pct), 2)
         ce_target = round(ce_entry * 0.20, 2)

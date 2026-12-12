@@ -265,3 +265,84 @@ def test_executor_emits_structured_info_and_warning_logs(tmp_path: Path, caplog:
     assert any("Reconciled prior order" in r.message and r.levelno == logging.INFO for r in caplog.records)
     assert any("Short leg covered" in r.message and r.levelno == logging.INFO for r in caplog.records)
     assert any("Spread EXITED (TP_65)" in r.message and r.levelno == logging.INFO for r in caplog.records)
+
+
+def test_unconfirmed_submit_short_adopts_live_position_without_stripping_hedge(tmp_path: Path) -> None:
+    class UnconfirmedShortError(RuntimeError):
+        unconfirmed_submit = True
+
+    class FakeLiveKite:
+        def positions(self) -> Dict[str, Any]:
+            return {
+                "net": [
+                    {"exchange": "MCX", "tradingsymbol": "GOLDM26DEC128000PE", "quantity": -2},
+                    {"exchange": "MCX", "tradingsymbol": "GOLDM26DEC124000PE", "quantity": 2},
+                ]
+            }
+
+    class UnconfirmedShortOM(OrderManager):
+        def __init__(self) -> None:
+            super().__init__("PAPER", product="NRML")
+            self.kite = FakeLiveKite()
+
+        def sell(
+            self,
+            symbol: str,
+            quantity: int,
+            price: float,
+            order_type: str = "LIMIT",
+            buffer_pct: float = 0.05,
+            min_buffer_rs: float = 0.25,
+            product: str | None = None,
+            tick_size: float = 0.05,
+            rollback_on_slice_error: bool = True,
+        ) -> Dict[str, Any]:
+            if symbol == "MCX:GOLDM26DEC128000PE":
+                raise UnconfirmedShortError("read timed out")
+            return super().sell(
+                symbol,
+                quantity,
+                price,
+                order_type=order_type,
+                buffer_pct=buffer_pct,
+                min_buffer_rs=min_buffer_rs,
+                product=product,
+                tick_size=tick_size,
+                rollback_on_slice_error=rollback_on_slice_error,
+            )
+
+    store = JsonStateStore(tmp_path / "state.json", enable_fallback=False)
+    ex = McxSpreadExecutor(UnconfirmedShortOM(), get_mcx_spread_spec("GOLDM"), store)
+    state = SpreadPositionState()
+    res = ex.enter_spread(state, _sample_candidate(), lots=2)
+    assert res.ok is True
+    assert state.status == "OPEN"
+    assert state.short_filled_qty == 2
+    assert state.long_filled_qty == 2
+
+
+def test_non_positive_entry_credit_triggers_immediate_exit(tmp_path: Path) -> None:
+    store = JsonStateStore(tmp_path / "state.json", enable_fallback=False)
+    ex = McxSpreadExecutor(OrderManager("PAPER", product="NRML"), get_mcx_spread_spec("GOLDM"), store)
+    state = SpreadPositionState()
+    bad_cand = SpreadCandidate(
+        direction="BULL",
+        opt_type="PE",
+        short_tsym="MCX:GOLDM26DEC128000PE",
+        long_tsym="MCX:GOLDM26DEC124000PE",
+        short_strike=128000.0,
+        long_strike=124000.0,
+        short_bid=1500.0,
+        short_ask=1510.0,
+        long_bid=1648.5,
+        long_ask=1654.0,
+        expected_credit=-154.0,
+        spot=129056.0,
+        ema20=128000.0,
+        prev_ema20=127900.0,
+        dte_cal=8,
+    )
+    res = ex.enter_spread(state, bad_cand, lots=2)
+    assert res.ok is False
+    assert "Non-positive" in (res.error or "")
+    assert state.status == "IDLE"

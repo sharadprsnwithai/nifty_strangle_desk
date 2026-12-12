@@ -45,14 +45,14 @@ class McxStInstrumentConfig:
 
 MCX_MINI_CONFIGS: Dict[str, McxStInstrumentConfig] = {
     "GOLDM": McxStInstrumentConfig(
-        spec=McxInstrumentSpec("GOLDM", lot_size=10, tick_size=1.00, max_allowed_spread=15.00, strike_step=500.0),
+        spec=McxInstrumentSpec("GOLDM", lot_size=10, tick_size=0.50, max_allowed_spread=15.00, strike_step=500.0),
         default_iv=0.16,
         expiry_day_of_month=25,
         yf_ticker="GC=F",
-        oz_to_unit_mult=10.0 / _TROY_OZ_PER_KG,
+        oz_to_unit_mult=_TROY_OZ_PER_KG / 100.0,
     ),
     "SILVERM": McxStInstrumentConfig(
-        spec=McxInstrumentSpec("SILVERM", lot_size=5, tick_size=1.00, max_allowed_spread=20.00, strike_step=500.0),
+        spec=McxInstrumentSpec("SILVERM", lot_size=5, tick_size=0.50, max_allowed_spread=20.00, strike_step=1000.0),
         default_iv=0.26,
         expiry_day_of_month=25,
         yf_ticker="SI=F",

@@ -77,7 +77,7 @@ class _SliceFailureOrderManager:
 
     def __init__(self) -> None:
         self.kite = None
-        self.status_calls = []
+        self.status_calls: list[str] = []
 
     def buy_to_cover(self, *args, **kwargs):
         err = RuntimeError("second freeze slice rejected")
@@ -210,37 +210,7 @@ def test_unknown_paper_order_is_unknown_not_complete():
 def test_strangle_exit_skips_order_when_broker_already_flat(tmp_path):
     """Strangle LIVE exit must check broker positions first and skip buy_to_cover if already flat."""
     kite = MagicMock()
-    kite.positions.return_value = {"net": []}
-
-    om = OrderManager(mode="LIVE", kite=kite)
-    desk = StrangleDesk(order_manager=om, state_file=tmp_path / "strangle.json")
-    state = {
-        "date": "2026-12-02",
-        "status": "OPEN",
-        "ce": {"symbol": "NIFTY26DEC0826000CE", "status": "OPEN", "entry_price": 50.0},
-        "pe": {"symbol": "NIFTY26DEC0825500PE", "status": "OPEN", "entry_price": 50.0},
-    }
-
-    ok = desk._safe_exit_leg(
-        leg_name="ce",
-        symbol="NIFTY26DEC0826000CE",
-        qty=130,
-        exit_price=40.0,
-        reason="EOD_CUTOFF",
-        order_type="MARKET",
-        limit_buffer_pct=0.05,
-        state=state,
-    )
-    assert ok is True
-    assert state["ce"]["status"] == "CLOSED"
-    assert state["ce"]["exit_reason"] == "BROKER_RECONCILED"
-    kite.place_order.assert_not_called()
-
-
-def test_strangle_exit_skips_order_when_broker_already_flat(tmp_path):
-    """Strangle LIVE exit must check broker positions first and skip buy_to_cover if already flat."""
-    kite = MagicMock()
-    kite.positions.return_value = {"net": []}
+    kite.positions.return_value = {"net": [{"tradingsymbol": "NIFTY26DEC0826000CE", "quantity": 0}]}
 
     om = OrderManager(mode="LIVE", kite=kite)
     desk = StrangleDesk(order_manager=om, state_file=tmp_path / "strangle.json")
@@ -438,3 +408,127 @@ def test_run_strategy_cli_candle_interval_flag():
         exit_code = run_strategy_cli(["--paper", "--candle-interval", "0", "--once"])
         assert exit_code == 0
         assert mock_desk.run_session.call_args.kwargs["candle_interval_minutes"] == 0
+
+
+def test_strangle_co_target_exit_failure_retries_on_next_poll_under_no_sl(tmp_path):
+    """If CE hits target and PE CO_TARGET_EXIT fails under --no-sl, PE must retry next poll."""
+    kite = MagicMock()
+    kite.ltp.return_value = {
+        "NFO:NIFTY26N0324200CE": {"last_price": 5.0},
+        "NFO:NIFTY26N0323700PE": {"last_price": 45.0},
+    }
+    om = MagicMock()
+    om.mode = "PAPER"
+    desk = StrangleDesk(order_manager=om, state_file=tmp_path / "trades.json")
+    desk.save_state({
+        "date": "2026-11-03",
+        "status": "OPEN",
+        "mode": "PAPER",
+        "quantity": 65,
+        "lot_size": 65,
+        "ce": {"symbol": "NIFTY26N0324200CE", "entry_price": 30.0, "sl_price": 45.0, "target_price": 6.0, "status": "OPEN"},
+        "pe": {"symbol": "NIFTY26N0323700PE", "entry_price": 30.0, "sl_price": 45.0, "target_price": 6.0, "status": "OPEN"},
+    })
+    with patch("strategy.strangle_desk.datetime") as mock_dt, \
+         patch.object(desk, "_safe_exit_leg", side_effect=[True, False, True]) as mock_exit:
+        mock_dt.now.return_value = datetime(2026, 11, 3, 11, 5, 1)
+        res1 = desk.run_session(
+            enforce_regime=False, morning_filter=False, skip_event_days=False,
+            ignore_holidays=True, lots=1, kite=kite, execute_once=True,
+            use_leg_sl=False, roll_untested=False,
+        )
+        assert res1["pe"]["exit_pending_reason"] == "CO_TARGET_EXIT"
+        assert res1["exit_pending_retry"] is True
+
+        # Simulate CE already CLOSED and PE retrying on next poll
+        res1["ce"]["status"] = "CLOSED"
+        desk.save_state(res1)
+        mock_dt.now.return_value = datetime(2026, 11, 3, 11, 5, 6)
+        desk.run_session(
+            enforce_regime=False, morning_filter=False, skip_event_days=False,
+            ignore_holidays=True, lots=1, kite=kite, execute_once=True,
+            use_leg_sl=False, roll_untested=False,
+        )
+        assert mock_exit.call_count == 3
+        assert mock_exit.call_args_list[2].args[4] == "CO_TARGET_EXIT"
+
+
+def test_strangle_aborted_reopen_residual_leg_runs_without_keyerror(tmp_path):
+    """Re-adopting 1 residual short from ABORTED must close 0-fill sibling with entry_price=0.0."""
+    kite = MagicMock()
+    kite.positions.return_value = {
+        "net": [
+            {"exchange": "NFO", "tradingsymbol": "NIFTY26N0324200CE", "quantity": -65, "average_price": 32.0, "product": "MIS"},
+        ]
+    }
+    kite.ltp.return_value = {
+        "NFO:NIFTY26N0324200CE": {"last_price": 30.0},
+        "NFO:NIFTY26N0323700PE": {"last_price": 0.0},
+    }
+    om = OrderManager(mode="LIVE", kite=kite)
+    desk = StrangleDesk(order_manager=om, state_file=tmp_path / "trades.json")
+    desk.save_state({
+        "date": "2026-11-03",
+        "status": "ABORTED",
+        "mode": "LIVE",
+        "quantity": 65,
+        "ce": {"symbol": "NIFTY26N0324200CE", "status": "COMPLETE", "filled_quantity": 65},
+        "pe": {"symbol": "NIFTY26N0323700PE", "status": "CANCELLED", "filled_quantity": 0},
+    })
+    with patch("strategy.strangle_desk.datetime") as mock_dt, \
+         patch.object(desk, "_ensure_kite_session", return_value=kite):
+        mock_dt.now.return_value = datetime(2026, 11, 3, 10, 15, 0)
+        res = desk.run_session(
+            enforce_regime=False, morning_filter=False, skip_event_days=False,
+            ignore_holidays=True, lots=1, kite=kite, execute_once=True,
+        )
+    assert res["status"] == "OPEN"
+    assert res["pe"]["status"] == "CLOSED"
+    assert res["pe"]["entry_price"] == 0.0
+
+
+def test_strangle_non_terminal_cancel_defers_market_escalation(tmp_path):
+    """If post-cancel status stays CANCEL PENDING, _safe_exit_leg must defer instead of MARKET double-buy."""
+    kite = MagicMock()
+    kite.positions.return_value = {
+        "net": [{"exchange": "NFO", "tradingsymbol": "NIFTY26N0324200CE", "quantity": -65, "average_price": 32.0}]
+    }
+    kite.place_order.return_value = "EXIT_LIMIT_1"
+    kite.order_history.return_value = [
+        {"order_id": "EXIT_LIMIT_1", "status": "CANCEL PENDING", "filled_quantity": 0, "pending_quantity": 65, "average_price": 0.0}
+    ]
+    om = OrderManager(mode="LIVE", kite=kite)
+    desk = StrangleDesk(order_manager=om, state_file=tmp_path / "trades.json")
+    state = {
+        "date": "2026-11-03",
+        "status": "OPEN",
+        "ce": {"symbol": "NIFTY26N0324200CE", "status": "OPEN", "entry_price": 32.0},
+        "pe": {"symbol": "NIFTY26N0323700PE", "status": "CLOSED", "entry_price": 30.0},
+    }
+    with patch.object(desk, "wait_for_order_completion", return_value={"status": "CANCEL PENDING", "filled_quantity": 0, "average_price": 0.0}):
+        ok = desk._safe_exit_leg(
+            "ce", "NIFTY26N0324200CE", 65, 40.0, "TIME_EXIT", "LIMIT", 0.05, state, escalate_to_market=True
+        )
+    assert ok is False
+    assert kite.place_order.call_count == 1
+    assert state["ce"]["exit_order_id"] == "EXIT_LIMIT_1"
+
+
+def test_strangle_reconcile_adopts_single_surviving_short_leg_and_sets_lot_size(tmp_path):
+    kite = MagicMock()
+    kite.positions.return_value = {
+        "net": [{"exchange": "NFO", "tradingsymbol": "NIFTY26N0324200CE", "quantity": -150, "average_price": 32.0, "product": "MIS"}]
+    }
+    kite.instruments.return_value = [
+        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26N0324200CE", "expiry": "2099-12-31", "strike": 24200, "lot_size": 75}
+    ]
+    om = OrderManager(mode="LIVE", kite=kite)
+    desk = StrangleDesk(order_manager=om, state_file=tmp_path / "trades.json")
+    adopted = desk.reconcile_with_broker(kite, state=None, target_expiry=datetime(2099, 12, 31).date(), use_leg_sl=False)
+    assert adopted is not None
+    assert adopted["status"] == "OPEN"
+    assert adopted["ce"]["status"] == "OPEN"
+    assert adopted["ce"]["sl_price"] is None
+    assert adopted["pe"]["status"] == "CLOSED"
+    assert om.lot_size == 75
+

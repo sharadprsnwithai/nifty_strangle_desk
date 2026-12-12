@@ -1,7 +1,7 @@
 """Structural Protocol ports for broker quotes, positions, orders, and session refresh."""
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional, Protocol, runtime_checkable
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, runtime_checkable
 
 
 @runtime_checkable
@@ -75,3 +75,22 @@ def set_order_lot_size(order_manager: Any, lot_size: int) -> None:
         setter(clamped)
     elif hasattr(order_manager, "lot_size"):
         order_manager.lot_size = clamped
+
+
+def register_order_slices(order_manager: Any, primary_id: str, order_ids: Sequence[str]) -> None:
+    """Restore multi-slice order ID mapping on an execution port after restart."""
+    if not primary_id or len(order_ids) <= 1:
+        return
+    registrar = getattr(order_manager, "register_sliced_orders", None)
+    if callable(registrar):
+        registrar(primary_id, list(order_ids))
+
+
+def clear_order_slices(order_manager: Any, *order_ids: Optional[str]) -> None:
+    """Clear settled/exited multi-slice order mappings from the execution port."""
+    cleaner = getattr(order_manager, "clear_sliced_order", None)
+    if not callable(cleaner):
+        return
+    for oid in order_ids:
+        if oid:
+            cleaner(str(oid))

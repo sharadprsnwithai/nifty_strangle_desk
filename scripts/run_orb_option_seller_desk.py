@@ -93,10 +93,17 @@ def main(args: Optional[Sequence[str]] = None) -> int:
         ignore_holidays=parsed.ignore_holidays,
     )
     notifier = TelegramNotifier(bot_token=config.telegram_bot_token, chat_id=config.telegram_chat_id)
-    om = OrderManager(mode=mode, kite=kite if mode == "LIVE" else None, product=parsed.product)
+    orb_state_path = Path(parsed.state_file) if parsed.state_file else None
+    slice_dir = orb_state_path.parent if orb_state_path is not None else Path("data")
+    om = OrderManager(
+        mode=mode,
+        kite=kite if mode == "LIVE" else None,
+        product=parsed.product,
+        slice_state_file=slice_dir / "orb_seller_sliced_orders.json",
+    )
     desk = OrbOptionSellerDesk(
         order_manager=om,
-        state_file=Path(parsed.state_file) if parsed.state_file else None,
+        state_file=orb_state_path,
         notifier=notifier,
     )
 
