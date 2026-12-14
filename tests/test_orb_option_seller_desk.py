@@ -212,7 +212,11 @@ def test_cli_defaults_and_refuses_once_with_live() -> None:
     parsed = build_parser().parse_args([])
     assert parsed.lots == 10
     assert parsed.exit_time == "15:10"
+    assert parsed.profit_target == 21000.0
     assert parsed.candle_buffer == 5
+    custom = build_parser().parse_args(["--profit-target", "0", "--exit-time", "15:05"])
+    assert custom.profit_target == 0.0
+    assert custom.exit_time == "15:05"
     assert cli_main(["--live", "--once"]) == 2
 
 
@@ -611,6 +615,10 @@ def test_cli_rejects_invalid_lots_poll_and_time() -> None:
         cli_main(["--poll", "0"])
     with pytest.raises(SystemExit):
         cli_main(["--exit-time", "not-a-time"])
+    with pytest.raises(SystemExit):
+        cli_main(["--profit-target", "-100"])
+    with pytest.raises(SystemExit):
+        cli_main(["--max-loss", "-50"])
 
 
 def test_live_eod_cutoff_uses_limit_first_and_market_sets_protection(tmp_path: Path) -> None:
@@ -833,4 +841,159 @@ def test_compute_mtf_rsi_converts_utc_timestamps_to_ist() -> None:
     res = compute_mtf_rsi(df, now_dt=datetime(2026, 11, 3, 11, 0))
     assert not res.empty
     assert res["dt"].min() == datetime(2026, 11, 3, 9, 15)
+
+
+def test_profit_target_21k_books_full_profit_without_reversal(tmp_path: Path) -> None:
+    today = datetime.now().date()
+    kite = _FakeKite(
+        ltps={
+            "NFO:NIFTY25050PE": 90.0,
+            "NSE:NIFTY 50": 25120.0,
+        }
+    )
+    om = OrderManager(mode="PAPER")
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "state.json", event_file=tmp_path / "no_events.json")
+    desk.state.update({
+        "status": "OPEN",
+        "symbol": "NFO:NIFTY25050PE",
+        "opt_type": "PE",
+        "direction": "BULL",
+        "quantity": 650,
+        "entry_price": 120.0,
+        "current_ltp": 120.0,
+        "trades_today": 1,
+        "range_high": 25050.0,
+        "range_low": 25000.0,
+    })
+
+    # Unrealized profit = (120 - 90) * 650 = 19,500 < 21,000 -> stays OPEN
+    status = desk.step(kite, _instruments(), skip_event_days=False, now_dt=datetime.combine(today, time(11, 0)))
+    assert status == "OPEN"
+
+    # Unrealized profit = (120 - 87) * 650 = 21,450 >= 21,000 (default) -> books full profit & closes
+    kite._ltps["NFO:NIFTY25050PE"] = 87.0
+    status = desk.step(kite, _instruments(), skip_event_days=False, now_dt=datetime.combine(today, time(11, 5)))
+    assert status == "CLOSED"
+    assert desk.state["exit_reason"] == "PROFIT_TARGET"
+    assert desk.state["quantity"] == 0
+    assert desk.state["trades_today"] == 1
+    assert desk.state["reversal_pending"] is False
+    assert desk.state["realized_pnl"] == 21450.0
+
+
+def test_profit_target_configurable_and_zero_disables(tmp_path: Path) -> None:
+    today = datetime.now().date()
+    kite = _FakeKite(ltps={"NFO:NIFTY25050PE": 70.0, "NSE:NIFTY 50": 25150.0})
+    om = OrderManager(mode="PAPER")
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "state.json", event_file=tmp_path / "no_events.json")
+    desk.state.update({
+        "status": "OPEN",
+        "symbol": "NFO:NIFTY25050PE",
+        "opt_type": "PE",
+        "direction": "BULL",
+        "quantity": 650,
+        "entry_price": 120.0,
+        "current_ltp": 120.0,
+        "trades_today": 1,
+        "range_high": 25050.0,
+        "range_low": 25000.0,
+    })
+
+    # profit_target_rs=0 disables profit booking even at +32,500 Rs
+    status = desk.step(
+        kite, _instruments(), profit_target_rs=0.0, skip_event_days=False, now_dt=datetime.combine(today, time(12, 0))
+    )
+    assert status == "OPEN"
+
+    # Custom target 30,000 triggers at +32,500
+    status = desk.step(
+        kite, _instruments(), profit_target_rs=30000.0, skip_event_days=False, now_dt=datetime.combine(today, time(12, 1))
+    )
+    assert status == "CLOSED"
+    assert desk.state["exit_reason"] == "PROFIT_TARGET"
+
+
+def test_profit_target_uses_total_daily_pnl_and_completes_partial_exit(tmp_path: Path) -> None:
+    today = datetime.now().date()
+    kite = _FakeKite(ltps={"NFO:NIFTY25000CE": 85.0, "NSE:NIFTY 50": 24900.0})
+    om = OrderManager(mode="PAPER")
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "state.json", event_file=tmp_path / "no_events.json")
+    desk.state.update({
+        "status": "OPEN",
+        "symbol": "NFO:NIFTY25000CE",
+        "opt_type": "CE",
+        "direction": "BEAR",
+        "quantity": 650,
+        "entry_price": 120.0,
+        "current_ltp": 120.0,
+        "realized_pnl": -6500.0,
+        "trades_today": 2,
+        "range_high": 25050.0,
+        "range_low": 25000.0,
+    })
+
+    # Trade 2 unrealized = (120 - 85)*650 = 22,750, but net daily = 22,750 - 6,500 = 16,250 < 21,000
+    status = desk.step(kite, _instruments(), skip_event_days=False, now_dt=datetime.combine(today, time(13, 0)))
+    assert status == "OPEN"
+
+    # Trade 2 LTP drops to 77.0 -> net daily = (120 - 77)*650 - 6,500 = 21,450 >= 21,000
+    # Simulate partial fill (325/650) on first poll, then LTP ticks up to 80.0 (below 21k) on second poll
+    kite._ltps["NFO:NIFTY25000CE"] = 77.0
+    orig_buy = om.buy_to_cover
+    calls = {"n": 0}
+
+    def _partial_then_full(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+        calls["n"] += 1
+        res = orig_buy(*args, **kwargs)
+        if calls["n"] == 1:
+            om._paper_orders[res["order_id"]]["filled_quantity"] = 325
+        return res
+
+    with patch.object(om, "buy_to_cover", side_effect=_partial_then_full):
+        status = desk.step(
+            kite, _instruments(), order_type="MARKET", skip_event_days=False, now_dt=datetime.combine(today, time(13, 5))
+        )
+        assert status == "OPEN"
+        assert desk.state["quantity"] == 325
+        assert desk.state["exit_pending_reason"] == "PROFIT_TARGET"
+
+        # Even if LTP bounces up (net daily < 21k), pending PROFIT_TARGET exit finishes closing remainder
+        kite._ltps["NFO:NIFTY25000CE"] = 80.0
+        status = desk.step(
+            kite, _instruments(), order_type="MARKET", skip_event_days=False, now_dt=datetime.combine(today, time(13, 5, 5))
+        )
+        assert status == "CLOSED"
+        assert desk.state["exit_reason"] == "PROFIT_TARGET"
+        assert desk.state["quantity"] == 0
+        assert desk.state["exit_pending_reason"] is None
+
+
+def test_cli_forwards_profit_target_and_exit_time(tmp_path: Path) -> None:
+    fake_kite = _FakeKite()
+    captured: Dict[str, Any] = {}
+
+    def _fake_step(self: OrbOptionSellerDesk, kite: Any, instruments: List[Dict[str, Any]], **kwargs: Any) -> str:
+        captured.update(kwargs)
+        return "IDLE"
+
+    with (
+        patch("scripts.run_orb_option_seller_desk.get_kite_client", return_value=fake_kite),
+        patch("scripts.run_orb_option_seller_desk.OrbOptionSellerDesk.step", autospec=True, side_effect=_fake_step),
+    ):
+        rc = cli_main([
+            "--paper",
+            "--once",
+            "--state-file",
+            str(tmp_path / "cli_state.json"),
+            "--log-dir",
+            str(tmp_path / "logs"),
+            "--profit-target",
+            "25000",
+            "--exit-time",
+            "15:10",
+        ])
+
+    assert rc == 0
+    assert captured["profit_target_rs"] == 25000.0
+    assert captured["exit_cutoff_time"] == time(15, 10)
 

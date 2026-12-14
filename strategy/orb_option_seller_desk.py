@@ -32,7 +32,7 @@ from strategy.holidays import is_market_open
 from strategy.ledger import append_trade_ledger, observe_premium, record_exit_diagnostic
 from strategy.option_chain import get_active_orb_symbols, get_active_strangle_symbols
 from strategy.protocols import OrderExecutionPort, SessionRefresher, clear_order_slices, register_order_slices, set_order_lot_size
-from strategy.specs import DEFAULT_EXIT_MIN_BUFFER_RS, DEFAULT_RECONCILE_INTERVAL_SEC
+from strategy.specs import DEFAULT_EXIT_MIN_BUFFER_RS, DEFAULT_ORB_PROFIT_TARGET_RS, DEFAULT_RECONCILE_INTERVAL_SEC
 from strategy.state_store import JsonStateStore
 
 logger = logging.getLogger("strategy.orb_option_seller")
@@ -1032,6 +1032,7 @@ class OrbOptionSellerDesk:
         lots: int = 10,
         skip_0_1_dte: bool = False,
         max_loss_rs: float = 0.0,
+        profit_target_rs: float = DEFAULT_ORB_PROFIT_TARGET_RS,
         entry_cutoff_time: time = time(15, 0),
         exit_cutoff_time: time = time(15, 10),
         use_trend_filters: bool = True,
@@ -1085,10 +1086,13 @@ class OrbOptionSellerDesk:
                 raw_rh = self.state.get("range_high")
                 raw_rl = self.state.get("range_low")
                 trades_today = int(self.state.get("trades_today") or 0)
+                realized_pnl = float(self.state.get("realized_pnl") or 0.0)
                 if (
                     trades_today == 1
                     and now_t < entry_cutoff_time
                     and now_t < exit_cutoff_time
+                    and (max_loss_rs <= 0.0 or realized_pnl > -abs(max_loss_rs))
+                    and (profit_target_rs <= 0.0 or realized_pnl < profit_target_rs)
                     and raw_rh is not None
                     and raw_rl is not None
                 ):
@@ -1213,19 +1217,26 @@ class OrbOptionSellerDesk:
         else:
             logger.warning("[%s] No valid spot quote for NSE:NIFTY 50; spot SL skipped this cycle.", self.mode)
 
-        if now_t >= exit_cutoff_time:
-            if self.state.get("exit_pending_reason") != "EOD_CUTOFF":
-                self.state["exit_pending_reason"] = "EOD_CUTOFF"
-                self.save_state()
-            self.exit_position(kite, "EOD_CUTOFF", order_type=order_type, limit_buffer_pct=limit_buffer_pct, now_dt=naive_now)
-            return str(self.state["status"])
-
         total_pnl = float(self.state.get("realized_pnl", 0.0)) + ((entry_px - cur_ltp) * qty if quote_ok else 0.0)
-        if quote_ok and max_loss_rs > 0 and total_pnl <= -abs(max_loss_rs):
-            if self.state.get("exit_pending_reason") != "MAX_LOSS_CAP":
-                self.state["exit_pending_reason"] = "MAX_LOSS_CAP"
+        immediate_reason: Optional[str] = None
+        if now_t >= exit_cutoff_time:
+            immediate_reason = "EOD_CUTOFF"
+        elif quote_ok and max_loss_rs > 0 and total_pnl <= -abs(max_loss_rs):
+            immediate_reason = "MAX_LOSS_CAP"
+        elif quote_ok and profit_target_rs > 0 and total_pnl >= profit_target_rs:
+            immediate_reason = "PROFIT_TARGET"
+
+        if immediate_reason is not None:
+            if self.state.get("exit_pending_reason") != immediate_reason:
+                self.state["exit_pending_reason"] = immediate_reason
                 self.save_state()
-            self.exit_position(kite, "MAX_LOSS_CAP", order_type=order_type, limit_buffer_pct=limit_buffer_pct, now_dt=naive_now)
+            self.exit_position(
+                kite,
+                immediate_reason,
+                order_type=order_type,
+                limit_buffer_pct=limit_buffer_pct,
+                now_dt=naive_now,
+            )
             return str(self.state["status"])
 
         raw_rh = self.state.get("range_high")
@@ -1259,6 +1270,7 @@ class OrbOptionSellerDesk:
                 and now_t < entry_cutoff_time
                 and now_t < exit_cutoff_time
                 and (max_loss_rs <= 0.0 or realized_pnl > -abs(max_loss_rs))
+                and (profit_target_rs <= 0.0 or realized_pnl < profit_target_rs)
             )
             if can_reverse and raw_rh is not None and raw_rl is not None:
                 rev_opt = "CE" if opt_type == "PE" else "PE"

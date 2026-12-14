@@ -111,7 +111,7 @@ def test_max_loss_cap_blocks_reversal():
     bars = pd.concat([warmup, rev_day], ignore_index=True)
 
     # Tiny max_loss_rs triggers MAX_LOSS_CAP on the adverse move and blocks reversal
-    cfg = OrbSellerBacktestConfig(lots=10, min_adx=20.0, max_loss_rs=100.0, skip_event_days=False)
+    cfg = OrbSellerBacktestConfig(lots=10, min_adx=20.0, max_loss_rs=100.0, profit_target_rs=0.0, skip_event_days=False)
     res = run_orb_option_seller_backtest(bars, config=cfg, start_date=date(2026, 11, 17), end_date=date(2026, 11, 17))
     assert len(res["trades"]) == 1
     assert res["trades"][0]["exit_reason"] == "MAX_LOSS_CAP"
@@ -131,3 +131,25 @@ def test_resolve_expiry_and_monthly_breakdown():
     )
     assert list(monthly["month"]) == ["2026-10", "2026-11"]
     assert list(monthly["cum_net_pnl"]) == [4800.0, 2600.0]
+
+
+def test_backtest_defaults_and_profit_target_exit():
+    default_cfg = OrbSellerBacktestConfig()
+    assert default_cfg.exit_cutoff_time == time(15, 10)
+    assert default_cfg.profit_target_rs == 21000.0
+
+    warmup = _make_trending_day(date(2026, 11, 16), direction="BULL", base=24800.0)
+    trade_day = _make_trending_day(date(2026, 11, 17), direction="BULL", base=25000.0)
+    bars = pd.concat([warmup, trade_day], ignore_index=True)
+
+    # With 10 lots and a modest target, PROFIT_TARGET closes early without waiting for 15:10 EOD
+    cfg_tp = OrbSellerBacktestConfig(lots=10, min_adx=20.0, profit_target_rs=5000.0, skip_event_days=False)
+    res_tp = run_orb_option_seller_backtest(bars, config=cfg_tp, start_date=date(2026, 11, 17), end_date=date(2026, 11, 17))
+    assert len(res_tp["trades"]) == 1
+    assert res_tp["trades"][0]["exit_reason"] == "PROFIT_TARGET"
+
+    # With profit_target_rs=0.0, holds until 15:10 EOD_CUTOFF
+    cfg_no_tp = OrbSellerBacktestConfig(lots=10, min_adx=20.0, profit_target_rs=0.0, skip_event_days=False)
+    res_no_tp = run_orb_option_seller_backtest(bars, config=cfg_no_tp, start_date=date(2026, 11, 17), end_date=date(2026, 11, 17))
+    assert len(res_no_tp["trades"]) == 1
+    assert res_no_tp["trades"][0]["exit_reason"] == "EOD_CUTOFF"

@@ -19,6 +19,7 @@ from notifications.telegram import TelegramNotifier
 from strategy.logger import setup_logging
 from strategy.orb_option_seller_desk import OrbOptionSellerDesk
 from strategy.order_manager import OrderManager
+from strategy.specs import DEFAULT_ORB_EXIT_TIME_STR, DEFAULT_ORB_PROFIT_TARGET_RS
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -47,8 +48,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lots", type=int, default=10, help="Number of lots (default: 10)")
     parser.add_argument("--skip-0-1-dte", action="store_true", help="Skip 0/1-DTE expiries and roll to next week")
     parser.add_argument("--max-loss", type=float, default=0.0, help="Daily max loss cap in Rs (0 = disabled)")
+    parser.add_argument(
+        "--profit-target",
+        type=float,
+        default=DEFAULT_ORB_PROFIT_TARGET_RS,
+        help=f"Daily profit target in Rs to book full profit (0 = disabled, default: {int(DEFAULT_ORB_PROFIT_TARGET_RS)})",
+    )
     parser.add_argument("--entry-cutoff", type=str, default="15:00", help="Latest entry/reversal time IST HH:MM (default: 15:00)")
-    parser.add_argument("--exit-time", type=str, default="15:10", help="Mandatory EOD square-off IST HH:MM (default: 15:10)")
+    parser.add_argument(
+        "--exit-time",
+        type=str,
+        default=DEFAULT_ORB_EXIT_TIME_STR,
+        help=f"Mandatory EOD square-off IST HH:MM (default: {DEFAULT_ORB_EXIT_TIME_STR})",
+    )
     parser.add_argument("--no-trend-filters", action="store_true", help="Disable TWAP and EMA(9/21) alignment")
     parser.add_argument("--min-adx", type=float, default=20.0, help="Minimum 5m ADX(14) required (0 = disabled, default: 20.0)")
     parser.add_argument("--no-rsi-filter", action="store_true", help="Disable MTF RSI alignment")
@@ -74,6 +86,10 @@ def main(args: Optional[Sequence[str]] = None) -> int:
         parser.error("--lots must be at least 1")
     if parsed.poll < 1:
         parser.error("--poll must be at least 1 second")
+    if parsed.max_loss < 0:
+        parser.error("--max-loss must be >= 0")
+    if parsed.profit_target < 0:
+        parser.error("--profit-target must be >= 0")
     try:
         entry_cutoff_time = _parse_hhmm(parsed.entry_cutoff)
         exit_cutoff_time = _parse_hhmm(parsed.exit_time)
@@ -111,6 +127,7 @@ def main(args: Optional[Sequence[str]] = None) -> int:
         lots=parsed.lots,
         skip_0_1_dte=parsed.skip_0_1_dte,
         max_loss_rs=parsed.max_loss,
+        profit_target_rs=parsed.profit_target,
         entry_cutoff_time=entry_cutoff_time,
         exit_cutoff_time=exit_cutoff_time,
         use_trend_filters=not parsed.no_trend_filters,
@@ -120,6 +137,16 @@ def main(args: Optional[Sequence[str]] = None) -> int:
         limit_buffer_pct=parsed.limit_buffer_pct,
         candle_buffer_sec=parsed.candle_buffer,
         skip_event_days=parsed.skip_event_days,
+    )
+
+    logger.info(
+        "ORB desk config: mode=%s lots=%d entry_cutoff=%s exit_time=%s max_loss=Rs %.0f profit_target=Rs %.0f",
+        mode,
+        parsed.lots,
+        parsed.entry_cutoff,
+        parsed.exit_time,
+        parsed.max_loss,
+        parsed.profit_target,
     )
 
     if parsed.once:

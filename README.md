@@ -44,7 +44,7 @@ A production-grade algorithmic NIFTY & MCX option-selling platform connected to 
 - **Execution Hardening**: Concurrent `ThreadPoolExecutor` CE/PE entry protected by `threading.RLock`, automatic NIFTY freeze-limit (`1755` qty) order slicing with partial-slice rollback protection and restart-safe `slice_state_file` persistence (cleared on exit), partial-fill exit tracking (`exit_filled_qty`) with `MARKET` escalation and settled slice-failure accounting, atomic `.tmp` state persistence (`paper_trades_today.json` vs `trades_today.json`), and periodic 60s LIVE broker reconciliation.
 ### 2. Desk 2: NIFTY 09:20–09:30 Range-Break + Single-Reversal Option Seller (`orb-option-seller-desk`)
 - **Range Breakout + Trend Filters**: Evaluates completed 5-minute NIFTY 50 bars after the `09:20–09:30` opening range (`range_high`/`range_low`) with a `5s` candle-close buffer, aligned with intraday `TWAP`, `EMA(9/21)`, `5m ADX(14) >= 20`, and multi-timeframe RSI (`5m > 15m & > 50` for bullish; inverted for bearish).
-- **ATM Execution + Single Intraday Reversal**: Sells ATM `PE` on bullish breakouts or ATM `CE` on bearish breakdowns (avoiding strikes held by StrangleDesk), sized at 10 lots in live production. Uses a spot stop-loss at `range_low` (PE) / `range_high` (CE) and allows **1 intraday reversal** to the opposite ATM option before `15:00 IST`, with mandatory `15:10 IST` EOD square-off.
+- **ATM Execution + Single Intraday Reversal**: Sells ATM `PE` on bullish breakouts or ATM `CE` on bearish breakdowns (avoiding strikes held by StrangleDesk), sized at 10 lots in live production. Uses a spot stop-loss at `range_low` (PE) / `range_high` (CE), allows **1 intraday reversal** to the opposite ATM option before `15:00 IST`, books full profit at a configurable daily profit target (`₹21,000` default via `--profit-target`, `0` disables), and performs mandatory `15:10 IST` EOD square-off.
 - **Execution Hardening**: `OrderManager` fill verification with `MARKET` escalation, `ENTRY_PENDING` / `exit_pending_reason` broker reconciliation, NSE event-day skip, and isolated `PAPER`/`LIVE` state files.
 ### 3. Desk 3: MCX GOLDM Positional Credit Spreads (`mcx-goldm-spread-desk`)
 - **Defined-Risk `4–10 DTE` Positional Spreads**: Evaluates active `GOLDM` contracts (`18:00 IST` daily entry check) by pairing the monthly option expiry (`₹500` strike step, `₹0.50` tick, `contract_multiplier = 10`) with the earliest futures contract `fut_expiry >= opt_expiry`. Computes daily `EMA(20)` trend + slope on prior futures closes + live LTP and sells `1%` OTM / buys `4%` OTM Bull Put (`PE`) or Bear Call (`CE`) spreads after passing `<= 1.5%` bid-ask spread, `OI >= 100`, and minimum credit checks.
@@ -109,14 +109,14 @@ uv run python run_backtest.py --days 180 --strike-mode ATR --atr-multiplier 1.25
 ---
 ### 3. Desk 2: NIFTY 09:20–09:30 Range-Break + Single-Reversal Option Seller
 ```bash
-# Paper simulation (10 Lots, 09:20-09:30 ORB + Single Reversal, ADX>=20)
-uv run python scripts/run_orb_option_seller_desk.py --paper --lots 10 --poll 5 --candle-buffer 5 --entry-cutoff 15:00 --exit-time 15:10 --min-adx 20
+# Paper simulation (10 Lots, 09:20-09:30 ORB + Single Reversal, ADX>=20, Rs 21k profit target)
+uv run python scripts/run_orb_option_seller_desk.py --paper --lots 10 --poll 5 --candle-buffer 5 --entry-cutoff 15:00 --exit-time 15:10 --min-adx 20 --profit-target 21000
 
 # Live Production Execution
-uv run python scripts/run_orb_option_seller_desk.py --live --lots 10 --poll 5 --candle-buffer 5 --entry-cutoff 15:00 --exit-time 15:10 --min-adx 20
+uv run python scripts/run_orb_option_seller_desk.py --live --lots 10 --poll 5 --candle-buffer 5 --entry-cutoff 15:00 --exit-time 15:10 --min-adx 20 --profit-target 21000
 
-# 1-Year Forward Backtest (5m NIFTY + India VIX, --max-loss 0 default matching live)
-uv run python scripts/backtest_orb_option_seller.py --months 12 --lots 10 --min-adx 20 --max-loss 0
+# 1-Year Forward Backtest (5m NIFTY + India VIX, --max-loss 0 & --profit-target 21000 matching live)
+uv run python scripts/backtest_orb_option_seller.py --months 12 --lots 10 --min-adx 20 --max-loss 0 --profit-target 21000 --exit-time 15:10
 ```
 ---
 ### 4. Desk 3: MCX GOLDM Final-4–10-DTE Credit Spreads Desk
@@ -135,7 +135,7 @@ uv run python scripts/backtest_mcx_credit_spreads.py --symbols GOLDM --months 12
 The platform is containerized using Docker and Docker Compose with `Asia/Kolkata` timezone pre-configured.
 ### `docker-compose.yml` Services:
 - `strangle-desk`: NIFTY Adaptive Short Strangle Desk (10 Lots Live, `10:00 -> 15:10`, `ATR 1.25`, no loss-triggered exit, 80% decay target, no untested-leg roll).
-- `orb-option-seller-desk`: NIFTY 09:20–09:30 Range-Break + Single-Reversal Option Seller (10 Lots Live, `5s` candle buffer, `ADX >= 20`, `15:00` entry cutoff, `15:10` EOD, no daily max-loss cap).
+- `orb-option-seller-desk`: NIFTY 09:20–09:30 Range-Break + Single-Reversal Option Seller (10 Lots Live, `5s` candle buffer, `ADX >= 20`, `15:00` entry cutoff, `15:10` EOD, `₹21,000` daily profit target, no daily max-loss cap).
 - `mcx-goldm-spread-desk`: MCX `GOLDM` Positional Credit Spreads Desk (2 Lots Live, `NRML`, `4–10 DTE`, `1%–4%` OTM `EMA(20)`, `TP 50%` / `SL 100%` / `T-1`, atomic JSON state at `/app/data/mcx_goldm_spread_state.json`).
 
 ```bash

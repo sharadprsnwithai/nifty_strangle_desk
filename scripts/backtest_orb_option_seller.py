@@ -34,6 +34,7 @@ from strategy.indicators import compute_adx14, compute_mtf_rsi
 from strategy.event_calendar import event_day_name
 from strategy.options_model import black_76_price, compute_fractional_dte
 from strategy.orb_option_seller_desk import DEFAULT_LOT_SIZE, _LAST_THURSDAY_EXPIRY
+from strategy.specs import DEFAULT_ORB_EXIT_TIME_STR, DEFAULT_ORB_PROFIT_TARGET_RS
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -61,7 +62,7 @@ class OrbSellerBacktestConfig:
     skip_event_days: bool = True
     skip_0_1_dte: bool = False
     max_loss_rs: float = 0.0
-    profit_target_rs: float = 0.0
+    profit_target_rs: float = DEFAULT_ORB_PROFIT_TARGET_RS
     slippage: float = 0.50
     iv: float = 0.13
     r: float = 0.065
@@ -413,7 +414,8 @@ def run_orb_option_seller_backtest(
                 and trades_today == 1
                 and bar_close_t < cfg.entry_cutoff_time
                 and bar_close_t < cfg.exit_cutoff_time
-                and (cfg.max_loss_rs <= 0.0 or realized_pnl_today > -abs(cfg.max_loss_rs))
+                and (cfg.max_loss_rs <= 0.0 or realized_pnl_today > -abs(max(0.0, cfg.max_loss_rs)))
+                and (cfg.profit_target_rs <= 0.0 or realized_pnl_today < cfg.profit_target_rs)
             )
             if can_reverse:
                 opt_type = "CE" if opt_type == "PE" else "PE"
@@ -443,11 +445,31 @@ def main(args: Optional[List[str]] = None) -> int:
     parser.add_argument("--lots", type=int, default=10)
     parser.add_argument("--min-adx", type=float, default=20.0)
     parser.add_argument("--max-loss", type=float, default=0.0, help="Daily max loss cap in Rs (0 = disabled, matches live)")
-    parser.add_argument("--profit-target", type=float, default=0.0, help="Daily profit target in Rs (0 = disabled)")
+    parser.add_argument(
+        "--profit-target",
+        type=float,
+        default=DEFAULT_ORB_PROFIT_TARGET_RS,
+        help=f"Daily profit target in Rs (0 = disabled, default: {int(DEFAULT_ORB_PROFIT_TARGET_RS)}, matches live)",
+    )
+    parser.add_argument(
+        "--exit-time",
+        type=str,
+        default=DEFAULT_ORB_EXIT_TIME_STR,
+        help=f"Mandatory EOD square-off IST HH:MM (default: {DEFAULT_ORB_EXIT_TIME_STR})",
+    )
     parser.add_argument("--skip-0-1-dte", action="store_true")
     parser.add_argument("--close-only-stops", action="store_true", help="Check spot SL on 5m bar close only")
     parser.add_argument("--out-csv", type=Path, default=Path("data/orb_option_seller_1y_trades.csv"))
     parsed = parser.parse_args(args)
+    if parsed.max_loss < 0:
+        parser.error("--max-loss must be >= 0")
+    if parsed.profit_target < 0:
+        parser.error("--profit-target must be >= 0")
+    try:
+        exit_cutoff_time = time.fromisoformat(parsed.exit_time)
+    except ValueError as exc:
+        parser.error("exit-time must use HH:MM format")
+        raise SystemExit(2) from exc
 
     df = pd.read_parquet(parsed.data)
     ts_col = "date" if "date" in df.columns else df.columns[0]
@@ -461,6 +483,7 @@ def main(args: Optional[List[str]] = None) -> int:
         min_adx=parsed.min_adx,
         max_loss_rs=parsed.max_loss,
         profit_target_rs=parsed.profit_target,
+        exit_cutoff_time=exit_cutoff_time,
         skip_0_1_dte=parsed.skip_0_1_dte,
         intrabar_stops=not parsed.close_only_stops,
     )
