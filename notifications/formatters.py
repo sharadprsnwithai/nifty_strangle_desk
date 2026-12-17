@@ -385,3 +385,125 @@ def format_mcx_spread_exit(
 
 def format_mcx_spread_error(err_msg: str) -> str:
     return f"🚨 <b>MCX Spread Desk Error</b>: {html.escape(err_msg)}"
+
+
+def format_hb_put_entry(
+    mode: str,
+    underlying: str,
+    opt_tsym: str,
+    qty: int,
+    lots: int,
+    fill_px: float,
+    spot: float,
+    ema20_low: float,
+    ema200: float,
+    weekly_rsi: float,
+    beta60: float,
+    dte_trading: int,
+    expiry: str,
+) -> str:
+    credit_rs = fill_px * qty
+    return (
+        f"🟢 <b>[HB-PUT-{html.escape(mode)}] {html.escape(underlying)} SHORT 4%-OTM PE</b>\n"
+        f"• <b>SELL:</b> <code>{html.escape(opt_tsym)}</code> x {lots} lot ({qty} qty) @ ₹{fill_px:,.2f}\n"
+        f"• <b>Credit:</b> ₹{credit_rs:,.0f} | <b>TP Target (60%):</b> ₹{fill_px * 0.40:,.2f}\n"
+        f"• <b>Expiry:</b> {html.escape(expiry)} ({dte_trading} trading DTE)\n"
+        f"• <b>Spot:</b> ₹{spot:,.2f} | <b>EMA20-Low SL:</b> ₹{ema20_low:,.2f} | <b>EMA200:</b> ₹{ema200:,.2f}\n"
+        f"• <b>Weekly RSI14:</b> {weekly_rsi:.1f} | <b>Beta60:</b> {beta60:.2f}"
+    )
+
+
+def format_hb_put_exit(
+    mode: str,
+    underlying: str,
+    reason: str,
+    opt_tsym: str,
+    qty: int,
+    entry_px: float,
+    exit_px: float,
+    net_pnl: float,
+    costs: float,
+    hold_days: int,
+) -> str:
+    emoji = "✅" if net_pnl >= 0 else "❌"
+    return (
+        f"{emoji} <b>[HB-PUT-{html.escape(mode)}] {html.escape(underlying)} EXIT ({html.escape(reason)})</b>\n"
+        f"• <b>BUY-TO-COVER:</b> <code>{html.escape(opt_tsym)}</code> x {qty}\n"
+        f"• <b>Entry:</b> ₹{entry_px:,.2f} → <b>Exit:</b> ₹{exit_px:,.2f} ({hold_days}d)\n"
+        f"• <b>Costs:</b> ₹{costs:,.2f} | <b>Net P&amp;L:</b> ₹{net_pnl:+,.2f}"
+    )
+
+
+def format_hb_put_partial(mode: str, side: str, opt_tsym: str, filled: int, target: int) -> str:
+    return (
+        f"⚠️ <b>[HB-PUT-{html.escape(mode)}] PARTIAL {html.escape(side)}</b>\n"
+        f"<code>{html.escape(opt_tsym)}</code> filled {filled}/{target} qty; state updated and monitored."
+    )
+
+
+def format_hb_put_unresolved(mode: str, side: str, opt_tsym: str, detail: str) -> str:
+    return (
+        f"🚨 <b>[HB-PUT-{html.escape(mode)}] {html.escape(side)} UNRESOLVED</b>\n"
+        f"<code>{html.escape(opt_tsym)}</code>: {html.escape(detail)}\n"
+        f"Holding order ID for broker reconciliation before retrying."
+    )
+
+
+def format_hb_put_already_flat(underlying: str, opt_tsym: str, reason: str, est_pnl: float) -> str:
+    return (
+        f"ℹ️ <b>[HB-PUT-LIVE] {html.escape(underlying)} ALREADY FLAT</b>\n"
+        f"<code>{html.escape(opt_tsym)}</code> already 0 qty in Kite; skipped {html.escape(reason)} exit "
+        f"(est. P&amp;L ₹{est_pnl:+,.2f})."
+    )
+
+
+def format_hb_put_reconciled(underlying: str, opt_tsym: str, detail: str) -> str:
+    return (
+        f"⚠️ <b>[HB-PUT-LIVE] {html.escape(underlying)} RECONCILED</b>\n"
+        f"<code>{html.escape(opt_tsym)}</code>: {html.escape(detail)}"
+    )
+
+
+def format_hb_put_universe_refresh(count: int, top_summary: str) -> str:
+    return (
+        f"🔄 <b>[HB-PUT] Universe Refreshed ({count} High-Beta F&amp;O Stocks)</b>\n"
+        f"{html.escape(top_summary)}"
+    )
+
+
+def format_hb_put_regime_skip(
+    mode: str,
+    reasons: list[str] | tuple[str, ...],
+    nifty_spot: float = 0.0,
+    nifty_ema50: float = 0.0,
+    current_vix: float = 0.0,
+    vix_ma5: float = 0.0,
+) -> str:
+    details = "; ".join(reasons)
+    metrics: list[str] = []
+    if nifty_spot > 0 or nifty_ema50 > 0:
+        metrics.append(f"NIFTY {nifty_spot:,.1f} vs EMA50 {nifty_ema50:,.1f}")
+    if current_vix > 0:
+        metrics.append(f"VIX {current_vix:.2f} (5d MA {vix_ma5:.2f})")
+    metric_line = f"\n• <b>Regime:</b> {html.escape(' | '.join(metrics))}" if metrics else ""
+    return (
+        f"🛡️ <b>[HB-PUT-{html.escape(mode)}] ENTRY SCAN SKIPPED (REGIME GATE)</b>\n"
+        f"• <b>Blocked By:</b> {html.escape(details)}{metric_line}\n"
+        f"<i>Existing short puts remain actively monitored for TP/SL/DTE exits.</i>"
+    )
+
+
+def format_hb_put_earnings_skip(
+    mode: str,
+    skipped: list[tuple[str, str]] | tuple[tuple[str, str], ...],
+) -> str:
+    items = ", ".join(f"{html.escape(sym)} ({html.escape(dt)})" for sym, dt in skipped[:12])
+    more = f" +{len(skipped) - 12} more" if len(skipped) > 12 else ""
+    return (
+        f"📅 <b>[HB-PUT-{html.escape(mode)}] RESULTS GUARD — SKIPPED ENTRIES</b>\n"
+        f"Avoiding new short puts near upcoming results: {items}{html.escape(more)}"
+    )
+
+
+def format_hb_put_error(err_msg: str) -> str:
+    return f"🚨 <b>HB Put Seller Error</b>: {html.escape(err_msg)}"

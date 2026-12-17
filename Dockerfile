@@ -42,7 +42,7 @@ COPY config.py main.py run_strategy.py ./
 COPY kite/ ./kite/
 COPY notifications/ ./notifications/
 COPY strategy/ ./strategy/
-COPY scripts/run_orb_option_seller_desk.py scripts/run_mcx_goldm_spread_desk.py ./scripts/
+COPY scripts/run_orb_option_seller_desk.py scripts/run_mcx_goldm_spread_desk.py scripts/run_hb_put_seller_desk.py ./scripts/
 
 RUN mkdir -p /app/data /app/logs
 
@@ -62,3 +62,8 @@ CMD ["--paper", "--lots", "10", "--poll", "5", "--entry-cutoff", "15:00", "--exi
 FROM runtime AS mcx-goldm-spread
 ENTRYPOINT ["python", "scripts/run_mcx_goldm_spread_desk.py"]
 CMD ["--paper", "--symbol", "GOLDM", "--lots", "2", "--poll", "60", "--state-file", "/app/data/mcx_goldm_spread_state.json"]
+
+
+FROM runtime AS hb-put-seller
+ENTRYPOINT ["python", "scripts/run_hb_put_seller_desk.py"]
+CMD ["--paper", "--max-positions", "12", "--lots", "1", "--otm-pct", "0.05", "--tp-pct", "0.55", "--max-margin-l", "17.0", "--max-spread-pct", "0.03", "--trail-lock-trigger", "0.40", "--trail-lock-floor", "0.15", "--nifty-ema50-gate", "--vix-spike-block", "--vix-max", "20.0", "--check-earnings", "--earnings-avoid-days", "5", "--earnings-exit-days", "2", "--earnings-file", "/app/data/hb_earnings_calendar.json", "--poll", "60", "--state-file", "/app/data/hb_put_seller_state.json", "--universe-file", "/app/data/hb_top50_fno_universe.json"]
