@@ -32,7 +32,13 @@ from strategy.holidays import is_market_open
 from strategy.ledger import append_trade_ledger, observe_premium, record_exit_diagnostic
 from strategy.option_chain import get_active_orb_symbols, get_active_strangle_symbols
 from strategy.protocols import OrderExecutionPort, SessionRefresher, clear_order_slices, register_order_slices, set_order_lot_size
-from strategy.specs import DEFAULT_EXIT_MIN_BUFFER_RS, DEFAULT_ORB_PROFIT_TARGET_RS, DEFAULT_RECONCILE_INTERVAL_SEC
+from strategy.specs import (
+    DEFAULT_EXIT_MIN_BUFFER_RS,
+    DEFAULT_ORB_DTE0_TRAIL_ARM_DECAY_PCT,
+    DEFAULT_ORB_DTE0_TRAIL_BOUNCE_PCT,
+    DEFAULT_ORB_PROFIT_TARGET_RS,
+    DEFAULT_RECONCILE_INTERVAL_SEC,
+)
 from strategy.state_store import JsonStateStore
 
 logger = logging.getLogger("strategy.orb_option_seller")
@@ -84,9 +90,48 @@ _KNOWN_STATE_KEYS = frozenset({
     "realized_pnl",
     "peak_premium",
     "trough_premium",
+    "trail_armed",
     "sample_time",
     "sample_quote",
 })
+
+
+def is_zero_dte(expiry: Optional[Any], ref_date: date) -> bool:
+    """Return True when expiry resolves to the exact same calendar date as ref_date."""
+    if not expiry:
+        return False
+    if isinstance(expiry, datetime):
+        return expiry.date() == ref_date
+    if isinstance(expiry, date):
+        return expiry == ref_date
+    try:
+        return date.fromisoformat(str(expiry)[:10]) == ref_date
+    except ValueError:
+        return False
+
+
+def update_and_check_dte0_trail(
+    *,
+    entry_price: float,
+    cur_ltp: float,
+    trough_premium: Optional[float],
+    trail_armed: bool,
+    is_dte0: bool,
+    arm_decay_pct: float,
+    bounce_pct: float,
+    trough_candidate: Optional[float] = None,
+) -> Tuple[float, bool, bool]:
+    """Update option trough premium and evaluate the 0-DTE trough-bounce trailing stop."""
+    base_trough = float(trough_premium) if (trough_premium is not None and trough_premium > 0) else entry_price
+    best_seen = cur_ltp if trough_candidate is None or trough_candidate <= 0 else min(cur_ltp, float(trough_candidate))
+    updated_trough = min(base_trough, best_seen) if best_seen > 0 else base_trough
+
+    if not is_dte0 or arm_decay_pct <= 0.0 or bounce_pct <= 0.0 or entry_price <= 0.0 or cur_ltp <= 0.0:
+        return updated_trough, trail_armed, False
+
+    armed = trail_armed or (updated_trough <= entry_price * (1.0 - arm_decay_pct))
+    triggered = armed and (cur_ltp >= updated_trough * (1.0 + bounce_pct))
+    return updated_trough, armed, triggered
 
 
 @dataclass
@@ -121,6 +166,7 @@ class OrbSellerState:
     realized_pnl: float = 0.0
     peak_premium: Optional[float] = None
     trough_premium: Optional[float] = None
+    trail_armed: bool = False
     sample_time: Optional[str] = None
     sample_quote: Optional[float] = None
     extra: Dict[str, Any] = field(default_factory=dict)
@@ -166,6 +212,7 @@ class OrbSellerState:
             realized_pnl=float(data.get("realized_pnl") or 0.0),
             peak_premium=float(raw_peak) if raw_peak is not None else None,
             trough_premium=float(raw_trough) if raw_trough is not None else None,
+            trail_armed=bool(data.get("trail_armed") or False),
             sample_time=data.get("sample_time"),
             sample_quote=float(raw_sample) if raw_sample is not None else None,
             extra={k: v for k, v in data.items() if k not in _KNOWN_STATE_KEYS},
@@ -202,6 +249,7 @@ class OrbSellerState:
             "realized_pnl": self.realized_pnl,
             "peak_premium": self.peak_premium,
             "trough_premium": self.trough_premium,
+            "trail_armed": self.trail_armed,
             "sample_time": self.sample_time,
             "sample_quote": self.sample_quote,
         })
@@ -661,6 +709,7 @@ class OrbOptionSellerDesk:
             "range_low": float(signal["orb_low"]),
             "exit_pending_reason": None,
             "reversal_pending": False,
+            "trail_armed": False,
             "last_adx14": float(signal.get("adx14") or self.state.get("last_adx14") or 0.0),
             "last_rsi5": float(signal["rsi5"]) if signal.get("rsi5") is not None else float(self.state.get("last_rsi5") or 50.0),
             "last_rsi15": float(signal["rsi15"]) if signal.get("rsi15") is not None else float(self.state.get("last_rsi15") or 50.0),
@@ -722,6 +771,7 @@ class OrbOptionSellerDesk:
                     "entry_order_ids": None,
                     "quantity": 0,
                     "reversal_pending": False,
+                    "trail_armed": False,
                 })
                 self.save_state()
                 self._notify(format_orb_entry_failed(self.mode, symbol, fill_msg))
@@ -748,6 +798,7 @@ class OrbOptionSellerDesk:
             "current_ltp": fill_px,
             "peak_premium": fill_px,
             "trough_premium": fill_px,
+            "trail_armed": False,
         })
         self.save_state()
         self._notify(
@@ -1042,6 +1093,8 @@ class OrbOptionSellerDesk:
         limit_buffer_pct: float = 0.05,
         candle_buffer_sec: int = 5,
         skip_event_days: bool = True,
+        dte0_trail_arm_decay_pct: float = DEFAULT_ORB_DTE0_TRAIL_ARM_DECAY_PCT,
+        dte0_trail_bounce_pct: float = DEFAULT_ORB_DTE0_TRAIL_BOUNCE_PCT,
         now_dt: Optional[datetime] = None,
     ) -> str:
         """Run one monitoring/execution cycle. Returns current state status."""
@@ -1066,6 +1119,10 @@ class OrbOptionSellerDesk:
                 self.state["status"] = "OPEN"
                 self.state["entry_order_id"] = None
                 self.state["quantity"] = adopted
+                if self.state.get("peak_premium") is None:
+                    self.state["peak_premium"] = float(self.state.get("entry_price") or 0.0)
+                if self.state.get("trough_premium") is None:
+                    self.state["trough_premium"] = float(self.state.get("entry_price") or 0.0)
                 self.save_state()
                 status = "OPEN"
             else:
@@ -1077,6 +1134,7 @@ class OrbOptionSellerDesk:
                     "entry_order_id": None,
                     "quantity": 0,
                     "reversal_pending": False,
+                    "trail_armed": False,
                 })
                 self.save_state()
                 return str(self.state["status"])
@@ -1208,8 +1266,26 @@ class OrbOptionSellerDesk:
         if not quote_ok:
             cur_ltp = float(self.state.get("current_ltp") or entry_px)
         self.state["current_ltp"] = cur_ltp
+        trail_triggered = False
         if quote_ok:
             observe_premium(self.state, cur_ltp)
+            raw_peak = self.state.get("peak_premium")
+            prev_peak = float(raw_peak) if (raw_peak is not None and float(raw_peak) > 0) else entry_px
+            self.state["peak_premium"] = max(prev_peak, cur_ltp)
+            prev_armed = bool(self.state.get("trail_armed") or False)
+            updated_trough, updated_armed, trail_triggered = update_and_check_dte0_trail(
+                entry_price=entry_px,
+                cur_ltp=cur_ltp,
+                trough_premium=self.state.get("trough_premium"),
+                trail_armed=prev_armed,
+                is_dte0=is_zero_dte(self.state.get("expiry"), naive_now.date()),
+                arm_decay_pct=dte0_trail_arm_decay_pct,
+                bounce_pct=dte0_trail_bounce_pct,
+            )
+            self.state["trough_premium"] = updated_trough
+            self.state["trail_armed"] = updated_armed
+            if not prev_armed and updated_armed:
+                self.save_state()
 
         spot_ltp = self._fetch_ltp(kite, "NSE:NIFTY 50")
         if spot_ltp > 0:
@@ -1254,6 +1330,8 @@ class OrbOptionSellerDesk:
                 stop_hit, stop_reason = True, "SPOT_STOP_RH"
 
         target_exit_reason = str(pending_exit or stop_reason) if (pending_exit or stop_hit) else ""
+        if not target_exit_reason and trail_triggered:
+            target_exit_reason = "TRAIL_TROUGH_PCT"
         if target_exit_reason:
             if self.state.get("exit_pending_reason") != target_exit_reason:
                 self.state["exit_pending_reason"] = target_exit_reason

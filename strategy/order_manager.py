@@ -17,6 +17,7 @@ _TERMINAL_ORDER_STATES = {"COMPLETE", "CANCELLED", "REJECTED"}
 _FREEZE_QTY_BY_PREFIX = (
     ("BANKNIFTY", 900, True),
     ("NIFTY", NSE_NIFTY_FREEZE_QTY, True),
+    ("SENSEX", 1000, True),
     ("GOLDM", 100, False),
     ("SILVERM", 100, False),
 )

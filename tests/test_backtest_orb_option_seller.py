@@ -153,3 +153,49 @@ def test_backtest_defaults_and_profit_target_exit():
     res_no_tp = run_orb_option_seller_backtest(bars, config=cfg_no_tp, start_date=date(2026, 11, 17), end_date=date(2026, 11, 17))
     assert len(res_no_tp["trades"]) == 1
     assert res_no_tp["trades"][0]["exit_reason"] == "EOD_CUTOFF"
+
+
+def test_backtest_dte0_trail_defaults_and_helper_parity():
+    from strategy.orb_option_seller_desk import update_and_check_dte0_trail
+
+    default_cfg = OrbSellerBacktestConfig()
+    assert default_cfg.dte0_trail_arm_decay_pct == 0.60
+    assert default_cfg.dte0_trail_bounce_pct == 1.00
+
+    # Shared helper: arms at >=60% decay on 0-DTE and triggers at >=+100% bounce from trough
+    trough, armed, trig = update_and_check_dte0_trail(
+        entry_price=31.0,
+        cur_ltp=8.25,
+        trough_premium=31.0,
+        trail_armed=False,
+        is_dte0=True,
+        arm_decay_pct=0.60,
+        bounce_pct=1.00,
+    )
+    assert trough == 8.25
+    assert armed is True
+    assert trig is False
+
+    trough, armed, trig = update_and_check_dte0_trail(
+        entry_price=31.0,
+        cur_ltp=16.90,
+        trough_premium=trough,
+        trail_armed=armed,
+        is_dte0=True,
+        arm_decay_pct=0.60,
+        bounce_pct=1.00,
+    )
+    assert trig is True
+
+    # Non-0-DTE ignores trailing SL
+    _, _, trig_non_dte0 = update_and_check_dte0_trail(
+        entry_price=31.0,
+        cur_ltp=16.90,
+        trough_premium=8.25,
+        trail_armed=False,
+        is_dte0=False,
+        arm_decay_pct=0.60,
+        bounce_pct=1.00,
+    )
+    assert trig_non_dte0 is False
+

@@ -33,8 +33,18 @@ from strategy.costs import calculate_trade_costs
 from strategy.indicators import compute_adx14, compute_mtf_rsi
 from strategy.event_calendar import event_day_name
 from strategy.options_model import black_76_price, compute_fractional_dte
-from strategy.orb_option_seller_desk import DEFAULT_LOT_SIZE, _LAST_THURSDAY_EXPIRY
-from strategy.specs import DEFAULT_ORB_EXIT_TIME_STR, DEFAULT_ORB_PROFIT_TARGET_RS
+from strategy.orb_option_seller_desk import (
+    DEFAULT_LOT_SIZE,
+    _LAST_THURSDAY_EXPIRY,
+    is_zero_dte,
+    update_and_check_dte0_trail,
+)
+from strategy.specs import (
+    DEFAULT_ORB_DTE0_TRAIL_ARM_DECAY_PCT,
+    DEFAULT_ORB_DTE0_TRAIL_BOUNCE_PCT,
+    DEFAULT_ORB_EXIT_TIME_STR,
+    DEFAULT_ORB_PROFIT_TARGET_RS,
+)
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -67,6 +77,8 @@ class OrbSellerBacktestConfig:
     iv: float = 0.13
     r: float = 0.065
     intrabar_stops: bool = True
+    dte0_trail_arm_decay_pct: float = DEFAULT_ORB_DTE0_TRAIL_ARM_DECAY_PCT
+    dte0_trail_bounce_pct: float = DEFAULT_ORB_DTE0_TRAIL_BOUNCE_PCT
 
 
 def resolve_nifty_weekly_expiry(trade_date: date, skip_0_1_dte: bool = False) -> date:
@@ -318,6 +330,9 @@ def run_orb_option_seller_backtest(
         entry_adx = 0.0
         is_reversal = False
         day_closed = False
+        trough_px = 0.0
+        trail_armed = False
+        is_dte0 = is_zero_dte(target_expiry, t_date)
 
         for _, row in post_range.iterrows():
             if day_closed:
@@ -347,11 +362,25 @@ def run_orb_option_seller_backtest(
                 is_reversal = False
                 in_trade = True
                 trades_today = 1
+                trough_px = entry_px
+                trail_armed = False
                 continue
 
             # Manage open position (mirrors OrbOptionSellerDesk.step lines 1038-1108)
             dte_close = compute_fractional_dte(target_expiry, bar_close_dt)
             cur_ltp = black_76_price(close_px, strike, dte_close, bar_iv, cfg.r, opt_type)
+            fav_spot = low_px if opt_type == "CE" else high_px
+            bar_best_opt = black_76_price(fav_spot, strike, dte_close, bar_iv, cfg.r, opt_type)
+            trough_px, trail_armed, trail_triggered = update_and_check_dte0_trail(
+                entry_price=entry_px,
+                cur_ltp=cur_ltp,
+                trough_premium=trough_px,
+                trail_armed=trail_armed,
+                is_dte0=is_dte0,
+                arm_decay_pct=cfg.dte0_trail_arm_decay_pct,
+                bounce_pct=cfg.dte0_trail_bounce_pct,
+                trough_candidate=bar_best_opt,
+            )
 
             exit_reason = ""
             exit_spot = close_px
@@ -380,6 +409,8 @@ def run_orb_option_seller_backtest(
                         exit_px = black_76_price(exit_spot, strike, dte_close, bar_iv, cfg.r, opt_type)
                         if cfg.max_loss_rs > 0 and (realized_pnl_today + (entry_px - exit_px) * qty) <= -abs(cfg.max_loss_rs):
                             exit_reason = "MAX_LOSS_CAP"
+                    elif trail_triggered:
+                        exit_reason = "TRAIL_TROUGH_PCT"
 
             if not exit_reason:
                 continue
@@ -428,6 +459,8 @@ def run_orb_option_seller_backtest(
                 is_reversal = True
                 in_trade = True
                 trades_today = 2
+                trough_px = entry_px
+                trail_armed = False
             else:
                 day_closed = True
 
@@ -459,12 +492,32 @@ def main(args: Optional[List[str]] = None) -> int:
     )
     parser.add_argument("--skip-0-1-dte", action="store_true")
     parser.add_argument("--close-only-stops", action="store_true", help="Check spot SL on 5m bar close only")
+    parser.add_argument(
+        "--dte0-trail-arm-decay",
+        type=float,
+        default=DEFAULT_ORB_DTE0_TRAIL_ARM_DECAY_PCT,
+        help=f"0-DTE trailing SL arm decay fraction (0 = disabled, default: {DEFAULT_ORB_DTE0_TRAIL_ARM_DECAY_PCT:.2f})",
+    )
+    parser.add_argument(
+        "--dte0-trail-bounce",
+        type=float,
+        default=DEFAULT_ORB_DTE0_TRAIL_BOUNCE_PCT,
+        help=f"0-DTE trailing SL bounce fraction above trough (0 = disabled, default: {DEFAULT_ORB_DTE0_TRAIL_BOUNCE_PCT:.2f})",
+    )
+    parser.add_argument("--no-dte0-trail", action="store_true", help="Disable the 0-DTE trough-bounce trailing stop")
     parser.add_argument("--out-csv", type=Path, default=Path("data/orb_option_seller_1y_trades.csv"))
     parsed = parser.parse_args(args)
     if parsed.max_loss < 0:
         parser.error("--max-loss must be >= 0")
     if parsed.profit_target < 0:
         parser.error("--profit-target must be >= 0")
+    if parsed.no_dte0_trail:
+        parsed.dte0_trail_arm_decay = 0.0
+        parsed.dte0_trail_bounce = 0.0
+    if parsed.dte0_trail_arm_decay < 0 or parsed.dte0_trail_arm_decay >= 1:
+        parser.error("--dte0-trail-arm-decay must be in [0, 1)")
+    if parsed.dte0_trail_bounce < 0:
+        parser.error("--dte0-trail-bounce must be >= 0")
     try:
         exit_cutoff_time = time.fromisoformat(parsed.exit_time)
     except ValueError as exc:
@@ -486,6 +539,8 @@ def main(args: Optional[List[str]] = None) -> int:
         exit_cutoff_time=exit_cutoff_time,
         skip_0_1_dte=parsed.skip_0_1_dte,
         intrabar_stops=not parsed.close_only_stops,
+        dte0_trail_arm_decay_pct=parsed.dte0_trail_arm_decay,
+        dte0_trail_bounce_pct=parsed.dte0_trail_bounce,
     )
     res = run_orb_option_seller_backtest(df, config=cfg, start_date=start_date, end_date=max_date)
 

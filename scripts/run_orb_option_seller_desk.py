@@ -19,7 +19,12 @@ from notifications.telegram import TelegramNotifier
 from strategy.logger import setup_logging
 from strategy.orb_option_seller_desk import OrbOptionSellerDesk
 from strategy.order_manager import OrderManager
-from strategy.specs import DEFAULT_ORB_EXIT_TIME_STR, DEFAULT_ORB_PROFIT_TARGET_RS
+from strategy.specs import (
+    DEFAULT_ORB_DTE0_TRAIL_ARM_DECAY_PCT,
+    DEFAULT_ORB_DTE0_TRAIL_BOUNCE_PCT,
+    DEFAULT_ORB_EXIT_TIME_STR,
+    DEFAULT_ORB_PROFIT_TARGET_RS,
+)
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -69,6 +74,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--limit-buffer-pct", type=float, default=0.05)
     parser.add_argument("--product", choices=["MIS", "NRML"], default="MIS")
     parser.add_argument("--poll", type=int, default=5, help="Poll interval seconds (default: 5)")
+    parser.add_argument(
+        "--dte0-trail-arm-decay",
+        type=float,
+        default=DEFAULT_ORB_DTE0_TRAIL_ARM_DECAY_PCT,
+        help=f"0-DTE trailing SL arm decay fraction (0 = disabled, default: {DEFAULT_ORB_DTE0_TRAIL_ARM_DECAY_PCT:.2f})",
+    )
+    parser.add_argument(
+        "--dte0-trail-bounce",
+        type=float,
+        default=DEFAULT_ORB_DTE0_TRAIL_BOUNCE_PCT,
+        help=f"0-DTE trailing SL bounce fraction above trough (0 = disabled, default: {DEFAULT_ORB_DTE0_TRAIL_BOUNCE_PCT:.2f})",
+    )
+    parser.add_argument("--no-dte0-trail", action="store_true", help="Disable the 0-DTE trough-bounce trailing stop")
     parser.add_argument("--skip-event-days", dest="skip_event_days", action="store_true", default=True)
     parser.add_argument("--no-skip-event-days", dest="skip_event_days", action="store_false")
     parser.add_argument("--ignore-holidays", action="store_true")
@@ -90,6 +108,13 @@ def main(args: Optional[Sequence[str]] = None) -> int:
         parser.error("--max-loss must be >= 0")
     if parsed.profit_target < 0:
         parser.error("--profit-target must be >= 0")
+    if parsed.no_dte0_trail:
+        parsed.dte0_trail_arm_decay = 0.0
+        parsed.dte0_trail_bounce = 0.0
+    if parsed.dte0_trail_arm_decay < 0 or parsed.dte0_trail_arm_decay >= 1:
+        parser.error("--dte0-trail-arm-decay must be in [0, 1)")
+    if parsed.dte0_trail_bounce < 0:
+        parser.error("--dte0-trail-bounce must be >= 0")
     try:
         entry_cutoff_time = _parse_hhmm(parsed.entry_cutoff)
         exit_cutoff_time = _parse_hhmm(parsed.exit_time)
@@ -137,16 +162,20 @@ def main(args: Optional[Sequence[str]] = None) -> int:
         limit_buffer_pct=parsed.limit_buffer_pct,
         candle_buffer_sec=parsed.candle_buffer,
         skip_event_days=parsed.skip_event_days,
+        dte0_trail_arm_decay_pct=parsed.dte0_trail_arm_decay,
+        dte0_trail_bounce_pct=parsed.dte0_trail_bounce,
     )
 
     logger.info(
-        "ORB desk config: mode=%s lots=%d entry_cutoff=%s exit_time=%s max_loss=Rs %.0f profit_target=Rs %.0f",
+        "ORB desk config: mode=%s lots=%d entry_cutoff=%s exit_time=%s max_loss=Rs %.0f profit_target=Rs %.0f dte0_trail=%.0f%%/%.0f%%",
         mode,
         parsed.lots,
         parsed.entry_cutoff,
         parsed.exit_time,
         parsed.max_loss,
         parsed.profit_target,
+        parsed.dte0_trail_arm_decay * 100.0,
+        parsed.dte0_trail_bounce * 100.0,
     )
 
     if parsed.once:

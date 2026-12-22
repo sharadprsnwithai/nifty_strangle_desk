@@ -997,3 +997,170 @@ def test_cli_forwards_profit_target_and_exit_time(tmp_path: Path) -> None:
     assert captured["profit_target_rs"] == 25000.0
     assert captured["exit_cutoff_time"] == time(15, 10)
 
+
+def test_dte0_trail_arms_at_60pct_decay_and_exits_without_reversal(tmp_path: Path) -> None:
+    today = datetime.now().date()
+    kite = _FakeKite(ltps={"NFO:NIFTY25350CE": 15.0, "NSE:NIFTY 50": 25290.0})
+    om = OrderManager(mode="PAPER")
+    state_path = tmp_path / "state.json"
+    desk = OrbOptionSellerDesk(om, state_file=state_path, event_file=tmp_path / "no_events.json")
+    desk.state.update({
+        "status": "OPEN",
+        "symbol": "NFO:NIFTY25350CE",
+        "opt_type": "CE",
+        "direction": "BEAR",
+        "expiry": str(today),
+        "quantity": 650,
+        "entry_price": 31.0,
+        "current_ltp": 31.0,
+        "peak_premium": 31.0,
+        "trough_premium": 31.0,
+        "trades_today": 1,
+        "range_high": 25511.9,
+        "range_low": 25448.85,
+    })
+
+    # 15.0 is ~51.6% decay -> not armed yet (< 60% decay)
+    assert desk.step(kite, _instruments(), skip_event_days=False, now_dt=datetime.combine(today, time(13, 0))) == "OPEN"
+    assert desk.state["trail_armed"] is False
+    assert desk.state["trough_premium"] == 15.0
+
+    # 8.25 is 73.4% decay -> arms trail (<= 12.40); persists across reload
+    kite._ltps["NFO:NIFTY25350CE"] = 8.25
+    assert desk.step(kite, _instruments(), skip_event_days=False, now_dt=datetime.combine(today, time(13, 14))) == "OPEN"
+    assert desk.state["trail_armed"] is True
+    assert desk.state["trough_premium"] == 8.25
+    desk.save_state()
+    reloaded = OrbOptionSellerDesk(om, state_file=state_path, event_file=tmp_path / "no_events.json")
+    assert reloaded.state["trail_armed"] is True
+    assert reloaded.state["trough_premium"] == 8.25
+
+    # Bounce to 15.0 (< 2 * 8.25 = 16.50) stays OPEN
+    kite._ltps["NFO:NIFTY25350CE"] = 15.0
+    assert reloaded.step(kite, _instruments(), skip_event_days=False, now_dt=datetime.combine(today, time(13, 16))) == "OPEN"
+
+    # Bounce to 16.90 (>= 16.50) triggers TRAIL_TROUGH_PCT with no reversal
+    kite._ltps["NFO:NIFTY25350CE"] = 16.90
+    status = reloaded.step(kite, _instruments(), skip_event_days=False, now_dt=datetime.combine(today, time(13, 18)))
+    assert status == "CLOSED"
+    assert reloaded.state["exit_reason"] == "TRAIL_TROUGH_PCT"
+    assert reloaded.state["trades_today"] == 1
+    assert reloaded.state["reversal_pending"] is False
+    assert reloaded.state["realized_pnl"] == 9165.0
+
+
+def test_dte0_trail_ignored_on_non_zero_dte_and_when_disabled(tmp_path: Path) -> None:
+    today = datetime.now().date()
+    kite = _FakeKite(ltps={"NFO:NIFTY25350CE": 8.25, "NSE:NIFTY 50": 25290.0})
+    om = OrderManager(mode="PAPER")
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "state.json", event_file=tmp_path / "no_events.json")
+    desk.state.update({
+        "status": "OPEN",
+        "symbol": "NFO:NIFTY25350CE",
+        "opt_type": "CE",
+        "direction": "BEAR",
+        "expiry": str(today + timedelta(days=2)),
+        "quantity": 650,
+        "entry_price": 31.0,
+        "current_ltp": 31.0,
+        "trough_premium": 31.0,
+        "trades_today": 1,
+        "range_high": 25511.9,
+        "range_low": 25448.85,
+    })
+
+    assert desk.step(kite, _instruments(), skip_event_days=False, now_dt=datetime.combine(today, time(13, 14))) == "OPEN"
+    kite._ltps["NFO:NIFTY25350CE"] = 17.0
+    assert desk.step(kite, _instruments(), skip_event_days=False, now_dt=datetime.combine(today, time(13, 18))) == "OPEN"
+
+    # Also ignored on 0-DTE when disabled via 0.0
+    desk.state["expiry"] = str(today)
+    desk.state["trough_premium"] = 31.0
+    kite._ltps["NFO:NIFTY25350CE"] = 8.25
+    assert desk.step(
+        kite, _instruments(), dte0_trail_arm_decay_pct=0.0, dte0_trail_bounce_pct=0.0,
+        skip_event_days=False, now_dt=datetime.combine(today, time(13, 19)),
+    ) == "OPEN"
+    kite._ltps["NFO:NIFTY25350CE"] = 17.0
+    assert desk.step(
+        kite, _instruments(), dte0_trail_arm_decay_pct=0.0, dte0_trail_bounce_pct=0.0,
+        skip_event_days=False, now_dt=datetime.combine(today, time(13, 20)),
+    ) == "OPEN"
+
+
+def test_dte0_trail_partial_exit_completes_even_if_ltp_recedes(tmp_path: Path) -> None:
+    today = datetime.now().date()
+    kite = _FakeKite(ltps={"NFO:NIFTY25350CE": 16.90, "NSE:NIFTY 50": 25320.0})
+    om = OrderManager(mode="PAPER")
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "state.json", event_file=tmp_path / "no_events.json")
+    desk.state.update({
+        "status": "OPEN",
+        "symbol": "NFO:NIFTY25350CE",
+        "opt_type": "CE",
+        "direction": "BEAR",
+        "expiry": str(today),
+        "quantity": 650,
+        "entry_price": 31.0,
+        "current_ltp": 8.25,
+        "trough_premium": 8.25,
+        "trail_armed": True,
+        "trades_today": 1,
+        "range_high": 25511.9,
+        "range_low": 25448.85,
+    })
+
+    orig_buy = om.buy_to_cover
+    calls = {"n": 0}
+
+    def _partial_then_full(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+        calls["n"] += 1
+        res = orig_buy(*args, **kwargs)
+        if calls["n"] == 1:
+            om._paper_orders[res["order_id"]]["filled_quantity"] = 325
+        return res
+
+    with patch.object(om, "buy_to_cover", side_effect=_partial_then_full):
+        status = desk.step(
+            kite, _instruments(), order_type="MARKET", skip_event_days=False, now_dt=datetime.combine(today, time(13, 18))
+        )
+        assert status == "OPEN"
+        assert desk.state["quantity"] == 325
+        assert desk.state["exit_pending_reason"] == "TRAIL_TROUGH_PCT"
+
+        kite._ltps["NFO:NIFTY25350CE"] = 14.0
+        status = desk.step(
+            kite, _instruments(), order_type="MARKET", skip_event_days=False, now_dt=datetime.combine(today, time(13, 18, 5))
+        )
+        assert status == "CLOSED"
+        assert desk.state["exit_reason"] == "TRAIL_TROUGH_PCT"
+        assert desk.state["quantity"] == 0
+        assert desk.state["exit_pending_reason"] is None
+
+
+def test_cli_forwards_dte0_trail_flags(tmp_path: Path) -> None:
+    fake_kite = _FakeKite()
+    captured: Dict[str, Any] = {}
+
+    def _fake_step(self: OrbOptionSellerDesk, kite: Any, instruments: List[Dict[str, Any]], **kwargs: Any) -> str:
+        captured.update(kwargs)
+        return "IDLE"
+
+    with (
+        patch("scripts.run_orb_option_seller_desk.get_kite_client", return_value=fake_kite),
+        patch("scripts.run_orb_option_seller_desk.OrbOptionSellerDesk.step", autospec=True, side_effect=_fake_step),
+    ):
+        rc = cli_main([
+            "--paper",
+            "--once",
+            "--state-file",
+            str(tmp_path / "cli_state.json"),
+            "--log-dir",
+            str(tmp_path / "logs"),
+            "--no-dte0-trail",
+        ])
+
+    assert rc == 0
+    assert captured["dte0_trail_arm_decay_pct"] == 0.0
+    assert captured["dte0_trail_bounce_pct"] == 0.0
+
+
