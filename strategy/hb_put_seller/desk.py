@@ -34,6 +34,7 @@ from strategy.hb_put_seller.models import (
     ShortPutPosition,
     UniverseSnapshot,
 )
+from strategy.hb_put_seller.sectors import KNOWN_FNO_SECTORS
 from strategy.hb_put_seller.signals import (
     INDIA_VIX_SYMBOL,
     INDIA_VIX_TOKEN,
@@ -664,11 +665,32 @@ class HbPutSellerDesk:
         signals.sort(key=lambda pair: pair[0].rank_score, reverse=True)
         nfo_insts = self._get_instruments("NFO", today) if signals else []
         open_margin_rs = self._estimate_open_margin_rs()
+        sector_by_sym = {
+            s.symbol: (s.sector or KNOWN_FNO_SECTORS.get(s.symbol, "OTHER"))
+            for s in universe.stocks
+        }
+        sector_counts: Dict[str, int] = {}
+        for open_pos in self.state.positions.values():
+            if open_pos.status in ("CLOSED", "ABORTED"):
+                continue
+            pos_sec = open_pos.sector or sector_by_sym.get(open_pos.underlying) or KNOWN_FNO_SECTORS.get(open_pos.underlying, "OTHER")
+            sector_counts[pos_sec] = sector_counts.get(pos_sec, 0) + 1
         entry_events: List[Dict[str, Any]] = []
 
         for sig, u_stock in signals:
             if len(self.state.positions) >= self.config.max_positions:
                 break
+            sec = u_stock.sector or sector_by_sym.get(sig.symbol) or KNOWN_FNO_SECTORS.get(sig.symbol, "OTHER")
+            if self.config.max_per_sector > 0 and sector_counts.get(sec, 0) >= self.config.max_per_sector:
+                logger.info(
+                    "%s Skipped %s: sector %s at cap (%d/%d)",
+                    self._log_prefix(),
+                    sig.symbol,
+                    sec,
+                    sector_counts[sec],
+                    self.config.max_per_sector,
+                )
+                continue
             opt_cand, rej = select_4otm_put_contract(
                 nfo_instruments=nfo_insts,
                 underlying=sig.symbol,
@@ -701,6 +723,7 @@ class HbPutSellerDesk:
                 entry_events.append({
                     "action": "DRY_RUN_CANDIDATE",
                     "symbol": sig.symbol,
+                    "sector": sec,
                     "opt_tsym": opt_cand.opt_tsym,
                     "bid": opt_cand.bid,
                     "dte": opt_cand.dte_trading,
@@ -709,6 +732,7 @@ class HbPutSellerDesk:
                     "est_margin_rs": round(cand_margin_rs, 2),
                 })
                 open_margin_rs += cand_margin_rs
+                sector_counts[sec] = sector_counts.get(sec, 0) + 1
                 continue
 
             pos = ShortPutPosition(
@@ -730,14 +754,17 @@ class HbPutSellerDesk:
                 ema20_low=sig.ema20_low,
                 ema200=sig.ema200,
                 weekly_rsi=sig.weekly_rsi,
+                sector=sec,
             )
             res = self.executor.enter_short_put(pos, self.state, opt_cand.bid)
             if res.status == "UNRESOLVED":
                 open_margin_rs += cand_margin_rs
+                sector_counts[sec] = sector_counts.get(sec, 0) + 1
                 self._notify(format_hb_put_unresolved(self.config.mode, "ENTRY", pos.opt_tsym, res.error))
                 entry_events.append({"action": "ENTRY_UNRESOLVED", "symbol": sig.symbol})
             elif res.ok:
                 open_margin_rs += cand_margin_rs
+                sector_counts[sec] = sector_counts.get(sec, 0) + 1
                 if res.status == "PARTIAL":
                     self._notify(format_hb_put_partial(self.config.mode, "ENTRY", pos.opt_tsym, res.filled_qty, pos.target_qty))
                 self._notify(

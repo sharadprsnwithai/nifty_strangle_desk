@@ -79,6 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--otm-pct", type=float, default=0.05, help="OTM put distance fraction (default: 0.05 = 5%%)")
     parser.add_argument("--tp-pct", type=float, default=0.55, help="Take-profit credit capture fraction (default: 0.55)")
     parser.add_argument("--max-margin-l", type=float, default=17.0, help="Max total NRML margin cap in Rs Lakhs leaving Rs 3L buffer on Rs 20L (0 = uncapped; default: 17.0)")
+    parser.add_argument("--max-per-sector", type=int, default=3, help="Max concurrent short puts in the same broad sector (0 = uncapped; default: 3)")
     parser.add_argument("--trail-lock-trigger", type=float, default=0.40, help="Trailing profit lock arm threshold fraction (0 = disabled; default: 0.40)")
     parser.add_argument("--trail-lock-floor", type=float, default=0.15, help="Trailing profit lock exit floor fraction once armed (default: 0.15)")
     parser.add_argument("--min-dte", type=int, default=7, help="Min trading DTE for entry (default: 7)")
@@ -125,6 +126,8 @@ def main(args: Optional[Sequence[str]] = None) -> int:
         parser.error("--poll must be at least 1 second")
     if parsed.max_margin_l < 0:
         parser.error("--max-margin-l cannot be negative")
+    if parsed.max_per_sector < 0:
+        parser.error("--max-per-sector cannot be negative")
     if parsed.trail_lock_trigger > 0 and parsed.trail_lock_floor >= parsed.trail_lock_trigger:
         parser.error("--trail-lock-floor must be less than --trail-lock-trigger")
 
@@ -168,6 +171,7 @@ def main(args: Optional[Sequence[str]] = None) -> int:
         vix_max_level=parsed.vix_max,
         vix_spike_ratio=parsed.vix_spike_ratio,
         max_total_margin_rs=round(parsed.max_margin_l * 100_000.0, 2),
+        max_per_sector=parsed.max_per_sector,
         trail_lock_trigger_pct=parsed.trail_lock_trigger,
         trail_lock_floor_pct=parsed.trail_lock_floor,
         check_earnings=parsed.check_earnings,
@@ -193,7 +197,8 @@ def main(args: Optional[Sequence[str]] = None) -> int:
             return 1
         print(f"Updated: {snap.updated_at} | Count: {len(snap.stocks)}")
         for idx, s in enumerate(snap.stocks, 1):
-            print(f"{idx:02d}. {s.symbol:12s} beta={s.beta60:.2f} turn={s.avg_turnover_cr:.0f}Cr close={s.last_close:.1f} lot={s.lot_size}")
+            sec_tag = f" sector={s.sector}" if s.sector else ""
+            print(f"{idx:02d}. {s.symbol:12s} beta={s.beta60:.2f} turn={s.avg_turnover_cr:.0f}Cr close={s.last_close:.1f} lot={s.lot_size}{sec_tag}")
         return 0
 
     if parsed.show_earnings:
@@ -226,11 +231,12 @@ def main(args: Optional[Sequence[str]] = None) -> int:
         return 0
 
     logger.info(
-        "Starting High-Beta Top %d %.0f%%-OTM Put Seller Desk (%s, max_pos=%d, max_margin=%.1fL, tp=%.0f%%, trail=%.0f%%->%.0f%%, nifty_ema50=%s, vix<=%.1f, poll=%ds)...",
+        "Starting High-Beta Top %d %.0f%%-OTM Put Seller Desk (%s, max_pos=%d, max_sec=%d, max_margin=%.1fL, tp=%.0f%%, trail=%.0f%%->%.0f%%, nifty_ema50=%s, vix<=%.1f, poll=%ds)...",
         parsed.top_beta,
         parsed.otm_pct * 100.0,
         mode,
         parsed.max_positions,
+        parsed.max_per_sector,
         parsed.max_margin_l,
         parsed.tp_pct * 100.0,
         parsed.trail_lock_trigger * 100.0,

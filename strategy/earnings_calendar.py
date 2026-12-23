@@ -9,7 +9,6 @@ import re
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import requests
-import yfinance as yf
 
 from strategy.state_store import JsonStateStore
 
@@ -107,6 +106,8 @@ def _default_nse_fetch(today_date: date, lookahead_days: int) -> Dict[str, List[
 def _default_yf_fetch(symbol: str) -> List[date]:
     """Fetch projected/confirmed upcoming earnings dates from Yahoo Finance (.NS)."""
     try:
+        import yfinance as yf
+
         cal = yf.Ticker(f"{symbol}.NS").calendar
         if not isinstance(cal, dict):
             return []

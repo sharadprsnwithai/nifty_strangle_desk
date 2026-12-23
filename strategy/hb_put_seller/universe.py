@@ -13,6 +13,7 @@ import pandas as pd
 
 from kite.client import is_token_error
 from strategy.hb_put_seller.models import HbPutSellerConfig, UniverseSnapshot, UniverseStock
+from strategy.hb_put_seller.sectors import backfill_universe_sectors, resolve_stock_sector
 from strategy.indicators import NIFTY_INDEX_TOKEN
 from strategy.protocols import QuoteFeed
 from strategy.state_store import JsonStateStore
@@ -129,6 +130,8 @@ class HighBetaUniverseManager:
         cached = self.load_cached()
         if not force_refresh and not self.is_stale(cached, today):
             assert cached is not None
+            if backfill_universe_sectors(cached):
+                self.store.save(cached.to_dict())
             return cached
         return self.refresh(today, nse_instruments=nse_instruments, nfo_instruments=nfo_instruments, existing=cached)
 
@@ -192,6 +195,7 @@ class HighBetaUniverseManager:
                     avg_turnover_cr=round(avg_turn_cr, 2),
                     last_close=round(float(df["close"].iloc[-1]), 2),
                     lot_size=lots_by_sym.get(sym, 1),
+                    sector=resolve_stock_sector(sym),
                 )
             )
 

@@ -39,6 +39,7 @@ class HbPutSellerConfig:
     vix_max_level: float = 22.0
     vix_spike_ratio: float = 1.15
     max_total_margin_rs: float = 0.0
+    max_per_sector: int = 0
     nrml_margin_pct: float = 0.22
     trail_lock_trigger_pct: float = 0.0
     trail_lock_floor_pct: float = 0.15
@@ -52,6 +53,10 @@ class HbPutSellerConfig:
     ledger_file: str = "data/hb_put_seller_ledger.csv"
     extra: Dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if self.max_per_sector < 0:
+            raise ValueError(f"max_per_sector cannot be negative, got {self.max_per_sector}")
+
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "HbPutSellerConfig":
         known = {
@@ -63,7 +68,7 @@ class HbPutSellerConfig:
             "entry_cutoff_ist", "poll_interval_sec", "universe_refresh_days",
             "excluded_symbols", "skip_event_days", "nifty_ema50_gate",
             "vix_spike_block", "vix_max_level", "vix_spike_ratio",
-            "max_total_margin_rs", "nrml_margin_pct",
+            "max_total_margin_rs", "max_per_sector", "nrml_margin_pct",
             "trail_lock_trigger_pct", "trail_lock_floor_pct",
             "check_earnings", "earnings_avoid_days", "earnings_exit_days",
             "earnings_file", "ignore_holidays",
@@ -103,6 +108,7 @@ class HbPutSellerConfig:
             vix_max_level=float(data["vix_max_level"]) if data.get("vix_max_level") is not None else 22.0,
             vix_spike_ratio=float(data["vix_spike_ratio"]) if data.get("vix_spike_ratio") is not None else 1.15,
             max_total_margin_rs=float(data["max_total_margin_rs"]) if data.get("max_total_margin_rs") is not None else 0.0,
+            max_per_sector=int(data["max_per_sector"]) if data.get("max_per_sector") is not None else 0,
             nrml_margin_pct=float(data["nrml_margin_pct"]) if data.get("nrml_margin_pct") is not None else 0.22,
             trail_lock_trigger_pct=float(data["trail_lock_trigger_pct"]) if data.get("trail_lock_trigger_pct") is not None else 0.0,
             trail_lock_floor_pct=float(data["trail_lock_floor_pct"]) if data.get("trail_lock_floor_pct") is not None else 0.15,
@@ -135,11 +141,12 @@ class UniverseStock:
     avg_turnover_cr: float
     last_close: float
     lot_size: int
+    sector: str = ""
     extra: Dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "UniverseStock":
-        known = {"symbol", "nse_token", "beta60", "avg_turnover_cr", "last_close", "lot_size"}
+        known = {"symbol", "nse_token", "beta60", "avg_turnover_cr", "last_close", "lot_size", "sector"}
         extra = {k: v for k, v in data.items() if k not in known}
         return cls(
             symbol=str(data.get("symbol", "")).upper(),
@@ -148,6 +155,7 @@ class UniverseStock:
             avg_turnover_cr=float(data.get("avg_turnover_cr", 0.0) or 0.0),
             last_close=float(data.get("last_close", 0.0) or 0.0),
             lot_size=int(data.get("lot_size", 1) or 1),
+            sector=str(data.get("sector", "")).upper(),
             extra=extra,
         )
 
@@ -232,6 +240,7 @@ class ShortPutPosition:
     ema20_low: float = 0.0
     ema200: float = 0.0
     weekly_rsi: float = 0.0
+    sector: str = ""
     last_checked_at: str = ""
     extra: Dict[str, Any] = field(default_factory=dict)
 
@@ -245,7 +254,7 @@ class ShortPutPosition:
             "entry_time", "exit_time", "entry_order_id", "exit_order_id",
             "unresolved_order_id", "unresolved_order_side", "pending_exit_reason",
             "beta60", "ema20_high", "ema20_low", "ema200", "weekly_rsi",
-            "last_checked_at",
+            "sector", "last_checked_at",
         }
         extra = {k: v for k, v in data.items() if k not in known}
         return cls(
@@ -279,6 +288,7 @@ class ShortPutPosition:
             ema20_low=float(data.get("ema20_low", 0.0) or 0.0),
             ema200=float(data.get("ema200", 0.0) or 0.0),
             weekly_rsi=float(data.get("weekly_rsi", 0.0) or 0.0),
+            sector=str(data.get("sector", "")).upper(),
             last_checked_at=str(data.get("last_checked_at", "")),
             extra=extra,
         )

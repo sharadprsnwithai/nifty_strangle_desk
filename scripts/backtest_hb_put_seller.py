@@ -24,6 +24,7 @@ from kite import get_kite_client
 from strategy.costs import calculate_trade_costs
 from strategy.event_calendar import event_day_name
 from strategy.hb_put_seller.models import HbPutSellerConfig
+from strategy.hb_put_seller.sectors import KNOWN_FNO_SECTORS
 from strategy.hb_put_seller.signals import INDIA_VIX_TOKEN
 from strategy.holidays import is_nse_holiday
 from strategy.indicators import NIFTY_INDEX_TOKEN, compute_rsi14
@@ -323,9 +324,16 @@ def run_hb_put_simulation(
             cands.sort(key=lambda x: x[0], reverse=True)
 
             cur_margin = sum(p["margin_rs"] for p in positions.values())
+            sec_counts: Dict[str, int] = {}
+            for p_open in positions.values():
+                p_sec = str(p_open.get("sector", "OTHER"))
+                sec_counts[p_sec] = sec_counts.get(p_sec, 0) + 1
             for _, sym, snap in cands:
                 if len(positions) >= cfg.max_positions:
                     break
+                sec = KNOWN_FNO_SECTORS.get(sym, "OTHER")
+                if cfg.max_per_sector > 0 and sec_counts.get(sec, 0) >= cfg.max_per_sector:
+                    continue
                 lot_size = lot_by_sym.get(sym, 0)
                 if lot_size <= 0:
                     continue
@@ -345,8 +353,10 @@ def run_hb_put_simulation(
                     margin_blocked_entries += 1
                     continue
                 cur_margin += est_margin
+                sec_counts[sec] = sec_counts.get(sec, 0) + 1
                 positions[sym] = {
                     "symbol": sym,
+                    "sector": sec,
                     "entry_date": d_val,
                     "expiry": expiry,
                     "strike": strike,
@@ -418,6 +428,7 @@ def main() -> int:
                 otm_pct=0.05,
                 tp_credit_pct=0.55,
                 max_total_margin_rs=1_700_000.0,
+                max_per_sector=3,
                 trail_lock_trigger_pct=0.40,
                 trail_lock_floor_pct=0.15,
                 nifty_ema50_gate=True,
@@ -434,6 +445,7 @@ def main() -> int:
                 otm_pct=0.05,
                 tp_credit_pct=0.55,
                 max_total_margin_rs=1_700_000.0,
+                max_per_sector=3,
                 trail_lock_trigger_pct=0.40,
                 trail_lock_floor_pct=0.15,
                 nifty_ema50_gate=False,

@@ -93,3 +93,18 @@ def calculate_trade_costs(
         "total_slippage": total_slippage,
         "total_costs": total_costs,
     }
+
+
+def calculate_long_option_costs(
+    entry_price: float,
+    exit_price: float,
+    quantity: int,
+    slippage_per_share: float = 0.0,
+) -> Dict[str, float]:
+    """Compute statutory NSE/BSE long-option fees and net P&L (STT on SELL exit, stamp on BUY entry)."""
+    return calculate_trade_costs(
+        entry_price=max(0.0, float(exit_price)),
+        exit_price=max(0.0, float(entry_price)),
+        quantity=abs(int(quantity)),
+        slippage_per_share=max(0.0, float(slippage_per_share)),
+    )

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from pathlib import Path
+import sys
 from typing import Any, Dict, List, Optional, Tuple
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -18,7 +20,7 @@ from notifications.formatters import (
     format_hb_put_unresolved,
 )
 from scripts.run_hb_put_seller_desk import build_parser, main as cli_main
-from strategy.earnings_calendar import EarningsCalendarManager
+from strategy.earnings_calendar import EarningsCalendarManager, _default_yf_fetch
 from strategy.hb_put_seller.desk import HbPutSellerDesk
 from strategy.hb_put_seller.executor import HbPutExecutor
 from strategy.hb_put_seller.models import (
@@ -27,6 +29,11 @@ from strategy.hb_put_seller.models import (
     ShortPutPosition,
     UniverseSnapshot,
     UniverseStock,
+)
+from strategy.hb_put_seller.sectors import (
+    backfill_universe_sectors,
+    map_yahoo_meta_to_broad_sector,
+    resolve_stock_sector,
 )
 from strategy.hb_put_seller.signals import (
     INDIA_VIX_TOKEN,
@@ -564,6 +571,7 @@ def test_option_a_trailing_profit_lock_and_cli_defaults(tmp_path: Path) -> None:
     parser = build_parser()
     defaults = parser.parse_args([])
     assert defaults.max_positions == 12
+    assert defaults.max_per_sector == 3
     assert defaults.tp_pct == 0.55
     assert defaults.vix_max == 20.0
     assert defaults.max_margin_l == 17.0
@@ -810,3 +818,112 @@ def test_earnings_calendar_and_desk_auto_avoid_and_exit(tmp_path: Path) -> None:
     assert "BEL" not in desk.state.positions
     assert "HAL" in desk.state.positions
     assert any("RESULTS GUARD" in m and "BEL" in m for m in notifier.messages)
+
+    # _default_yf_fetch degrades gracefully to [] if yfinance cannot be imported
+    with patch.dict(sys.modules, {"yfinance": None}):
+        assert _default_yf_fetch("INFY") == []
+
+
+def test_sector_classifier_and_backfill_broad_financials() -> None:
+    # Broad grouping: Banks, NBFCs, Brokers, Insurers, AMCs all collapse into FINANCIALS
+    for fin_sym in ("HDFCBANK", "SBIN", "BAJFINANCE", "CHOLAFIN", "ANGELONE", "POLICYBZR", "NAM-INDIA"):
+        assert resolve_stock_sector(fin_sym) == "FINANCIALS"
+    assert resolve_stock_sector("TMPV") == "AUTO"
+    assert resolve_stock_sector("GODREJPROP") == "REALTY"
+    assert resolve_stock_sector("RELIANCE") == "ENERGY_POWER"
+    assert map_yahoo_meta_to_broad_sector("Technology", "IT Services") == "IT"
+    assert resolve_stock_sector("NEWCUSTOM1", yf_fetcher=lambda _s: ("Consumer Cyclical", "Auto Parts")) == "AUTO"
+    assert resolve_stock_sector("OFFLINE99", yf_fetcher=lambda _s: ("", "")) == "OTHER"
+
+    snap = UniverseSnapshot(
+        stocks=[
+            UniverseStock(symbol="BAJFINANCE", nse_token=1, beta60=1.4, avg_turnover_cr=500.0, last_close=1000.0, lot_size=750),
+            UniverseStock(symbol="M&M", nse_token=2, beta60=1.3, avg_turnover_cr=500.0, last_close=3000.0, lot_size=200),
+        ]
+    )
+    assert backfill_universe_sectors(snap) is True
+    assert snap.stocks[0].sector == "FINANCIALS"
+    assert snap.stocks[1].sector == "AUTO"
+    assert backfill_universe_sectors(snap) is False
+
+
+def test_desk_enforces_max_per_sector_cap_and_diversifies(tmp_path: Path) -> None:
+    # 250 daily bars with strong rally so all candidates qualify cleanly; differentiate rank_score via final bar
+    rows_top = _make_daily_records(250, rally=True)
+    rows_mid = [dict(r) for r in rows_top]
+    rows_auto = [dict(r) for r in rows_top]
+    rows_top[-1]["close"] *= 1.06
+    rows_mid[-1]["close"] *= 1.03
+
+    eval_dt = datetime.combine(pd.Timestamp(rows_top[-1]["date"]).date(), datetime.strptime("15:22", "%H:%M").time())
+    expiry_d = eval_dt.date() + timedelta(days=28)
+    while expiry_d.weekday() != 1:
+        expiry_d += timedelta(days=1)
+
+    nfo: List[Dict[str, Any]] = []
+    quotes: Dict[str, Any] = {}
+    ltps: Dict[str, float] = {
+        "NFO:BAJ_PE": 12.0,
+        "NFO:ICICI_PE": 12.0,
+    }
+    for sym, s_rows, lot in [("AXISBANK", rows_top, 625), ("HDFCBANK", rows_mid, 650), ("M&M", rows_auto, 200)]:
+        spot = float(s_rows[-1]["close"])
+        k = round((spot * 0.95) / 10.0) * 10.0
+        tsym = f"{sym}_PE"
+        nfo.append({
+            "name": sym, "instrument_type": "PE", "expiry": expiry_d,
+            "strike": k, "tradingsymbol": tsym, "lot_size": lot, "tick_size": 0.05,
+        })
+        ltps[f"NSE:{sym}"] = spot
+        quotes[f"NFO:{tsym}"] = {"last_price": 12.0, "oi": 1000, "depth": {"buy": [{"price": 11.95}], "sell": [{"price": 12.05}]}}
+
+    kite = FakeKite({101: rows_top, 102: rows_mid, 103: rows_auto}, [], nfo)
+    kite.ltp_map.update(ltps)
+    kite.quote_map.update(quotes)
+
+    uni_store = JsonStateStore(tmp_path / "uni.json")
+    uni_store.save(UniverseSnapshot(
+        updated_at=eval_dt.isoformat(),
+        stocks=[
+            UniverseStock(symbol="AXISBANK", nse_token=101, beta60=1.2, avg_turnover_cr=500.0, last_close=float(rows_top[-1]["close"]), lot_size=625, sector="FINANCIALS"),
+            UniverseStock(symbol="HDFCBANK", nse_token=102, beta60=1.2, avg_turnover_cr=500.0, last_close=float(rows_mid[-1]["close"]), lot_size=650, sector="FINANCIALS"),
+            UniverseStock(symbol="M&M", nse_token=103, beta60=1.3, avg_turnover_cr=500.0, last_close=float(rows_auto[-1]["close"]), lot_size=200, sector="AUTO"),
+        ],
+    ).to_dict())
+
+    # Pre-open 2 FINANCIALS positions (one with legacy empty sector="" to verify fallback lookup)
+    state_store = JsonStateStore(tmp_path / "state.json")
+    p1 = ShortPutPosition(underlying="BAJFINANCE", opt_tsym="NFO:BAJ_PE", strike=1000.0, expiry=expiry_d.isoformat(), lot_size=750, target_qty=750, filled_qty=750, entry_price=15.0, entry_time=(eval_dt - timedelta(days=3)).isoformat(timespec="seconds"), status="OPEN", sector="FINANCIALS")
+    p2 = ShortPutPosition(underlying="ICICIBANK", opt_tsym="NFO:ICICI_PE", strike=1200.0, expiry=expiry_d.isoformat(), lot_size=700, target_qty=700, filled_qty=700, entry_price=15.0, entry_time=(eval_dt - timedelta(days=3)).isoformat(timespec="seconds"), status="OPEN", sector="")
+    state_store.save(HbPutDeskState(mode="PAPER", positions={"BAJFINANCE": p1, "ICICIBANK": p2}).to_dict())
+
+    cfg = HbPutSellerConfig(
+        mode="PAPER",
+        max_positions=12,
+        max_per_sector=3,
+        max_total_margin_rs=0.0,
+        otm_pct=0.05,
+        ignore_holidays=True,
+        skip_event_days=False,
+        state_file=str(tmp_path / "state.json"),
+        universe_file=str(tmp_path / "uni.json"),
+        ledger_file=str(tmp_path / "ledger.csv"),
+    )
+    desk = HbPutSellerDesk(
+        kite=kite,
+        order_manager=FakeOrderManager("PAPER"),
+        config=cfg,
+        state_store=state_store,
+        universe_manager=HighBetaUniverseManager(kite, cfg, state_store=uni_store),
+        now_fn=lambda: eval_dt,
+    )
+    res = desk.step()
+    entered = [e["symbol"] for e in res["entry_events"] if e["action"] == "ENTERED"]
+    # Already had 2 FINANCIALS -> #1 AXISBANK fills 3rd FINANCIALS slot, #2 HDFCBANK skipped, #3 M&M enters AUTO!
+    assert entered == ["AXISBANK", "M&M"]
+    assert "HDFCBANK" not in desk.state.positions
+    assert desk.state.positions["AXISBANK"].sector == "FINANCIALS"
+    assert desk.state.positions["M&M"].sector == "AUTO"
+
+    with pytest.raises(ValueError, match="max_per_sector"):
+        HbPutSellerConfig(max_per_sector=-1)

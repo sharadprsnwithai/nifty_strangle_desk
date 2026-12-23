@@ -2880,6 +2880,7 @@ dependencies = [
     { name = "requests" },
     { name = "tabulate" },
     { name = "tzdata" },
+    { name = "yfinance" },
 ]
 
 [package.optional-dependencies]
@@ -2942,6 +2943,7 @@ requires-dist = [
     { name = "tabulate", specifier = ">=0.9.0" },
     { name = "torch", marker = "extra == 'ml'", specifier = ">=2.2.0" },
     { name = "tzdata", specifier = ">=2024.1" },
+    { name = "yfinance", specifier = ">=1.8.0" },
     { name = "yfinance", marker = "extra == 'backtest'", specifier = ">=1.8.0" },
     { name = "yfinance", marker = "extra == 'etf'", specifier = ">=1.8.0" },
 ]
