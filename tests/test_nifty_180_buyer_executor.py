@@ -601,3 +601,233 @@ def test_exit_defers_while_unresolved_and_recovers_persisted_order_ids() -> None
     assert pos_ent.unresolved_order_id == "UNCONFIRMED_EXIT"
     assert state_ent.status == "EXITING"
 
+
+def test_enter_long_returns_resolved_unresolved_without_double_buy() -> None:
+    cfg = Nifty180BuyerConfig(mode="LIVE", product="MIS", lots=10, sl_points=20.0, tp_points=40.0)
+
+    # 1. Resolved COMPLETE prior order must return immediately without re-buying
+    om_full = StubOrderPort("LIVE")
+    pos_full = _make_position()
+    pos_full.order_id = "ORD_ENT_FULL"
+    pos_full.unresolved_order_id = "ORD_ENT_FULL"
+    pos_full.unresolved_order_side = "ENTRY"
+    state_full = Nifty180BuyerState(date="2026-12-25", mode="LIVE", status="ENTERING", position=pos_full)
+    om_full.status_map["ORD_ENT_FULL"] = [
+        {"order_id": "ORD_ENT_FULL", "status": "COMPLETE", "filled_quantity": 650, "average_price": 185.0}
+    ]
+    ex_full = Long180Executor(om_full, cfg, fill_timeout_sec=0.01, poll_sleep_sec=0.002)
+    out_full = ex_full.enter_long(pos_full, 186.0, state=state_full)
+    assert out_full.success is True and out_full.status == "COMPLETE"
+    assert len(om_full.buy_calls) == 0
+    assert pos_full.filled_qty == 650 and pos_full.entry_price == pytest.approx(185.0)
+    assert state_full.status == "OPEN"
+
+    # 2. Resolved PARTIAL UNCONFIRMED_ENTRY from broker positions() must not re-buy
+    om_part = StubOrderPort("LIVE")
+    kite_part = MagicMock()
+    kite_part.orders.return_value = []
+    kite_part.positions.return_value = {
+        "net": [{"tradingsymbol": "NIFTY26DEC24500CE", "product": "MIS", "quantity": 325, "average_price": 184.0}]
+    }
+    om_part.kite = kite_part
+    pos_part = _make_position()
+    pos_part.unresolved_order_id = "UNCONFIRMED_ENTRY"
+    pos_part.unresolved_order_side = "ENTRY"
+    state_part = Nifty180BuyerState(date="2026-12-25", mode="LIVE", status="ENTERING", position=pos_part)
+    ex_part = Long180Executor(om_part, cfg, fill_timeout_sec=0.01, poll_sleep_sec=0.002)
+    out_part = ex_part.enter_long(pos_part, 186.0, state=state_part)
+    assert out_part.success is True and out_part.status == "PARTIAL"
+    assert len(om_part.buy_calls) == 0
+    assert pos_part.filled_qty == 325 and pos_part.lots == 5
+    assert state_part.status == "OPEN"
+
+    # 3. Resolved ABORTED prior order must return ABORTED to caller (preserving grace-window guard)
+    om_ab = StubOrderPort("LIVE")
+    pos_ab = _make_position()
+    pos_ab.order_id = "ORD_ENT_AB"
+    pos_ab.unresolved_order_id = "ORD_ENT_AB"
+    pos_ab.unresolved_order_side = "ENTRY"
+    state_ab = Nifty180BuyerState(date="2026-12-25", mode="LIVE", status="ENTERING", position=pos_ab)
+    om_ab.status_map["ORD_ENT_AB"] = [
+        {"order_id": "ORD_ENT_AB", "status": "CANCELLED", "filled_quantity": 0, "average_price": 0.0}
+    ]
+    ex_ab = Long180Executor(om_ab, cfg, fill_timeout_sec=0.01, poll_sleep_sec=0.002)
+    out_ab = ex_ab.enter_long(pos_ab, 186.0, state=state_ab)
+    assert out_ab.success is False and out_ab.status == "ABORTED"
+    assert len(om_ab.buy_calls) == 0
+    assert pos_ab.filled_qty == 0 and state_ab.status == "ABORTED"
+
+
+def test_reconcile_unconfirmed_handles_positions_errors_and_invalid_net_while_propagating_token() -> None:
+    cfg = Nifty180BuyerConfig(mode="LIVE", product="MIS")
+
+    # 1. UNCONFIRMED_ENTRY with transient positions() timeout returns UNRESOLVED across entry points
+    om = StubOrderPort("LIVE")
+    kite_err = MagicMock()
+    kite_err.orders.return_value = []
+    kite_err.positions.side_effect = TimeoutError("read timed out")
+    om.kite = kite_err
+    pos = _make_position()
+    pos.unresolved_order_id = "UNCONFIRMED_ENTRY"
+    pos.unresolved_order_side = "ENTRY"
+    state = Nifty180BuyerState(date="2026-12-25", mode="LIVE", status="ENTERING", position=pos)
+    ex = Long180Executor(om, cfg, fill_timeout_sec=0.01, poll_sleep_sec=0.002)
+
+    out_rec = ex.reconcile_unresolved(pos, kite=kite_err, state=state)
+    assert out_rec.unresolved is True and out_rec.status == "UNRESOLVED"
+    assert pos.unresolved_order_id == "UNCONFIRMED_ENTRY"
+
+    out_ri = ex.recover_interrupted(pos, kite=kite_err, state=state)
+    assert out_ri.unresolved is True and out_ri.status == "UNRESOLVED"
+
+    out_ent = ex.enter_long(pos, 185.0, state=state)
+    assert out_ent.unresolved is True and out_ent.status == "UNRESOLVED"
+    assert len(om.buy_calls) == 0
+
+    # 2. UNCONFIRMED_EXIT with ConnectionError on positions() returns UNRESOLVED cleanly
+    pos_ex = _make_position(filled_qty=650, entry_price=185.0, sl_price=165.0, tp_price=225.0)
+    pos_ex.unresolved_order_id = "UNCONFIRMED_EXIT"
+    pos_ex.unresolved_order_side = "EXIT"
+    state_ex = Nifty180BuyerState(date="2026-12-25", mode="LIVE", status="EXITING", position=pos_ex)
+    kite_conn = MagicMock()
+    kite_conn.orders.return_value = []
+    kite_conn.positions.side_effect = ConnectionError("network glitch")
+
+    out_ex = ex.exit_long(pos_ex, 224.0, "TP_HIT", kite=kite_conn, state=state_ex)
+    assert out_ex.unresolved is True and out_ex.status == "UNRESOLVED"
+    assert len(om.sell_calls) == 0 and pos_ex.unresolved_order_id == "UNCONFIRMED_EXIT"
+
+    # 3. Non-list 'net' payload returns UNRESOLVED instead of raising TypeError or mis-iterating
+    kite_bad = MagicMock()
+    kite_bad.orders.return_value = []
+    kite_bad.positions.return_value = {"net": 123}
+    out_bad = ex.reconcile_unresolved(pos_ex, kite=kite_bad, state=state_ex)
+    assert out_bad.unresolved is True and out_bad.status == "UNRESOLVED"
+    assert "missing net positions list" in out_bad.message
+
+    # 4. TokenException on positions() must still propagate
+    kite_tok = MagicMock()
+    kite_tok.orders.return_value = []
+    kite_tok.positions.side_effect = TokenException("expired")
+    with pytest.raises(TokenException):
+        ex.reconcile_unresolved(pos_ex, kite=kite_tok, state=state_ex)
+    assert pos_ex.unresolved_order_id == "UNCONFIRMED_EXIT"
+
+    # 5. UNCONFIRMED_EXIT when prev exit_order_id status lookup fails transiently vs TokenException
+    pos_prev = _make_position(filled_qty=650, entry_price=185.0, sl_price=165.0, tp_price=225.0)
+    pos_prev.exit_order_id = "ORD_EX_UNCONF"
+    pos_prev.last_bid = 223.0
+    pos_prev.unresolved_order_id = "UNCONFIRMED_EXIT"
+    pos_prev.unresolved_order_side = "EXIT"
+    state_prev = Nifty180BuyerState(date="2026-12-25", mode="LIVE", status="EXITING", position=pos_prev)
+    kite_flat = MagicMock()
+    kite_flat.orders.return_value = []
+    kite_flat.positions.return_value = {"net": [{"tradingsymbol": "OTHER", "product": "MIS", "quantity": 1}]}
+
+    class PrevErrPort(StubOrderPort):
+        def __init__(self, exc: BaseException) -> None:
+            super().__init__("LIVE")
+            self._exc = exc
+
+        def get_order_status(self, order_id: str) -> Dict[str, Any]:
+            raise self._exc
+
+    ex_tok_prev = Long180Executor(PrevErrPort(TokenException("expired")), cfg, fill_timeout_sec=0.01, poll_sleep_sec=0.002)
+    with pytest.raises(TokenException):
+        ex_tok_prev.reconcile_unresolved(pos_prev, kite=kite_flat, state=state_prev)
+    assert pos_prev.unresolved_order_id == "UNCONFIRMED_EXIT"
+
+    ex_net_prev = Long180Executor(PrevErrPort(RuntimeError("transient status fail")), cfg, fill_timeout_sec=0.01, poll_sleep_sec=0.002)
+    out_prev = ex_net_prev.reconcile_unresolved(pos_prev, kite=kite_flat, state=state_prev)
+    assert out_prev.success is True and out_prev.status == "COMPLETE"
+    assert pos_prev.exit_filled_qty == 650 and pos_prev.exit_price == pytest.approx(223.0)
+
+
+def test_reconcile_unresolved_preserves_recorded_and_exit_px_on_zero_avg_px() -> None:
+    cfg = Nifty180BuyerConfig(mode="LIVE", product="MIS")
+
+    # 1. Single-batch exit timeout with avg_px=0.0 keeps recorded 224.0 across repeated avg_px=0.0 OPEN/CANCELLED polls
+    om = StubOrderPort("LIVE")
+    pos = _make_position(filled_qty=650, entry_price=185.0, sl_price=165.0, tp_price=225.0)
+    state = Nifty180BuyerState(date="2026-12-25", mode="LIVE", status="OPEN", position=pos)
+    om.status_map["ORD_0PX_EX"] = [
+        {"order_id": "ORD_0PX_EX", "status": "OPEN", "filled_quantity": 260, "average_price": 0.0},
+        {"order_id": "ORD_0PX_EX", "status": "OPEN", "filled_quantity": 260, "average_price": 0.0},
+    ]
+    om.next_sell_behaviors.append({"order_id": "ORD_0PX_EX"})
+    ex = Long180Executor(om, cfg, fill_timeout_sec=0.01, poll_sleep_sec=0.002)
+
+    out1 = ex.exit_long(pos, 224.0, "TP_HIT", state=state)
+    assert out1.unresolved is True
+    assert pos.exit_price == pytest.approx(224.0)
+    assert pos.unresolved_recorded_px == pytest.approx(224.0)
+
+    # Second poll returns OPEN with avg_px=0.0 (last_bid/last_ltp still 0.0)
+    om.status_map["ORD_0PX_EX"] = [
+        {"order_id": "ORD_0PX_EX", "status": "OPEN", "filled_quantity": 260, "average_price": 0.0}
+    ]
+    out2 = ex.reconcile_unresolved(pos, state=state)
+    assert out2.unresolved is True
+    assert pos.exit_price == pytest.approx(224.0)
+    assert pos.unresolved_recorded_px == pytest.approx(224.0)
+
+    # Cancel poll still reports avg_px=0.0 -> must NOT overwrite exit_price down to entry_price (185.0)
+    om.on_cancel_status["ORD_0PX_EX"] = {
+        "order_id": "ORD_0PX_EX",
+        "status": "CANCELLED",
+        "filled_quantity": 260,
+        "average_price": 0.0,
+    }
+    out3 = ex.reconcile_unresolved(pos, state=state)
+    assert out3.unresolved is False and out3.status == "PARTIAL"
+    assert pos.exit_filled_qty == 260 and pos.remaining_qty == 390
+    assert pos.exit_price == pytest.approx(224.0)
+
+    # 2. Multi-batch exit: prior 130 @ 220.0 + current 260 @ 224.0 -> unresolved_recorded_px takes priority over blended exit_price
+    om2 = StubOrderPort("LIVE")
+    pos2 = _make_position(filled_qty=650, entry_price=185.0, sl_price=165.0, tp_price=225.0)
+    pos2.exit_filled_qty = 130
+    pos2.exit_price = 220.0
+    state2 = Nifty180BuyerState(date="2026-12-25", mode="LIVE", status="OPEN", position=pos2)
+    om2.status_map["ORD_0PX_MB"] = [
+        {"order_id": "ORD_0PX_MB", "status": "OPEN", "filled_quantity": 260, "average_price": 0.0},
+        {"order_id": "ORD_0PX_MB", "status": "OPEN", "filled_quantity": 260, "average_price": 0.0},
+    ]
+    om2.next_sell_behaviors.append({"order_id": "ORD_0PX_MB"})
+    ex2 = Long180Executor(om2, cfg, fill_timeout_sec=0.01, poll_sleep_sec=0.002)
+
+    out_mb1 = ex2.exit_long(pos2, 224.0, "TP_HIT", state=state2)
+    expected_blend = (130 * 220.0 + 260 * 224.0) / 390.0
+    assert out_mb1.unresolved is True
+    assert pos2.exit_price == pytest.approx(expected_blend)
+    assert pos2.unresolved_recorded_px == pytest.approx(224.0)
+
+    om2.on_cancel_status["ORD_0PX_MB"] = {
+        "order_id": "ORD_0PX_MB",
+        "status": "CANCELLED",
+        "filled_quantity": 260,
+        "average_price": 0.0,
+    }
+    out_mb2 = ex2.reconcile_unresolved(pos2, state=state2)
+    assert out_mb2.unresolved is False and out_mb2.status == "PARTIAL"
+    assert pos2.exit_filled_qty == 390
+    assert pos2.exit_price == pytest.approx(expected_blend)
+
+    # 3. Prior exit_price fallback when unresolved_recorded_px == 0.0 (initial 0-fill timeout then fill w/ avg_px=0.0)
+    om3 = StubOrderPort("LIVE")
+    pos3 = _make_position(filled_qty=650, entry_price=185.0, sl_price=165.0, tp_price=225.0)
+    pos3.exit_filled_qty = 130
+    pos3.exit_price = 224.0
+    pos3.exit_order_id = "ORD_0PX_EX3"
+    pos3.unresolved_order_id = "ORD_0PX_EX3"
+    pos3.unresolved_order_side = "EXIT"
+    state3 = Nifty180BuyerState(date="2026-12-25", mode="LIVE", status="EXITING", position=pos3)
+    om3.status_map["ORD_0PX_EX3"] = [
+        {"order_id": "ORD_0PX_EX3", "status": "CANCELLED", "filled_quantity": 130, "average_price": 0.0}
+    ]
+    ex3 = Long180Executor(om3, cfg, fill_timeout_sec=0.01, poll_sleep_sec=0.002)
+    out3 = ex3.reconcile_unresolved(pos3, state=state3)
+    assert out3.unresolved is False and out3.status == "PARTIAL"
+    assert pos3.exit_filled_qty == 260
+    assert pos3.exit_price == pytest.approx(224.0)
+

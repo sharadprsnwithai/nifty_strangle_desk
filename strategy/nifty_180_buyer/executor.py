@@ -228,17 +228,24 @@ def _fetch_unconfirmed_net_positions(
     if kite is None or not callable(pos_fn):
         return False, f"cannot reconcile {label} without broker PositionBook", None
 
-    pos_book = pos_fn()
-    if not isinstance(pos_book, dict) or pos_book.get("net") is None:
+    try:
+        pos_book = pos_fn()
+    except Exception as exc:
+        if is_token_error(exc):
+            raise
+        logger.warning("[N180-EXEC] Cannot inspect positions() for %s: %s", label, exc)
+        return False, f"deferring {label}: positions() error: {exc}", None
+
+    raw_net = pos_book.get("net") if isinstance(pos_book, dict) else None
+    if not isinstance(raw_net, list):
         return False, f"cannot reconcile {label}: missing net positions list", None
-    net_rows = pos_book.get("net") or []
-    if not net_rows:
+    if not raw_net:
         cnt = empty_polls_map.get(empty_key, 0) + 1
         empty_polls_map[empty_key] = cnt
         if cnt < 2:
             return False, f"deferring {label}: empty broker net ({cnt}/2)", None
     empty_polls_map.pop(empty_key, None)
-    return True, "", list(net_rows)
+    return True, "", list(raw_net)
 
 
 class Long180Executor:
@@ -349,9 +356,7 @@ class Long180Executor:
     ) -> ExecutionOutcome:
         """Buy NIFTY option contracts in configured product, handling timeouts, slices, and tokens."""
         if pos.unresolved_order_id:
-            res_un = self.reconcile_unresolved(pos, state=state)
-            if res_un.unresolved:
-                return res_un
+            return self.reconcile_unresolved(pos, state=state)
 
         set_order_lot_size(self.order_manager, pos.lot_size)
         pos.product = self.config.product
@@ -886,9 +891,9 @@ class Long180Executor:
             side="LONG",
             product=eff_product,
         )
-        self._clear_unresolved(pos)
 
         if side == "ENTRY":
+            self._clear_unresolved(pos)
             if pos.order_id and not pos.order_id.startswith("UNCONFIRMED_"):
                 clear_order_slices(self.order_manager, pos.order_id)
             if net_long_qty > 0:
@@ -918,10 +923,21 @@ class Long180Executor:
         prev_filled = 0
         prev_avg = 0.0
         if prev_oid and not prev_oid.startswith("UNCONFIRMED_"):
-            st_prev = self.order_manager.get_order_status(prev_oid) or {}
+            try:
+                st_prev = self.order_manager.get_order_status(prev_oid) or {}
+            except Exception as exc:
+                if is_token_error(exc):
+                    raise
+                logger.warning(
+                    "[N180-EXEC] Cannot inspect prior exit order %s during unconfirmed recovery: %s",
+                    prev_oid,
+                    exc,
+                )
+                st_prev = {}
             clear_order_slices(self.order_manager, prev_oid)
             prev_filled = int(st_prev.get("filled_quantity") or 0)
             prev_avg = float(st_prev.get("average_price") or 0.0)
+        self._clear_unresolved(pos)
         pos.exit_order_id = ""
 
         rem_open = pos.remaining_qty
@@ -1035,7 +1051,7 @@ class Long180Executor:
                 avg_px,
                 already_recorded_qty=pos.unresolved_recorded_qty,
                 already_recorded_px=pos.unresolved_recorded_px,
-                fallback_px=pos.entry_price or pos.trigger_price,
+                fallback_px=pos.unresolved_recorded_px or pos.entry_price or pos.trigger_price,
                 state=state,
             )
         return self._apply_exit_status(
@@ -1047,7 +1063,7 @@ class Long180Executor:
             reason=pos.pending_exit_reason or "RECOVER_EXIT",
             already_recorded_qty=pos.unresolved_recorded_qty,
             already_recorded_px=pos.unresolved_recorded_px,
-            fallback_px=pos.last_bid or pos.last_ltp or pos.entry_price,
+            fallback_px=pos.unresolved_recorded_px or pos.exit_price or pos.last_bid or pos.last_ltp or pos.entry_price,
             state=state,
         )
 
@@ -1085,7 +1101,11 @@ class Long180Executor:
         current_bid: float,
         state: Optional[Nifty180BuyerState] = None,
     ) -> ExecutionOutcome:
-        fallback_px = current_bid if current_bid > 0 else (pos.exit_price or pos.last_bid or pos.last_ltp or pos.entry_price)
+        fallback_px = (
+            current_bid
+            if current_bid > 0
+            else (pos.unresolved_recorded_px or pos.exit_price or pos.last_bid or pos.last_ltp or pos.entry_price)
+        )
         if pos.exit_order_id and not pos.exit_order_id.startswith("UNCONFIRMED_"):
             try:
                 st = self.order_manager.get_order_status(pos.exit_order_id) or {}
@@ -1123,7 +1143,7 @@ class Long180Executor:
                 reason=pos.pending_exit_reason or "RECOVER_EXIT",
                 already_recorded_qty=pos.unresolved_recorded_qty,
                 already_recorded_px=pos.unresolved_recorded_px,
-                fallback_px=fallback_px,
+                fallback_px=pos.unresolved_recorded_px or fallback_px,
                 state=state,
             )
             if pos.remaining_qty <= 0 or res.unresolved:
