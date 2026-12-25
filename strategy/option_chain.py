@@ -88,6 +88,28 @@ def get_active_strangle_symbols(
     )
 
 
+def get_active_nifty_180_buyer_symbols(
+    state_dir: Optional[Path] = None,
+    today_str: Optional[str] = None,
+) -> Set[str]:
+    """Return active NIFTY option tradingsymbols currently held by Nifty180BuyerDesk."""
+    def _extract_180(data: Dict[str, Any]) -> Set[str]:
+        status = str(data.get("status") or "").upper()
+        if status not in ("ENTERING", "OPEN", "EXITING"):
+            return set()
+        pos = data.get("position")
+        if isinstance(pos, dict) and pos.get("symbol"):
+            return {_strip_exchange_prefix(pos["symbol"])}
+        return set()
+
+    return _collect_peer_symbols(
+        state_dir,
+        ("nifty_180_buyer_state.json", "nifty_180_buyer_paper_state.json"),
+        today_str,
+        _extract_180,
+    )
+
+
 def fetch_daily_atr(
     kite: KiteConnect,
     instrument_token: int = NIFTY_INDEX_TOKEN,

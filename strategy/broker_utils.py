@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Tuple
+from typing import Any, Optional, Tuple
 
 from kite.client import is_token_error
 
@@ -22,29 +22,41 @@ def _normalize_side(side: str) -> str:
     return side_norm
 
 
+def _matches_position_row(pos: Any, tsym: str, prod_filter: str) -> bool:
+    """Return True if broker position row matches `tsym` and optional `prod_filter`."""
+    if not isinstance(pos, dict) or pos.get("tradingsymbol") != tsym:
+        return False
+    if prod_filter:
+        row_prod = str(pos.get("product") or "").upper().strip()
+        if row_prod and row_prod != prod_filter:
+            return False
+    return True
+
+
 def compute_net_position_from_rows(
     net_positions: Any,
     symbol: str,
     side: str = "SHORT",
+    product: Optional[str] = None,
 ) -> Tuple[int, float]:
     """Compute `(held_qty, avg_price)` for `symbol` on `side` from a broker `net` rows sequence."""
     side_norm = _normalize_side(side)
     tsym = strip_exchange_prefix(symbol)
+    prod_filter = product.upper().strip() if product else ""
     rows = net_positions or []
     total_qty = 0
     weighted_val = 0.0
     total_side_rows_qty = 0
     for pos in rows:
-        if not isinstance(pos, dict):
+        if not _matches_position_row(pos, tsym, prod_filter):
             continue
-        if pos.get("tradingsymbol") == tsym:
-            qty = int(pos.get("quantity") or 0)
-            total_qty += qty
-            matches_side = (qty < 0) if side_norm == "SHORT" else (qty > 0)
-            if matches_side:
-                abs_q = abs(qty)
-                total_side_rows_qty += abs_q
-                weighted_val += abs_q * float(pos.get("average_price") or 0.0)
+        qty = int(pos.get("quantity") or 0)
+        total_qty += qty
+        matches_side = (qty < 0) if side_norm == "SHORT" else (qty > 0)
+        if matches_side:
+            abs_q = abs(qty)
+            total_side_rows_qty += abs_q
+            weighted_val += abs_q * float(pos.get("average_price") or 0.0)
     is_active = (total_qty < 0) if side_norm == "SHORT" else (total_qty > 0)
     if not is_active:
         return 0, 0.0
@@ -52,7 +64,12 @@ def compute_net_position_from_rows(
     return abs(total_qty), avg_px
 
 
-def get_broker_net_position(kite: Any, symbol: str, side: str = "SHORT") -> Tuple[int, float]:
+def get_broker_net_position(
+    kite: Any,
+    symbol: str,
+    side: str = "SHORT",
+    product: Optional[str] = None,
+) -> Tuple[int, float]:
     """
     Query net broker positions for `symbol` on the requested `side` ('SHORT' or 'LONG').
     Returns `(held_qty, avg_price)` where `held_qty > 0` when net on that side, else `(0, 0.0)`.
@@ -61,17 +78,25 @@ def get_broker_net_position(kite: Any, symbol: str, side: str = "SHORT") -> Tupl
     side_norm = _normalize_side(side)
     raw_book = kite.positions()
     net_positions = (raw_book.get("net") if isinstance(raw_book, dict) else None) or []
-    return compute_net_position_from_rows(net_positions, symbol, side=side_norm)
+    return compute_net_position_from_rows(net_positions, symbol, side=side_norm, product=product)
 
 
-def get_broker_net_short(kite: Any, symbol: str) -> Tuple[int, float]:
+def get_broker_net_short(
+    kite: Any,
+    symbol: str,
+    product: Optional[str] = None,
+) -> Tuple[int, float]:
     """Query net short broker position for `symbol`, returning `(short_qty, avg_price)`."""
-    return get_broker_net_position(kite, symbol, side="SHORT")
+    return get_broker_net_position(kite, symbol, side="SHORT", product=product)
 
 
-def get_broker_net_long(kite: Any, symbol: str) -> Tuple[int, float]:
+def get_broker_net_long(
+    kite: Any,
+    symbol: str,
+    product: Optional[str] = None,
+) -> Tuple[int, float]:
     """Query net long broker position for `symbol`, returning `(long_qty, avg_price)`."""
-    return get_broker_net_position(kite, symbol, side="LONG")
+    return get_broker_net_position(kite, symbol, side="LONG", product=product)
 
 
 def reconcile_pre_exit_position(
@@ -80,6 +105,7 @@ def reconcile_pre_exit_position(
     expected_qty: int,
     side: str = "SHORT",
     label: str = "",
+    product: Optional[str] = None,
 ) -> Tuple[bool, int]:
     """
     Verify live net position before submitting an exit order on `side` ('SHORT' or 'LONG').
@@ -92,6 +118,7 @@ def reconcile_pre_exit_position(
     if kite is None or not hasattr(kite, "positions"):
         return False, expected_qty
     tsym = strip_exchange_prefix(symbol)
+    prod_filter = product.upper().strip() if product else ""
     prefix = f"{label}: " if label else ""
     try:
         raw_book = kite.positions()
@@ -108,7 +135,7 @@ def reconcile_pre_exit_position(
             broker_qty = sum(
                 int(pos.get("quantity") or 0)
                 for pos in net_positions
-                if pos.get("tradingsymbol") == tsym
+                if _matches_position_row(pos, tsym, prod_filter)
             )
             already_flat = (broker_qty >= 0) if side_norm == "SHORT" else (broker_qty <= 0)
             if already_flat:
@@ -142,9 +169,10 @@ def reconcile_pre_exit_short(
     symbol: str,
     expected_qty: int,
     label: str = "",
+    product: Optional[str] = None,
 ) -> Tuple[bool, int]:
     """Verify live net short quantity before submitting a buy-to-cover exit order."""
-    return reconcile_pre_exit_position(kite, symbol, expected_qty, side="SHORT", label=label)
+    return reconcile_pre_exit_position(kite, symbol, expected_qty, side="SHORT", label=label, product=product)
 
 
 def reconcile_pre_exit_long(
@@ -152,6 +180,49 @@ def reconcile_pre_exit_long(
     symbol: str,
     expected_qty: int,
     label: str = "",
+    product: Optional[str] = None,
 ) -> Tuple[bool, int]:
     """Verify live net long quantity before submitting a sell-to-close exit order."""
-    return reconcile_pre_exit_position(kite, symbol, expected_qty, side="LONG", label=label)
+    return reconcile_pre_exit_position(kite, symbol, expected_qty, side="LONG", label=label, product=product)
+
+
+def apply_cumulative_fill(
+    prior_filled: int,
+    prior_avg_px: float,
+    order_total_filled: int,
+    order_avg_px: float,
+    already_recorded_qty: int = 0,
+    already_recorded_px: float = 0.0,
+    fallback_px: float = 0.0,
+    remaining_open_qty: Optional[int] = None,
+) -> Tuple[int, float, int]:
+    """Accumulate cumulative broker fill qty & weighted price across slice/retry cycles without backing out prior partial fills."""
+    prior_q = max(0, int(prior_filled))
+    rec_q = max(0, int(already_recorded_qty))
+    ord_q = max(0, int(order_total_filled))
+
+    eff_ord_px = float(order_avg_px) if order_avg_px > 0 else float(fallback_px or prior_avg_px or 0.0)
+    eff_rec_px = (
+        float(already_recorded_px)
+        if already_recorded_px > 0
+        else float(fallback_px or eff_ord_px or prior_avg_px or 0.0)
+    )
+
+    base_qty = max(0, prior_q - rec_q)
+    base_val = 0.0 if base_qty == 0 else max(0.0, prior_q * float(prior_avg_px) - rec_q * eff_rec_px)
+
+    if rec_q > 0 and ord_q <= rec_q:
+        return prior_q, float(prior_avg_px), 0
+
+    raw_delta = ord_q - rec_q
+    if remaining_open_qty is not None and raw_delta > max(0, int(remaining_open_qty)):
+        capped_add = max(0, int(remaining_open_qty))
+        new_tot = prior_q + capped_add
+        new_avg = ((prior_q * float(prior_avg_px)) + (capped_add * eff_ord_px)) / new_tot if new_tot > 0 else 0.0
+        return new_tot, round(new_avg, 4), capped_add
+
+    new_tot = base_qty + ord_q
+    if new_tot <= 0:
+        return 0, 0.0, max(0, -base_qty)
+    new_avg = (base_val + ord_q * eff_ord_px) / new_tot
+    return new_tot, round(new_avg, 4), new_tot - prior_q
