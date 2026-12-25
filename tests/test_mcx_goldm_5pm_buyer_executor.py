@@ -402,7 +402,7 @@ def test_reconcile_unresolved_order_entry_sets_tp_sl_and_prevents_double_buy(tmp
     assert om.sell_calls[0]["price"] == 2050.0
     assert om.cancelled == []
 
-    # 4. ENTRY resolving to REJECTED / 0-fill resets active leg to IDLE and cleans pending keys
+    # 4. ENTRY resolving to REJECTED / 0-fill resets active leg, clears oid & _retired_order_ids
     st_rej = Mcx5pmPositionState(
         mode="LIVE",
         status="ENTERING",
@@ -410,14 +410,17 @@ def test_reconcile_unresolved_order_entry_sets_tp_sl_and_prevents_double_buy(tmp
         entry_order_id="ENT_REJ",
         unresolved_order_id="ENT_REJ",
         unresolved_order_side="ENTRY",
-        extra={"_pending_tp_pct": 0.10, "_pending_sl_pct": 0.25},
+        extra={"_pending_tp_pct": 0.10, "_pending_sl_pct": 0.25, "_retired_order_ids": ["RET_E0"]},
     )
+    om.cleared.clear()
     ok_r, err_r = ex.reconcile_unresolved_order(st_rej)
     assert ok_r is True
     assert err_r == ""
     assert st_rej.status == "IDLE"
     assert st_rej.filled_qty == 0
     assert st_rej.unresolved_order_id == ""
+    assert set(om.cleared) == {"ENT_REJ", "RET_E0"}
+    assert "_retired_order_ids" not in st_rej.extra
     assert "_pending_tp_pct" not in st_rej.extra
     assert "_pending_sl_pct" not in st_rej.extra
 
@@ -510,6 +513,7 @@ def test_reconcile_unresolved_order_exit_and_tp_resting_paths(tmp_path: Path) ->
     assert st_tpp.exit_filled_qty == 1
     assert st_tpp.exit_price == 2200.0
     assert st_tpp.tp_order_id == ""
+    assert st_tpp.extra.get("_retired_order_ids") == ["TPP"]
     assert om_tpp.cleared == []
 
     # 5. TP_RESTING COMPLETE full fill -> flat, clears order IDs including TP oid
@@ -770,6 +774,9 @@ def test_unconfirmed_empty_oid_multislice_and_post_submit_exceptions(
             product: Optional[str] = None,
             tick_size: float = 0.05,
         ) -> Dict[str, Any]:
+            super().buy(
+                symbol, quantity, price, reason, order_type, buffer_pct, min_buffer_rs, product, tick_size
+            )
             err = RuntimeError("Read timed out")
             setattr(err, "unconfirmed_submit", True)
             raise err
@@ -785,8 +792,10 @@ def test_unconfirmed_empty_oid_multislice_and_post_submit_exceptions(
     ok_u, err_u = ex_ub.reconcile_unresolved_order(st_unc)
     assert ok_u is False
     assert "UNCONFIRMED_ENTRY" in err_u
+    assert len(om_ub.buy_calls) == 1
     dup_unc = ex_ub.enter_long(st_unc, _candidate(), lots=2, tp_pct=0.10, option_sl_pct=0.0, now_ist=now)
     assert dup_unc.ok is False
+    assert len(om_ub.buy_calls) == 1
 
     # 2. Multi-slice placed_order_ids on enter_long registers ALL slices ["E1", "E2"] under primary "E1"
     #    and preserves _pending_tp_pct/_pending_sl_pct until all slices resolve
@@ -891,7 +900,8 @@ def test_unconfirmed_empty_oid_multislice_and_post_submit_exceptions(
     assert st_us_after_partial.unresolved_order_id == ""  # NEVER aliases EXT1!
     assert st_us_after_partial.unresolved_order_side == "UNCONFIRMED_EXIT"
 
-    # 5. exit_long multi-slice placed_order_ids ["X1", "X2"] registers slices under primary "X1"
+    # 5. exit_long multi-slice placed_order_ids ["X1", "X2"] with exc.filled_quantity=1
+    #    defers fill decrement to reconcile_unresolved_order (no double-count / 0-price decrement)
     class MultiSliceSellErrOM(_StrictLiveOMBase):
         def sell(
             self,
@@ -907,6 +917,8 @@ def test_unconfirmed_empty_oid_multislice_and_post_submit_exceptions(
         ) -> Dict[str, Any]:
             err = RuntimeError("Exit slice 2 error")
             setattr(err, "placed_order_ids", ["X1", "X2"])
+            setattr(err, "filled_quantity", 1)
+            setattr(err, "average_price", 0.0)
             raise err
 
     om_msx = MultiSliceSellErrOM()
@@ -916,6 +928,8 @@ def test_unconfirmed_empty_oid_multislice_and_post_submit_exceptions(
     res_ex_err = Mcx5pmExecutor(om_msx, spec, store).exit_long(st_ex_err, bid_price=2050.0, reason="EMA_EXIT")
     assert res_ex_err.ok is False
     assert st_ex_err.status == "EXITING"
+    assert st_ex_err.filled_qty == 1  # deferred until reconcile_unresolved_order
+    assert st_ex_err.exit_filled_qty == 0
     assert st_ex_err.exit_order_id == "X1"
     assert st_ex_err.unresolved_order_id == "X1"
     assert st_ex_err.unresolved_order_side == "EXIT"
@@ -972,7 +986,7 @@ def test_unconfirmed_empty_oid_multislice_and_post_submit_exceptions(
     assert st_tp_err.tp_order_id == "TP_S1"
     assert om_mstp.registered_slices == [("TP_S1", ["TP_S1", "TP_S2"])]
 
-    # 7. Post-submit non-token exception in _await_order_terminal/state_store.save preserves submitted_oid
+    # 7. Post-submit non-token exception in _await_order_terminal preserves submitted_oid (entry & exit)
     class PostSubmitFailOM(_StrictLiveOMBase):
         def buy(
             self,
@@ -988,6 +1002,20 @@ def test_unconfirmed_empty_oid_multislice_and_post_submit_exceptions(
         ) -> Dict[str, Any]:
             return {"order_id": "POST_BUY1", "status": "SUBMITTED"}
 
+        def sell(
+            self,
+            symbol: str,
+            quantity: int,
+            price: float,
+            order_type: str = "LIMIT",
+            buffer_pct: float = 0.05,
+            min_buffer_rs: float = 0.0,
+            product: Optional[str] = None,
+            tick_size: float = 0.05,
+            rollback_on_slice_error: bool = True,
+        ) -> Dict[str, Any]:
+            return {"order_id": "POST_EX1", "status": "SUBMITTED"}
+
     ex_ps = Mcx5pmExecutor(PostSubmitFailOM(), spec, store)
 
     def _boom_await(order_res: Dict[str, Any], fallback_price: float) -> tuple[str, int, float]:
@@ -1001,6 +1029,14 @@ def test_unconfirmed_empty_oid_multislice_and_post_submit_exceptions(
     assert st_ps.unresolved_order_id == "POST_BUY1"
     assert st_ps.unresolved_order_side == "ENTRY"
     assert st_ps.status == "ENTERING"
+
+    st_ps_ex = Mcx5pmPositionState(mode="LIVE", status="OPEN", opt_tsym="MCX:GOLDM27JAN130000CE", filled_qty=2)
+    ps_ex_res = ex_ps.exit_long(st_ps_ex, bid_price=2050.0, reason="EMA_EXIT")
+    assert ps_ex_res.ok is False
+    assert st_ps_ex.exit_order_id == "POST_EX1"
+    assert st_ps_ex.unresolved_order_id == "POST_EX1"
+    assert st_ps_ex.unresolved_order_side == "EXIT"
+    assert st_ps_ex.status == "EXITING"
 
     # 8. Non-terminal broker response with empty order_id marks UNCONFIRMED_* rather than losing state
     class EmptyOidOM(_StrictLiveOMBase):
@@ -1045,3 +1081,39 @@ def test_unconfirmed_empty_oid_multislice_and_post_submit_exceptions(
     st_eo_tp = Mcx5pmPositionState(mode="LIVE", status="OPEN", opt_tsym="MCX:GOLDM27JAN130000CE", filled_qty=2, tp_price=2200.0)
     assert ex_eo.place_tp_order(st_eo_tp) is None
     assert st_eo_tp.unresolved_order_side == "UNCONFIRMED_TP"
+
+    # 9. state_store.save() raising after empty-oid non-terminal response preserves UNCONFIRMED_ENTRY / UNCONFIRMED_EXIT
+    class FailOnUnconfirmedStore(JsonStateStore):
+        def save(self, state_dict: Dict[str, Any]) -> bool:
+            if str(state_dict.get("unresolved_order_side", "")).startswith("UNCONFIRMED_"):
+                raise RuntimeError("Simulated disk failure")
+            return super().save(state_dict)
+
+    fail_store = FailOnUnconfirmedStore(tmp_path / "fail_state.json", enable_fallback=False)
+    ex_fail_save = Mcx5pmExecutor(EmptyOidOM(), spec, fail_store)
+    st_fs_ent = Mcx5pmPositionState(mode="LIVE")
+    with pytest.raises(RuntimeError, match="Simulated disk failure"):
+        ex_fail_save.enter_long(st_fs_ent, _candidate(), lots=2, tp_pct=0.10, option_sl_pct=0.0, now_ist=now)
+    assert st_fs_ent.status == "ENTERING"
+    assert st_fs_ent.unresolved_order_side == "UNCONFIRMED_ENTRY"
+
+    st_fs_ext = Mcx5pmPositionState(mode="LIVE", status="OPEN", opt_tsym="MCX:GOLDM27JAN130000CE", filled_qty=2)
+    with pytest.raises(RuntimeError, match="Simulated disk failure"):
+        ex_fail_save.exit_long(st_fs_ext, bid_price=2050.0, reason="EMA_EXIT")
+    assert st_fs_ext.status == "EXITING"
+    assert st_fs_ext.unresolved_order_side == "UNCONFIRMED_EXIT"
+
+    # 10. cancel_resting_tp_before_exit persists updated _retired_order_ids on disk before returning
+    class PartialCancelTpOM(_StrictLiveOMBase):
+        def get_order_status(self, order_id: str) -> Dict[str, Any]:
+            return {"order_id": order_id, "status": "CANCELLED", "filled_quantity": 1, "average_price": 2200.0}
+
+    st_pctp = Mcx5pmPositionState(
+        mode="LIVE", status="OPEN", opt_tsym="MCX:GOLDM27JAN130000CE", tp_order_id="TP_PART", filled_qty=2, tp_price=2200.0
+    )
+    flat_or_def, tp_q, _ = Mcx5pmExecutor(PartialCancelTpOM(), spec, store).cancel_resting_tp_before_exit(st_pctp, 2100.0)
+    assert flat_or_def is False
+    assert tp_q == 1
+    persisted_pctp = store.load()
+    assert persisted_pctp is not None
+    assert persisted_pctp.get("_retired_order_ids") == ["TP_PART"]
