@@ -30,7 +30,11 @@ from strategy.indicators import NIFTY_INDEX_TOKEN, compute_adx14, compute_mtf_rs
 from strategy.event_calendar import DEFAULT_EVENT_FILE, event_day_name
 from strategy.holidays import is_market_open
 from strategy.ledger import append_trade_ledger, observe_premium, record_exit_diagnostic
-from strategy.option_chain import get_active_orb_symbols, get_active_strangle_symbols
+from strategy.option_chain import (
+    get_active_nifty_180_buyer_symbols,
+    get_active_orb_symbols,
+    get_active_strangle_symbols,
+)
 from strategy.protocols import OrderExecutionPort, SessionRefresher, clear_order_slices, register_order_slices, set_order_lot_size
 from strategy.specs import (
     DEFAULT_EXIT_MIN_BUFFER_RS,
@@ -680,6 +684,7 @@ class OrbOptionSellerDesk:
         peer_syms = (
             get_active_strangle_symbols(self.state_file.parent, today_str=today_str)
             | get_active_orb_symbols(self.state_file.parent, today_str=today_str)
+            | get_active_nifty_180_buyer_symbols(self.state_file.parent, today_str=today_str)
         )
         symbol, strike, expiry, inst_lot_size = self.resolve_option_contract(
             instruments,
