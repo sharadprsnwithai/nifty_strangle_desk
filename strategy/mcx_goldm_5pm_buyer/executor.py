@@ -12,7 +12,13 @@ from strategy.broker_utils import reconcile_pre_exit_long
 from strategy.mcx_goldm_5pm_buyer.models import Mcx5pmPositionState
 from strategy.mcx_goldm_5pm_buyer.signals import IST, Mcx5pmCandidate, ceil_to_tick, floor_to_tick
 from strategy.mcx_spreads.specs import McxSpreadInstrumentSpec, compute_mcx_spread_leg_charges
-from strategy.protocols import OrderExecutionPort, PositionBook, clear_order_slices, set_order_lot_size
+from strategy.protocols import (
+    OrderExecutionPort,
+    PositionBook,
+    clear_order_slices,
+    register_order_slices,
+    set_order_lot_size,
+)
 from strategy.state_store import JsonStateStore
 
 logger = logging.getLogger("strategy.mcx_goldm_5pm_buyer.executor")
@@ -77,9 +83,21 @@ class Mcx5pmExecutor:
             self.accumulate_exit_fill(state, effective_filled, fill_price)
         return effective_filled
 
+    @staticmethod
+    def _record_retired_order_ids(state: Mcx5pmPositionState, *order_ids: str) -> None:
+        raw = state.extra.get("_retired_order_ids")
+        retired: List[str] = [str(x) for x in raw if x] if isinstance(raw, list) else []
+        for oid in order_ids:
+            if oid and oid not in retired:
+                retired.append(oid)
+        if retired:
+            state.extra["_retired_order_ids"] = retired
+
     def _clear_state_order_slices(self, state: Mcx5pmPositionState, *extra_order_ids: str) -> None:
+        raw_retired = state.extra.pop("_retired_order_ids", None)
+        retired = [str(x) for x in raw_retired if x] if isinstance(raw_retired, list) else []
         seen: List[str] = []
-        for oid in (state.entry_order_id, state.tp_order_id, state.exit_order_id, *extra_order_ids):
+        for oid in (state.entry_order_id, state.tp_order_id, state.exit_order_id, *retired, *extra_order_ids):
             if oid and oid not in seen:
                 seen.append(oid)
         if seen:
@@ -102,18 +120,19 @@ class Mcx5pmExecutor:
             eff_now = now_ist if now_ist is not None else datetime.now(IST)
             state.entry_time = eff_now.isoformat()
         state.entry_charges = self._compute_entry_charges(state.entry_price, state.filled_qty)
-        eff_tp_pct = tp_pct if tp_pct > 0 else float(state.extra.get("_pending_tp_pct", 0.0) or 0.0)
-        eff_sl_pct = option_sl_pct if option_sl_pct > 0 else float(state.extra.get("_pending_sl_pct", 0.0) or 0.0)
-        if state.tp_price <= 0.0 and eff_tp_pct > 0.0 and state.entry_price > 0.0:
-            state.tp_price = ceil_to_tick(state.entry_price * (1.0 + eff_tp_pct), self.spec.tick_size)
-        if state.sl_price <= 0.0 and eff_sl_pct > 0.0 and state.entry_price > 0.0:
-            state.sl_price = floor_to_tick(state.entry_price * (1.0 - eff_sl_pct), self.spec.tick_size)
-        self._clear_pending_entry_params(state)
+        if state.entry_price > 0.0:
+            eff_tp_pct = tp_pct if tp_pct > 0 else float(state.extra.get("_pending_tp_pct", 0.0) or 0.0)
+            eff_sl_pct = option_sl_pct if option_sl_pct > 0 else float(state.extra.get("_pending_sl_pct", 0.0) or 0.0)
+            if state.tp_price <= 0.0 and eff_tp_pct > 0.0:
+                state.tp_price = ceil_to_tick(state.entry_price * (1.0 + eff_tp_pct), self.spec.tick_size)
+            if state.sl_price <= 0.0 and eff_sl_pct > 0.0:
+                state.sl_price = floor_to_tick(state.entry_price * (1.0 - eff_sl_pct), self.spec.tick_size)
+            self._clear_pending_entry_params(state)
 
     def _handle_entry_exception(
         self,
         state: Mcx5pmPositionState,
-        oid: str,
+        submitted_oid: str,
         lots: int,
         tp_pct: float,
         option_sl_pct: float,
@@ -121,29 +140,57 @@ class Mcx5pmExecutor:
         exc: Exception,
     ) -> Mcx5pmExecutionResult:
         if is_token_error(exc):
-            raise exc
-        placed_ids = list(getattr(exc, "placed_order_ids", None) or ())
+            raise
+        placed_ids = [str(x) for x in (getattr(exc, "placed_order_ids", None) or ()) if x]
         unconfirmed = bool(getattr(exc, "unconfirmed_submit", False))
         exc_filled = int(getattr(exc, "filled_quantity", 0) or 0)
         exc_avg_px = float(getattr(exc, "average_price", 0.0) or 0.0)
         logger.warning("[MCX-5PM-EXEC] Entry buy failed for %s: %s", state.opt_tsym, exc)
 
-        if placed_ids or unconfirmed or exc_filled > 0:
-            tracked_oid = str(placed_ids[0]) if placed_ids else (oid or "UNCONFIRMED_ENTRY")
-            state.entry_order_id = tracked_oid
-            state.unresolved_order_id = tracked_oid
+        if submitted_oid or placed_ids:
+            primary = placed_ids[0] if placed_ids else submitted_oid
+            if len(placed_ids) > 1:
+                register_order_slices(self.order_manager, primary, placed_ids)
+                self._record_retired_order_ids(state, *placed_ids[1:])
+            state.entry_order_id = primary
+            state.unresolved_order_id = primary
             state.unresolved_order_side = "ENTRY"
             if exc_filled > 0:
                 state.filled_qty = max(state.filled_qty, exc_filled)
                 if exc_avg_px > 0.0:
                     state.entry_price = exc_avg_px
-                self._finalize_open_entry(state, tp_pct=tp_pct, option_sl_pct=option_sl_pct, now_ist=now_ist)
+                if len(placed_ids) <= 1:
+                    self._finalize_open_entry(state, tp_pct=tp_pct, option_sl_pct=option_sl_pct, now_ist=now_ist)
+                else:
+                    state.status = "OPEN"
+                    if not state.entry_time:
+                        state.entry_time = now_ist.isoformat()
             self.state_store.save(state.to_dict())
             return Mcx5pmExecutionResult(
                 False,
                 state.entry_price,
                 state.filled_qty,
-                tracked_oid,
+                primary,
+                error=str(exc),
+                partial_fill=(0 < state.filled_qty < lots),
+            )
+
+        if unconfirmed or exc_filled > 0:
+            state.unresolved_order_id = ""
+            state.unresolved_order_side = "UNCONFIRMED_ENTRY" if unconfirmed else ""
+            if exc_filled > 0:
+                state.filled_qty = max(state.filled_qty, exc_filled)
+                if exc_avg_px > 0.0:
+                    state.entry_price = exc_avg_px
+                self._finalize_open_entry(state, tp_pct=tp_pct, option_sl_pct=option_sl_pct, now_ist=now_ist)
+            if unconfirmed:
+                logger.critical("[MCX-5PM-EXEC] Unconfirmed ENTRY submit for %s; blocking duplicate entry.", state.opt_tsym)
+            self.state_store.save(state.to_dict())
+            return Mcx5pmExecutionResult(
+                False,
+                state.entry_price,
+                state.filled_qty,
+                "",
                 error=str(exc),
                 partial_fill=(0 < state.filled_qty < lots),
             )
@@ -151,35 +198,58 @@ class Mcx5pmExecutor:
         self._clear_pending_entry_params(state)
         state.reset_active_leg()
         self.state_store.save(state.to_dict())
-        return Mcx5pmExecutionResult(False, 0.0, 0, oid, error=str(exc))
+        return Mcx5pmExecutionResult(False, 0.0, 0, "", error=str(exc))
 
     def _handle_exit_exception(
         self,
         state: Mcx5pmPositionState,
-        exit_oid: str,
+        submitted_oid: str,
         reason: str,
         exc: Exception,
     ) -> Mcx5pmExecutionResult:
         if is_token_error(exc):
-            raise exc
-        placed_ids = list(getattr(exc, "placed_order_ids", None) or ())
+            raise
+        placed_ids = [str(x) for x in (getattr(exc, "placed_order_ids", None) or ()) if x]
         unconfirmed = bool(getattr(exc, "unconfirmed_submit", False))
+        exc_filled = int(getattr(exc, "filled_quantity", 0) or 0)
+        exc_avg_px = float(getattr(exc, "average_price", 0.0) or 0.0)
         logger.warning("[MCX-5PM-EXEC] Exit sell failed (%s, %s): %s", reason, state.opt_tsym, exc)
 
-        if placed_ids or unconfirmed:
-            tracked_oid = str(placed_ids[0]) if placed_ids else (exit_oid or "UNCONFIRMED_EXIT")
-            state.exit_order_id = tracked_oid
-            state.unresolved_order_id = tracked_oid
+        if exc_filled > 0:
+            self._apply_exit_fill(state, exc_filled, exc_avg_px or state.exit_price)
+
+        if submitted_oid or placed_ids:
+            primary = placed_ids[0] if placed_ids else submitted_oid
+            if len(placed_ids) > 1:
+                register_order_slices(self.order_manager, primary, placed_ids)
+                self._record_retired_order_ids(state, *placed_ids[1:])
+            if state.exit_order_id and state.exit_order_id != primary:
+                self._record_retired_order_ids(state, state.exit_order_id)
+            state.exit_order_id = primary
+            state.unresolved_order_id = primary
             state.unresolved_order_side = "EXIT"
             state.status = "EXITING"
             self.state_store.save(state.to_dict())
-            return Mcx5pmExecutionResult(False, state.exit_price, state.exit_filled_qty, tracked_oid, error=str(exc))
+            return Mcx5pmExecutionResult(False, state.exit_price, state.exit_filled_qty, primary, error=str(exc))
+
+        if unconfirmed:
+            state.unresolved_order_id = ""
+            state.unresolved_order_side = "UNCONFIRMED_EXIT"
+            state.status = "EXITING"
+            self.state_store.save(state.to_dict())
+            logger.critical("[MCX-5PM-EXEC] Unconfirmed EXIT submit for %s; blocking duplicate exit.", state.opt_tsym)
+            return Mcx5pmExecutionResult(False, state.exit_price, state.exit_filled_qty, "", error=str(exc))
+
+        if state.filled_qty == 0:
+            self._clear_state_order_slices(state)
+            self.state_store.save(state.to_dict())
+            return Mcx5pmExecutionResult(True, state.exit_price, state.exit_filled_qty, state.exit_order_id)
 
         state.status = "OPEN"
         state.unresolved_order_id = ""
         state.unresolved_order_side = ""
         self.state_store.save(state.to_dict())
-        return Mcx5pmExecutionResult(False, state.exit_price, state.exit_filled_qty, exit_oid, error=str(exc))
+        return Mcx5pmExecutionResult(False, state.exit_price, state.exit_filled_qty, "", error=str(exc))
 
     def _await_order_terminal(
         self,
@@ -227,7 +297,13 @@ class Mcx5pmExecutor:
 
     def place_tp_order(self, state: Mcx5pmPositionState) -> Optional[str]:
         """Place resting LIVE SELL LIMIT take-profit order at state.tp_price (buffer_pct=0)."""
-        if not self._is_live() or state.tp_price <= 0.0 or state.filled_qty <= 0 or state.tp_order_id:
+        if (
+            not self._is_live()
+            or state.tp_price <= 0.0
+            or state.filled_qty <= 0
+            or state.tp_order_id
+            or state.unresolved_order_side == "UNCONFIRMED_TP"
+        ):
             return state.tp_order_id or None
         set_order_lot_size(self.order_manager, 1)
         try:
@@ -242,22 +318,50 @@ class Mcx5pmExecutor:
                 rollback_on_slice_error=False,
             )
             tp_oid = str((res or {}).get("order_id", ""))
+            tp_status = str((res or {}).get("status", "")).upper()
+            if not tp_oid:
+                if tp_status not in _TERMINAL_STATUSES:
+                    state.unresolved_order_id = ""
+                    state.unresolved_order_side = "UNCONFIRMED_TP"
+                    self.state_store.save(state.to_dict())
+                    logger.critical(
+                        "[MCX-5PM-EXEC] Resting TP for %s returned non-terminal status (%s) with empty order_id.",
+                        state.opt_tsym,
+                        tp_status,
+                    )
+                return None
             state.tp_order_id = tp_oid
             self.state_store.save(state.to_dict())
-            return tp_oid or None
+            return tp_oid
         except Exception as exc:
             if is_token_error(exc):
                 raise
-            placed_ids = list(getattr(exc, "placed_order_ids", None) or ())
+            placed_ids = [str(x) for x in (getattr(exc, "placed_order_ids", None) or ()) if x]
+            unconfirmed = bool(getattr(exc, "unconfirmed_submit", False))
             if placed_ids:
-                state.tp_order_id = str(placed_ids[-1])
+                primary = placed_ids[0]
+                if len(placed_ids) > 1:
+                    register_order_slices(self.order_manager, primary, placed_ids)
+                    self._record_retired_order_ids(state, *placed_ids[1:])
+                state.tp_order_id = primary
                 self.state_store.save(state.to_dict())
-            logger.warning(
-                "[MCX-5PM-EXEC] Resting TP placement failed for %s @ %.2f (%s); will monitor via quotes.",
-                state.opt_tsym,
-                state.tp_price,
-                exc,
-            )
+            elif unconfirmed:
+                state.unresolved_order_id = ""
+                state.unresolved_order_side = "UNCONFIRMED_TP"
+                self.state_store.save(state.to_dict())
+                logger.critical(
+                    "[MCX-5PM-EXEC] Unconfirmed resting TP submit for %s @ %.2f (%s); blocking duplicate TP.",
+                    state.opt_tsym,
+                    state.tp_price,
+                    exc,
+                )
+            else:
+                logger.warning(
+                    "[MCX-5PM-EXEC] Resting TP placement failed for %s @ %.2f (%s); will monitor via quotes.",
+                    state.opt_tsym,
+                    state.tp_price,
+                    exc,
+                )
             return state.tp_order_id or None
 
     def reconcile_unresolved_order(
@@ -266,10 +370,13 @@ class Mcx5pmExecutor:
         tp_pct: float = 0.0,
         option_sl_pct: float = 0.0,
         now_ist: Optional[datetime] = None,
+        place_tp: bool = True,
     ) -> Tuple[bool, str]:
         """Reconcile any persisted in-flight order before submitting a new entry/exit order."""
         oid = state.unresolved_order_id
         side = state.unresolved_order_side
+        if side.startswith("UNCONFIRMED_") and not oid:
+            return False, f"Unconfirmed live submit ({side}) requires verification"
         if not oid:
             return True, ""
 
@@ -293,7 +400,7 @@ class Mcx5pmExecutor:
                 state.entry_price = avg_px
             if state.filled_qty > 0:
                 self._finalize_open_entry(state, tp_pct=tp_pct, option_sl_pct=option_sl_pct, now_ist=now_ist)
-                should_place_tp = self._is_live() and state.tp_price > 0.0 and not state.tp_order_id
+                should_place_tp = place_tp and self._is_live() and state.tp_price > 0.0 and not state.tp_order_id
             else:
                 self._clear_pending_entry_params(state)
                 state.reset_active_leg()
@@ -356,7 +463,7 @@ class Mcx5pmExecutor:
         state.extra["_pending_sl_pct"] = float(option_sl_pct)
         self.state_store.save(state.to_dict())
 
-        oid = ""
+        submitted_oid = ""
         try:
             res = self.order_manager.buy(
                 symbol=candidate.opt_tsym,
@@ -368,20 +475,38 @@ class Mcx5pmExecutor:
                 tick_size=self.spec.tick_size,
                 buffer_pct=entry_buffer_pct,
             )
-            oid = str((res or {}).get("order_id", ""))
-            state.entry_order_id = oid
-            state.unresolved_order_id = oid
-            state.unresolved_order_side = "ENTRY"
-            self.state_store.save(state.to_dict())
+            submitted_oid = str((res or {}).get("order_id", ""))
+            res_status = str((res or {}).get("status", "")).upper()
+            if not submitted_oid and res_status not in _TERMINAL_STATUSES:
+                state.unresolved_order_id = ""
+                state.unresolved_order_side = "UNCONFIRMED_ENTRY"
+                self.state_store.save(state.to_dict())
+                logger.critical(
+                    "[MCX-5PM-EXEC] Entry buy for %s returned non-terminal status (%s) with empty order_id.",
+                    candidate.opt_tsym,
+                    res_status,
+                )
+                return Mcx5pmExecutionResult(
+                    False,
+                    float((res or {}).get("average_price", 0.0) or 0.0),
+                    int((res or {}).get("filled_quantity", 0) or 0),
+                    "",
+                    error=f"Entry returned {res_status or 'NON_TERMINAL'} without order_id",
+                )
+            if submitted_oid:
+                state.entry_order_id = submitted_oid
+                state.unresolved_order_id = submitted_oid
+                state.unresolved_order_side = "ENTRY"
+                self.state_store.save(state.to_dict())
             status, filled, fill_px = self._await_order_terminal(res, candidate.opt_ask)
         except Exception as exc:
-            return self._handle_entry_exception(state, oid, lots, tp_pct, option_sl_pct, now_ist, exc)
+            return self._handle_entry_exception(state, submitted_oid, lots, tp_pct, option_sl_pct, now_ist, exc)
 
         if status not in _TERMINAL_STATUSES:
-            state.unresolved_order_id = oid
-            state.unresolved_order_side = "ENTRY"
+            state.unresolved_order_id = submitted_oid
+            state.unresolved_order_side = "ENTRY" if submitted_oid else "UNCONFIRMED_ENTRY"
             self.state_store.save(state.to_dict())
-            return Mcx5pmExecutionResult(False, fill_px, filled, oid, error=f"Entry unresolved ({status})")
+            return Mcx5pmExecutionResult(False, fill_px, filled, submitted_oid, error=f"Entry unresolved ({status})")
 
         state.unresolved_order_id = ""
         state.unresolved_order_side = ""
@@ -389,7 +514,7 @@ class Mcx5pmExecutor:
             self._clear_pending_entry_params(state)
             state.reset_active_leg()
             self.state_store.save(state.to_dict())
-            return Mcx5pmExecutionResult(False, fill_px, 0, oid, error=f"Entry {status} with 0 filled")
+            return Mcx5pmExecutionResult(False, fill_px, 0, submitted_oid, error=f"Entry {status} with 0 filled")
 
         state.filled_qty = filled
         state.entry_price = fill_px
@@ -401,7 +526,7 @@ class Mcx5pmExecutor:
             ok=True,
             fill_price=fill_px,
             filled_qty=filled,
-            order_id=oid,
+            order_id=submitted_oid,
             tp_order_id=tp_oid,
             partial_fill=(filled < lots),
         )
@@ -441,6 +566,8 @@ class Mcx5pmExecutor:
         self.state_store.save(state.to_dict())
         if state.filled_qty == 0:
             self._clear_state_order_slices(state, tp_oid)
+        else:
+            self._record_retired_order_ids(state, tp_oid)
         return state.filled_qty == 0, effective_filled, avg_px
 
     def exit_long(
@@ -451,7 +578,7 @@ class Mcx5pmExecutor:
         exit_buffer_pct: float = 0.02,
     ) -> Mcx5pmExecutionResult:
         """Exit remaining long option quantity after cancelling any resting TP order."""
-        resolved, err = self.reconcile_unresolved_order(state)
+        resolved, err = self.reconcile_unresolved_order(state, place_tp=False)
         if not resolved:
             return Mcx5pmExecutionResult(False, state.exit_price, state.exit_filled_qty, state.exit_order_id, error=err)
 
@@ -500,7 +627,7 @@ class Mcx5pmExecutor:
         state.status = "EXITING"
         self.state_store.save(state.to_dict())
         qty_to_sell = state.filled_qty
-        exit_oid = state.exit_order_id
+        submitted_oid = ""
         try:
             logger.info(
                 "[%s] Submitting exit SELL (%s): %s x %d @ %.2f",
@@ -520,21 +647,41 @@ class Mcx5pmExecutor:
                 buffer_pct=exit_buffer_pct,
                 rollback_on_slice_error=False,
             )
-            exit_oid = str((res or {}).get("order_id", ""))
-            state.exit_order_id = exit_oid
-            state.unresolved_order_id = exit_oid
-            state.unresolved_order_side = "EXIT"
-            self.state_store.save(state.to_dict())
+            submitted_oid = str((res or {}).get("order_id", ""))
+            res_status = str((res or {}).get("status", "")).upper()
+            if not submitted_oid and res_status not in _TERMINAL_STATUSES:
+                state.unresolved_order_id = ""
+                state.unresolved_order_side = "UNCONFIRMED_EXIT"
+                self.state_store.save(state.to_dict())
+                logger.critical(
+                    "[MCX-5PM-EXEC] Exit sell for %s returned non-terminal status (%s) with empty order_id.",
+                    state.opt_tsym,
+                    res_status,
+                )
+                return Mcx5pmExecutionResult(
+                    False,
+                    state.exit_price,
+                    state.exit_filled_qty,
+                    "",
+                    error=f"Exit returned {res_status or 'NON_TERMINAL'} without order_id",
+                )
+            if submitted_oid:
+                if state.exit_order_id and state.exit_order_id != submitted_oid:
+                    self._record_retired_order_ids(state, state.exit_order_id)
+                state.exit_order_id = submitted_oid
+                state.unresolved_order_id = submitted_oid
+                state.unresolved_order_side = "EXIT"
+                self.state_store.save(state.to_dict())
             status, filled, fill_px = self._await_order_terminal(res, bid_price)
         except Exception as exc:
-            return self._handle_exit_exception(state, exit_oid, reason, exc)
+            return self._handle_exit_exception(state, submitted_oid, reason, exc)
 
         if status not in _TERMINAL_STATUSES:
-            state.unresolved_order_id = exit_oid
-            state.unresolved_order_side = "EXIT"
+            state.unresolved_order_id = submitted_oid
+            state.unresolved_order_side = "EXIT" if submitted_oid else "UNCONFIRMED_EXIT"
             self.state_store.save(state.to_dict())
             return Mcx5pmExecutionResult(
-                False, state.exit_price, state.exit_filled_qty, exit_oid, error=f"Exit unresolved ({status})"
+                False, state.exit_price, state.exit_filled_qty, submitted_oid, error=f"Exit unresolved ({status})"
             )
 
         state.unresolved_order_id = ""
@@ -544,7 +691,7 @@ class Mcx5pmExecutor:
         if state.filled_qty == 0:
             self._clear_state_order_slices(state)
             self.state_store.save(state.to_dict())
-            return Mcx5pmExecutionResult(True, state.exit_price, state.exit_filled_qty, exit_oid)
+            return Mcx5pmExecutionResult(True, state.exit_price, state.exit_filled_qty, submitted_oid)
 
         state.status = "OPEN"
         self.state_store.save(state.to_dict())
@@ -552,6 +699,6 @@ class Mcx5pmExecutor:
             False,
             state.exit_price,
             state.exit_filled_qty,
-            exit_oid,
+            submitted_oid,
             error=f"Exit incomplete ({status}, remaining={state.filled_qty})",
         )
