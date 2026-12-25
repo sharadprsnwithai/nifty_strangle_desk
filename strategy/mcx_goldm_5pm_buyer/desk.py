@@ -384,18 +384,12 @@ class McxGoldm5pmBuyerDesk:
         )
         return {"action": "EXITED", "reason": reason, "opt_tsym": opt_tsym, "net_pnl": net_pnl, "costs": total_costs}
 
-    def _try_check_resting_tp(self, now_ist: datetime) -> Optional[Dict[str, Any]]:
-        if self.config.mode != "LIVE" or not self.state.tp_order_id:
-            return None
-        tp_oid = self.state.tp_order_id
-        try:
-            st = self.order_manager.get_order_status(tp_oid)
-        except Exception as exc:
-            if is_token_error(exc):
-                raise
-            logger.warning("%s Resting TP status poll failed (%s): %s", self._log_prefix(), tp_oid, exc)
-            return None
-
+    def _apply_resting_tp_status(
+        self,
+        tp_oid: str,
+        st: Dict[str, Any],
+        now_ist: datetime,
+    ) -> Optional[Dict[str, Any]]:
         status = str((st or {}).get("status", "")).upper()
         filled = int((st or {}).get("filled_quantity", 0) or 0)
         avg_px = float((st or {}).get("average_price", 0.0) or 0.0) or self.state.tp_price
@@ -421,6 +415,85 @@ class McxGoldm5pmBuyerDesk:
             self.state.tp_order_id = ""
             self.save_state()
         return None
+
+    def _try_check_resting_tp(self, now_ist: datetime) -> Optional[Dict[str, Any]]:
+        if self.config.mode != "LIVE" or not self.state.tp_order_id:
+            return None
+        tp_oid = self.state.tp_order_id
+        try:
+            st = self.order_manager.get_order_status(tp_oid)
+        except Exception as exc:
+            if is_token_error(exc):
+                raise
+            logger.warning("%s Resting TP status poll failed (%s): %s", self._log_prefix(), tp_oid, exc)
+            return None
+        return self._apply_resting_tp_status(tp_oid, st, now_ist)
+
+    def _check_empty_net_guard(self, label: str, opt_tsym: str) -> bool:
+        """Require 2 consecutive empty net-position lists before treating broker as flat."""
+        self._empty_reconcile_count += 1
+        if self._empty_reconcile_count < 2:
+            logger.warning(
+                "%s %s: Kite returned empty net list (%d/2); deferring state reset for %s.",
+                self._log_prefix(),
+                label,
+                self._empty_reconcile_count,
+                opt_tsym,
+            )
+            return False
+        self._empty_reconcile_count = 0
+        return True
+
+    def _resolve_flat_broker_with_resting_tp(
+        self,
+        now_ist: datetime,
+        prev_qty: int,
+        note: str,
+    ) -> Dict[str, Any]:
+        """Confirm resting TP is terminal/cancelled before resetting a flat broker position."""
+        opt_tsym = self.state.opt_tsym
+        prev_status = self.state.status
+        tp_oid_before = self.state.tp_order_id
+        tp_filled_during_cancel = 0
+
+        if self.config.mode == "LIVE" and tp_oid_before:
+            tp_done = self._try_check_resting_tp(now_ist)
+            if tp_done is not None:
+                return tp_done
+            if self.state.tp_order_id:
+                tp_oid_before = self.state.tp_order_id
+                try:
+                    _, tp_filled_during_cancel, _ = self.executor.cancel_resting_tp_before_exit(
+                        self.state, self.state.tp_price or self.state.entry_price
+                    )
+                except Exception as exc:
+                    if is_token_error(exc):
+                        raise
+                    err = f"Failed cancelling resting TP {tp_oid_before}: {exc}"
+                    logger.warning("%s %s", self._log_prefix(), err)
+                    self._alert_unresolved_once(tp_oid_before, "TP_RESTING", err)
+                    return {"action": "UNRESOLVED", "order_id": tp_oid_before, "side": "TP_RESTING", "error": err}
+                if (
+                    self.state.tp_order_id
+                    or self.state.unresolved_order_id
+                    or self.state.unresolved_order_side.startswith("UNCONFIRMED_")
+                ):
+                    oid = self.state.unresolved_order_id or self.state.tp_order_id
+                    side = self.state.unresolved_order_side or "TP_RESTING"
+                    msg = f"Resting TP {oid} still active/unresolved after cancel attempt"
+                    self._alert_unresolved_once(oid, side, msg)
+                    return {"action": "UNRESOLVED", "order_id": oid, "side": side, "error": msg}
+
+        extra_ids = (tp_oid_before,) if tp_oid_before else ()
+        if tp_filled_during_cancel > 0 and self.state.filled_qty == 0 and self.state.exit_filled_qty > 0:
+            return self._finalize_closed_trade("TP_TARGET", now_ist, extra_order_ids=extra_ids)
+        if prev_status == "EXITING" and self.state.exit_filled_qty > 0 and self.state.exit_price > 0.0:
+            return self._finalize_closed_trade("RECOVERED_EXIT", now_ist, extra_order_ids=extra_ids)
+        if self.state.exit_filled_qty > 0:
+            note = f"{note} (prior exit_filled_qty={self.state.exit_filled_qty})"
+        self._reset_and_clear_leg(*extra_ids)
+        self._notify(format_mcx_5pm_reconciled(opt_tsym, prev_qty, 0, note))
+        return {"action": "RECONCILED_FLAT", "opt_tsym": opt_tsym}
 
     def _read_positions_net(self) -> Optional[List[Dict[str, Any]]]:
         try:
@@ -454,25 +527,11 @@ class McxGoldm5pmBuyerDesk:
         bare = strip_exchange_prefix(opt_tsym).upper()
 
         if not net_rows:
-            self._empty_reconcile_count += 1
-            if self._empty_reconcile_count < 2:
-                logger.warning(
-                    "%s Reconciliation: Kite returned empty net list (%d/2); deferring state reset.",
-                    self._log_prefix(),
-                    self._empty_reconcile_count,
-                )
+            if not self._check_empty_net_guard("Reconciliation", opt_tsym):
                 return None
-            tp_done = self._try_check_resting_tp(now_ist)
-            if tp_done is not None:
-                self._empty_reconcile_count = 0
-                return tp_done
-            prev_qty = self.state.filled_qty
-            self._empty_reconcile_count = 0
-            self._reset_and_clear_leg()
-            self._notify(
-                format_mcx_5pm_reconciled(opt_tsym, prev_qty, 0, "broker flat across 2 consecutive polls; reset IDLE")
+            return self._resolve_flat_broker_with_resting_tp(
+                now_ist, self.state.filled_qty, "broker flat across 2 consecutive polls; reset IDLE"
             )
-            return {"action": "RECONCILED_FLAT", "opt_tsym": opt_tsym}
 
         self._empty_reconcile_count = 0
         broker_qty, _ = _sum_mcx_broker_long(net_rows, bare)
@@ -485,13 +544,40 @@ class McxGoldm5pmBuyerDesk:
             )
             return None
         if broker_qty == 0:
-            tp_done = self._try_check_resting_tp(now_ist)
+            return self._resolve_flat_broker_with_resting_tp(
+                now_ist, self.state.filled_qty, "broker net qty=0; reset IDLE"
+            )
+
+        if 0 < broker_qty < self.state.filled_qty and self.state.tp_order_id:
+            tp_oid = self.state.tp_order_id
+            try:
+                st = self.order_manager.get_order_status(tp_oid)
+            except Exception as exc:
+                if is_token_error(exc):
+                    raise
+                logger.warning(
+                    "%s Reconciliation: TP %s unreadable during qty drop (%d -> %d); deferring sync (%s).",
+                    self._log_prefix(),
+                    tp_oid,
+                    self.state.filled_qty,
+                    broker_qty,
+                    exc,
+                )
+                return None
+            tp_status = str((st or {}).get("status", "")).upper()
+            if tp_status not in ("COMPLETE", "CANCELLED", "REJECTED"):
+                logger.warning(
+                    "%s Reconciliation: deferring downward sync (%d -> %d) while resting TP %s is %s.",
+                    self._log_prefix(),
+                    self.state.filled_qty,
+                    broker_qty,
+                    tp_oid,
+                    tp_status or "PENDING",
+                )
+                return None
+            tp_done = self._apply_resting_tp_status(tp_oid, st, now_ist)
             if tp_done is not None:
                 return tp_done
-            prev_qty = self.state.filled_qty
-            self._reset_and_clear_leg()
-            self._notify(format_mcx_5pm_reconciled(opt_tsym, prev_qty, 0, "broker net qty=0; reset IDLE"))
-            return {"action": "RECONCILED_FLAT", "opt_tsym": opt_tsym}
 
         if broker_qty != self.state.filled_qty:
             prev_qty = self.state.filled_qty
@@ -564,6 +650,8 @@ class McxGoldm5pmBuyerDesk:
         prev_status = self.state.status
         opt_tsym = self.state.opt_tsym
         if self.config.mode != "LIVE" or not opt_tsym:
+            if prev_status == "EXITING" and self.state.exit_filled_qty > 0 and self.state.exit_price > 0.0:
+                return self._finalize_closed_trade("RECOVERED_EXIT", now_ist)
             logger.warning(
                 "%s Clearing stale %s state with 0 filled_qty for %s.",
                 self._log_prefix(),
@@ -586,36 +674,23 @@ class McxGoldm5pmBuyerDesk:
                 "error": f"Unable to read broker positions for stale {prev_status} recovery",
             }
         if not net_rows:
-            self._empty_reconcile_count += 1
-            if self._empty_reconcile_count < 2:
-                logger.warning(
-                    "%s Stale %s recovery: Kite returned empty net list (%d/2); deferring state reset.",
-                    self._log_prefix(),
-                    prev_status,
-                    self._empty_reconcile_count,
-                )
+            if not self._check_empty_net_guard(f"Stale {prev_status} recovery", opt_tsym):
                 return {
                     "action": "HOLD",
                     "opt_tsym": opt_tsym,
                     "reason": "Waiting for second empty positions poll before clearing stale state",
                 }
-            self._empty_reconcile_count = 0
-            tp_done = self._try_check_resting_tp(now_ist)
-            if tp_done is not None:
-                return tp_done
-            self._reset_and_clear_leg()
-            self._notify(
-                format_mcx_5pm_reconciled(
-                    opt_tsym, 0, 0, f"stale {prev_status} flat across 2 consecutive polls; reset IDLE"
-                )
+            return self._resolve_flat_broker_with_resting_tp(
+                now_ist, 0, f"stale {prev_status} flat across 2 consecutive polls; reset IDLE"
             )
-            return {"action": "RECONCILED_FLAT", "opt_tsym": opt_tsym}
 
         self._empty_reconcile_count = 0
         broker_qty, avg_px = _sum_mcx_broker_long(net_rows, strip_exchange_prefix(opt_tsym).upper())
         if broker_qty > 0:
             self.state.status = "OPEN"
             self.state.filled_qty = broker_qty
+            if prev_status == "ENTERING":
+                self.state.trades_today += 1
             self._hydrate_promoted_entry(avg_px, now_ist)
             self._last_reconcile_at = now_ist
             self.save_state()
@@ -630,19 +705,9 @@ class McxGoldm5pmBuyerDesk:
             logger.warning("%s %s (%s).", self._log_prefix(), msg, opt_tsym)
             return {"action": "UNRESOLVED", "opt_tsym": opt_tsym, "error": msg}
 
-        tp_done = self._try_check_resting_tp(now_ist)
-        if tp_done is not None:
-            return tp_done
-        prior_exit_note = (
-            f" (prior exit_filled_qty={self.state.exit_filled_qty})" if self.state.exit_filled_qty > 0 else ""
+        return self._resolve_flat_broker_with_resting_tp(
+            now_ist, 0, f"stale {prev_status} broker net qty=0; reset IDLE"
         )
-        self._reset_and_clear_leg()
-        self._notify(
-            format_mcx_5pm_reconciled(
-                opt_tsym, 0, 0, f"stale {prev_status} broker net qty=0{prior_exit_note}; reset IDLE"
-            )
-        )
-        return {"action": "RECONCILED_FLAT", "opt_tsym": opt_tsym}
 
     def _get_live_option_exit_price(self) -> Tuple[float, float]:
         quotes = self._call_kite("option exit quote", lambda: self.kite.quote([self.state.opt_tsym]))
@@ -675,13 +740,13 @@ class McxGoldm5pmBuyerDesk:
         return self._finalize_closed_trade(eff_reason, now_ist, exit_bar_dt=exit_bar_dt)
 
     def _monitor_open_position(self, now_ist: datetime, pair: Optional[McxContractPair]) -> Dict[str, Any]:
-        reconciled = self._reconcile_live_position(now_ist)
-        if reconciled is not None:
-            return reconciled
-
         tp_done = self._try_check_resting_tp(now_ist)
         if tp_done is not None:
             return tp_done
+
+        reconciled = self._reconcile_live_position(now_ist)
+        if reconciled is not None:
+            return reconciled
 
         exit_t = time.fromisoformat(self.config.exit_time_ist)
         carryover = bool(self.state.trade_date and now_ist.date().isoformat() > self.state.trade_date)
@@ -733,6 +798,7 @@ class McxGoldm5pmBuyerDesk:
         self,
         now_ist: datetime,
         pair: McxContractPair,
+        dry_run: bool = False,
     ) -> Tuple[Optional[Mcx5pmCandidate], Optional[Dict[str, Any]]]:
         completed = self._get_completed_bars(pair.fut_token, now_ist)
         inds = compute_dual_ema_ha_indicators(completed)
@@ -762,6 +828,12 @@ class McxGoldm5pmBuyerDesk:
         except Exception as exc:
             if is_token_error(exc):
                 raise
+            logger.warning(
+                "%s Futures LTP fetch failed (%s); falling back to bar close %.2f.",
+                self._log_prefix(),
+                exc,
+                curr_bar.close,
+            )
 
         opt_type = "CE" if direction == "BULL" else "PE"
         atm_strike = _round_strike(fut_ltp, self.spec.strike_step)
@@ -774,8 +846,9 @@ class McxGoldm5pmBuyerDesk:
 
         peer_syms = get_active_mcx_spread_symbols(Path(self.config.state_file).parent)
         if strip_exchange_prefix(opt_tsym).upper() in peer_syms:
-            self.state.last_signal_bar_dt = curr_bar.bar_close_dt.isoformat()
-            self.save_state()
+            if not dry_run:
+                self.state.last_signal_bar_dt = curr_bar.bar_close_dt.isoformat()
+                self.save_state()
             msg = f"Skipping {opt_tsym}: held concurrently by mcx-goldm-spread-desk"
             self._log_skip_gate(now_ist.date(), "PEER_COLLISION", msg, level=logging.WARNING)
             return None, {"action": "SKIPPED_PEER_COLLISION", "reason": msg, "opt_tsym": opt_tsym}
@@ -786,8 +859,9 @@ class McxGoldm5pmBuyerDesk:
             q, max_spread_pct=self.config.max_spread_pct, min_oi=self.config.min_oi
         )
         if not ok:
-            self.state.last_signal_bar_dt = curr_bar.bar_close_dt.isoformat()
-            self.save_state()
+            if not dry_run:
+                self.state.last_signal_bar_dt = curr_bar.bar_close_dt.isoformat()
+                self.save_state()
             self._log_skip_gate(now_ist.date(), "SKIPPED_LIQ", f"{opt_tsym} {liq_reason}", level=logging.WARNING)
             return None, {"action": "SKIPPED_LIQUIDITY", "reason": liq_reason, "opt_tsym": opt_tsym}
 
@@ -822,7 +896,7 @@ class McxGoldm5pmBuyerDesk:
         if self._last_entry_fail_at is not None and 0.0 <= (now_ist - self._last_entry_fail_at).total_seconds() < 60.0:
             return {"action": "IDLE", "reason": "Entry failure cooldown active"}
 
-        candidate, skip_result = self._resolve_entry_candidate(now_ist, pair)
+        candidate, skip_result = self._resolve_entry_candidate(now_ist, pair, dry_run=dry_run)
         if candidate is None:
             return skip_result or {"action": "IDLE", "reason": "No entry candidate"}
 
