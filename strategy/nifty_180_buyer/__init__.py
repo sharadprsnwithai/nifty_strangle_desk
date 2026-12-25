@@ -1,6 +1,7 @@
 """NIFTY 09:25-09:45 180 breakout option-buying desk package."""
 from __future__ import annotations
 
+from strategy.nifty_180_buyer.executor import ExecutionOutcome, Long180Executor
 from strategy.nifty_180_buyer.models import (
     Long180Position,
     Nifty180BuyerConfig,
@@ -28,6 +29,8 @@ __all__ = [
     "DEFAULT_LIVE_STATE_FILE",
     "DEFAULT_PAPER_STATE_FILE",
     "DESK_NAME",
+    "ExecutionOutcome",
+    "Long180Executor",
     "Long180Position",
     "Nifty180BuyerConfig",
     "Nifty180BuyerState",
