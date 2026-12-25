@@ -682,3 +682,91 @@ def format_hb_put_earnings_skip(
 def format_hb_put_error(err_msg: str) -> str:
     return f"🚨 <b>HB Put Seller Error</b>: {html.escape(err_msg)}"
 
+
+def format_nifty_180_entry(
+    mode: str,
+    opt_type: str,
+    symbol: str,
+    qty: int,
+    lots: int,
+    entry_price: float,
+    watch_price: float,
+    trigger_price: float,
+    sl_price: float,
+    tp_price: float,
+    expiry: Any,
+    exit_time_str: str,
+) -> str:
+    """Format a Telegram HTML notification for a NIFTY 180 long option entry."""
+    return (
+        f"🟢 <b>[NIFTY-180-{html.escape(mode)}] BUY {html.escape(opt_type)} ENTRY</b>\n"
+        f"• <b>BUY:</b> <code>{html.escape(symbol)}</code> x {qty} ({lots} lots) @ ₹{entry_price:,.2f}\n"
+        f"• <b>Watch → Trigger:</b> ₹{watch_price:,.2f} → ₹{trigger_price:,.2f}\n"
+        f"• <b>SL:</b> ₹{sl_price:,.2f} | <b>TP:</b> ₹{tp_price:,.2f}\n"
+        f"• <b>Expiry:</b> {html.escape(str(expiry))} | <b>Time Exit:</b> {html.escape(exit_time_str)} IST"
+    )
+
+
+def format_nifty_180_exit(
+    mode: str,
+    reason: str,
+    symbol: str,
+    qty: int,
+    entry_price: float,
+    exit_price: float,
+    net_pnl: float,
+    costs: float,
+) -> str:
+    """Format a Telegram HTML notification for a NIFTY 180 long option exit."""
+    emoji = "✅" if net_pnl >= 0 else "❌"
+    return (
+        f"{emoji} <b>[NIFTY-180-{html.escape(mode)}] EXIT ({html.escape(reason)})</b>\n"
+        f"• <b>SELL:</b> <code>{html.escape(symbol)}</code> x {qty}\n"
+        f"• <b>Entry:</b> ₹{entry_price:,.2f} → <b>Exit:</b> ₹{exit_price:,.2f}\n"
+        f"• <b>Costs:</b> ₹{costs:,.2f} | <b>Net P&amp;L:</b> ₹{net_pnl:+,.2f}"
+    )
+
+
+def format_nifty_180_partial(
+    mode: str,
+    side: str,
+    symbol: str,
+    filled_qty: int,
+    target_qty: int,
+) -> str:
+    """Format a partial fill alert for the NIFTY 180 buyer desk."""
+    return (
+        f"⚠️ <b>[NIFTY-180-{html.escape(mode)}] {html.escape(side)} PARTIAL</b>: "
+        f"<code>{html.escape(symbol)}</code> filled {filled_qty}/{target_qty}"
+    )
+
+
+def format_nifty_180_unresolved(
+    mode: str,
+    side: str,
+    symbol: str,
+    detail: str,
+) -> str:
+    """Format an unresolved order alert for the NIFTY 180 buyer desk."""
+    return (
+        f"⚠️ <b>[NIFTY-180-{html.escape(mode)}] UNRESOLVED {html.escape(side)}</b>: "
+        f"<code>{html.escape(symbol)}</code>\n{html.escape(detail)}"
+    )
+
+
+def format_nifty_180_already_flat(
+    symbol: str,
+    reason: str,
+    est_pnl: float,
+) -> str:
+    """Format an already-flat broker reconciliation notice for the NIFTY 180 buyer desk."""
+    return (
+        f"ℹ️ <b>[NIFTY-180] ALREADY FLAT ({html.escape(reason)})</b>\n"
+        f"<code>{html.escape(symbol)}</code> had 0 long qty at broker. Est P&amp;L: ₹{est_pnl:+,.2f}"
+    )
+
+
+def format_nifty_180_error(detail: str) -> str:
+    """Format a runtime error alert for the NIFTY 180 buyer desk."""
+    return f"🚨 <b>[NIFTY-180] Desk Error</b>: {html.escape(detail)}"
+
