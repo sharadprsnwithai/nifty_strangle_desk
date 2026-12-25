@@ -126,9 +126,15 @@ services:
     environment:
       - TZ=Asia/Kolkata
       - PYTHONUNBUFFERED=1
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs
+      - ./.env:/app/.env
     command:
       - "--paper"
       - "--lots"

@@ -901,3 +901,77 @@ def test_desk_token_exception_propagates_and_notifier_error_isolated(tmp_path: P
     desk._instruments_cache_date = None
     with pytest.raises(TokenException):
         desk.step()
+
+
+def test_desk_dry_run_is_strictly_read_only_on_non_idle_and_prior_day_states(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 24, 16, 30, 5, tzinfo=IST)]
+    instruments = _make_instruments(date(2027, 2, 5), date(2027, 1, 25))
+    bars = _make_uptrend_bars(datetime(2026, 12, 24, 16, 30, tzinfo=IST))
+    kite = FakeKite(instruments, bars)
+
+    # 1. Non-IDLE + unresolved prior-day state -> returns DRY_RUN_SKIPPED, no recovery/exit/save
+    non_idle_file = tmp_path / "non_idle.json"
+    non_idle_payload: Dict[str, Any] = {
+        "symbol": "GOLDM",
+        "contract_multiplier": 10,
+        "mode": "PAPER",
+        "status": "OPEN",
+        "trade_date": "2026-12-23",
+        "trades_today": 1,
+        "direction": "BULL",
+        "opt_type": "CE",
+        "opt_tsym": "MCX:GOLDM27JAN130000CE",
+        "entry_order_id": "ENT1",
+        "unresolved_order_id": "TP1",
+        "unresolved_order_side": "TP_RESTING",
+        "filled_qty": 2,
+        "entry_price": 2000.0,
+        "tp_price": 2200.0,
+    }
+    JsonStateStore(non_idle_file, enable_fallback=False).save(non_idle_payload)
+    before_bytes = non_idle_file.read_bytes()
+    om1 = LiveFakeOM(kite=kite)
+    desk1 = McxGoldm5pmBuyerDesk(
+        kite=kite,
+        order_manager=om1,
+        config=Mcx5pmBuyerConfig(mode="PAPER", lots=2, state_file=str(non_idle_file)),
+        now_fn=lambda: clock[0],
+        ledger_path=tmp_path / "ledger1.csv",
+    )
+    res1 = desk1.step(dry_run=True)
+    assert res1["action"] == "DRY_RUN_SKIPPED"
+    assert res1["opt_tsym"] == "MCX:GOLDM27JAN130000CE"
+    assert non_idle_file.read_bytes() == before_bytes
+    assert desk1.state.status == "OPEN"
+    assert desk1.state.unresolved_order_id == "TP1"
+    assert om1.cancel_calls == []
+
+    # 2. Prior-day IDLE state (with prior-day trades_today=2) -> evaluates signal read-only without reset_day or save_state
+    prior_idle_file = tmp_path / "prior_idle.json"
+    prior_idle_payload: Dict[str, Any] = {
+        "symbol": "GOLDM",
+        "contract_multiplier": 10,
+        "mode": "PAPER",
+        "status": "IDLE",
+        "trade_date": "2026-12-23",
+        "trades_today": 2,
+        "closed_trades": [{"trade_date": "2026-12-23", "net_pnl": 500.0}],
+    }
+    JsonStateStore(prior_idle_file, enable_fallback=False).save(prior_idle_payload)
+    before_idle_bytes = prior_idle_file.read_bytes()
+    om2 = OrderManager(mode="PAPER", product="NRML", slice_state_file=tmp_path / "slices2.json")
+    desk2 = McxGoldm5pmBuyerDesk(
+        kite=kite,
+        order_manager=om2,
+        config=Mcx5pmBuyerConfig(mode="PAPER", lots=2, max_trades_per_day=2, state_file=str(prior_idle_file)),
+        now_fn=lambda: clock[0],
+        ledger_path=tmp_path / "ledger2.csv",
+    )
+    res2 = desk2.step(dry_run=True)
+    assert res2["action"] == "DRY_RUN_SIGNAL"
+    assert prior_idle_file.read_bytes() == before_idle_bytes
+    assert desk2.state.trade_date == "2026-12-23"
+    assert desk2.state.trades_today == 2
+    assert len(desk2.state.closed_trades) == 1
+    assert desk2.state.last_signal_bar_dt == ""
+    assert desk2.state.status == "IDLE"

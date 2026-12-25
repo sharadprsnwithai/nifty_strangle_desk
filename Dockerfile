@@ -73,3 +73,4 @@ CMD ["--paper", "--max-positions", "12", "--lots", "1", "--otm-pct", "0.05", "--
 
 FROM runtime AS mcx-goldm-5pm-buyer
 ENTRYPOINT ["python", "scripts/run_mcx_goldm_5pm_buyer_desk.py"]
+CMD ["--paper", "--lots", "2", "--tp-pct", "0.10", "--max-trades", "2", "--entry-start", "16:30", "--entry-end", "21:30", "--exit-time", "23:00", "--poll", "5", "--state-file", "/app/data/mcx_goldm_5pm_buyer_state.json"]

@@ -888,8 +888,11 @@ class McxGoldm5pmBuyerDesk:
             self._log_skip_gate(now_ist.date(), "NO_EXPIRY", msg)
             return {"action": "IDLE", "reason": msg}
 
-        if self.state.trades_today >= self.config.max_trades_per_day:
-            msg = f"Daily cap reached ({self.state.trades_today}/{self.config.max_trades_per_day})"
+        effective_trades = (
+            0 if (dry_run and self.state.trade_date != now_ist.date().isoformat()) else self.state.trades_today
+        )
+        if effective_trades >= self.config.max_trades_per_day:
+            msg = f"Daily cap reached ({effective_trades}/{self.config.max_trades_per_day})"
             self._log_skip_gate(now_ist.date(), "MAX_TRADES", msg)
             return {"action": "IDLE", "reason": msg}
 
@@ -964,6 +967,23 @@ class McxGoldm5pmBuyerDesk:
         is_open, session_reason = is_mcx_session_open(now_ist, ignore_holidays=self.config.ignore_holidays)
         if not is_open:
             return {"action": "SESSION_CLOSED", "reason": session_reason}
+
+        if dry_run:
+            if self.state.status != "IDLE":
+                return {
+                    "action": "DRY_RUN_SKIPPED",
+                    "reason": f"Non-IDLE state ({self.state.status})",
+                    "opt_tsym": self.state.opt_tsym,
+                }
+            instruments = self._get_mcx_instruments(now_ist.date())
+            pair = resolve_goldm_contracts(
+                instruments,
+                self.spec.name,
+                today=now_ist.date(),
+                dte_min=self.config.dte_min,
+                dte_max=self.config.dte_max,
+            )
+            return self._evaluate_entry(now_ist, pair, dry_run=True)
 
         today_str = now_ist.date().isoformat()
         if self.state.trade_date != today_str and self.state.status == "IDLE":

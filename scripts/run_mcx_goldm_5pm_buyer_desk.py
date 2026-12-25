@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import time as dt_time
 import logging
 import os
 from pathlib import Path
@@ -101,21 +102,49 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(args: Optional[Sequence[str]] = None) -> int:
-    """CLI entrypoint for the MCX GOLDM 5 PM option buying desk."""
-    parser = build_parser()
-    parsed = parser.parse_args(args)
+def _validate_args(parser: argparse.ArgumentParser, parsed: argparse.Namespace) -> None:
+    """Validate CLI flag bounds and HH:MM timestamps before starting desk services."""
     if parsed.lots < 1:
         parser.error("--lots must be at least 1")
     if parsed.poll < 1:
         parser.error("--poll must be at least 1")
     if parsed.max_trades < 1:
         parser.error("--max-trades must be at least 1")
+    if parsed.tp_pct < 0.0:
+        parser.error("--tp-pct must be >= 0.0")
+    if not (0.0 <= parsed.option_sl_pct < 1.0):
+        parser.error("--option-sl-pct must be in [0.0, 1.0)")
+    if parsed.dte_min < 0:
+        parser.error("--dte-min must be >= 0")
+    if parsed.dte_max < parsed.dte_min:
+        parser.error("--dte-max must be >= --dte-min")
+    if parsed.max_spread_pct < 0.0:
+        parser.error("--max-spread-pct must be >= 0.0")
+    if parsed.min_oi < 0:
+        parser.error("--min-oi must be >= 0")
+    if parsed.reconcile_sec < 1:
+        parser.error("--reconcile-sec must be at least 1")
+    for flag, val in (
+        ("--entry-start", parsed.entry_start),
+        ("--entry-end", parsed.entry_end),
+        ("--exit-time", parsed.exit_time),
+    ):
+        try:
+            dt_time.fromisoformat(val)
+        except ValueError:
+            parser.error(f"{flag} must be a valid IST HH:MM time (got {val!r})")
+
+
+def main(args: Optional[Sequence[str]] = None) -> int:
+    """CLI entrypoint for the MCX GOLDM 5 PM option buying desk."""
+    parser = build_parser()
+    parsed = parser.parse_args(args)
+    _validate_args(parser, parsed)
 
     setup_logging(log_dir=parsed.log_dir, log_level=parsed.log_level, log_filename="mcx_goldm_5pm_buyer_desk.log")
     mode = "LIVE" if parsed.live else "PAPER"
-    if parsed.once and mode == "LIVE":
-        logger.error("Refusing --once with --live: open MCX options would remain unmonitored.")
+    if (parsed.once or parsed.dry_run) and mode == "LIVE":
+        logger.error("Refusing --once/--dry-run with --live: open MCX options require live monitoring or --paper.")
         return 2
 
     cfg = load_config()
@@ -126,9 +155,10 @@ def main(args: Optional[Sequence[str]] = None) -> int:
         else None
     )
     state_dir = Path(parsed.state_file).parent if parsed.state_file else Path("data")
+    om_mode = "PAPER" if parsed.dry_run else mode
     om = OrderManager(
-        mode=mode,
-        kite=kite if mode == "LIVE" else None,
+        mode=om_mode,
+        kite=kite if om_mode == "LIVE" else None,
         product="NRML",
         slice_state_file=state_dir / "mcx_goldm_5pm_buyer_sliced_orders.json",
     )
@@ -160,7 +190,7 @@ def main(args: Optional[Sequence[str]] = None) -> int:
         session_refresher=ensure_kite_session,
     )
 
-    if not Path(desk_cfg.state_file).exists():
+    if not parsed.dry_run and not Path(desk_cfg.state_file).exists():
         desk.save_state()
 
     if parsed.dry_run or parsed.once:
