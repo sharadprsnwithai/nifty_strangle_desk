@@ -17,14 +17,17 @@ def test_config_defaults_and_lossless_roundtrip() -> None:
     assert cfg.exit_time_ist == "23:00"
     assert cfg.max_spread_pct == 0.04
     assert cfg.poll_interval_sec == 5
+    assert cfg.idle_poll_interval_sec == 60
     assert cfg.reconcile_interval_sec == 60
     assert cfg.state_file == "data/mcx_goldm_5pm_buyer_state.json"
 
     raw = cfg.to_dict()
     raw["future_flag"] = "keep-me"
     raw["lots"] = 3
+    raw["idle_poll_interval_sec"] = 45
     restored = Mcx5pmBuyerConfig.from_dict(raw)
     assert restored.lots == 3
+    assert restored.idle_poll_interval_sec == 45
     assert restored.to_dict()["future_flag"] == "keep-me"
 
 
@@ -57,12 +60,16 @@ def test_state_roundtrip_reset_active_leg_and_reset_day() -> None:
         "entry_charges": 115.5,
         "realized_net_pnl_today": 1500.0,
         "closed_trades": [{"opt_tsym": "MCX:GOLDM27JAN129500PE", "net_pnl": 1500.0}],
+        "_exit_retries": 2,
+        "_unconfirmed_extra_slice": "UNCONFIRMED_ENTRY",
         "custom_extra": {"note": "preserve"},
     }
     state = Mcx5pmPositionState.from_dict(raw)
     assert state.status == "OPEN"
     assert state.tp_order_id == "TP1"
-    assert state.to_dict()["custom_extra"] == {"note": "preserve"}
+    serialized = state.to_dict()
+    assert serialized["custom_extra"] == {"note": "preserve"}
+    assert serialized["closed_trades"] is not state.closed_trades
 
     state.reset_active_leg()
     assert state.status == "IDLE"
@@ -73,6 +80,9 @@ def test_state_roundtrip_reset_active_leg_and_reset_day() -> None:
     assert state.realized_net_pnl_today == 1500.0
     assert len(state.closed_trades) == 1
     assert state.last_signal_bar_dt == "2026-12-25T16:30:00+05:30"
+    assert "_exit_retries" not in state.extra
+    assert "_unconfirmed_extra_slice" not in state.extra
+    assert state.extra["custom_extra"] == {"note": "preserve"}
 
     state.reset_day("2026-12-26")
     assert state.trade_date == "2026-12-26"

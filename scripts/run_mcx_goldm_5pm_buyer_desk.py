@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from datetime import time as dt_time
+from datetime import datetime, time as dt_time
 import logging
 import os
 from pathlib import Path
@@ -21,6 +21,7 @@ from notifications.telegram import TelegramNotifier
 from strategy.logger import setup_logging
 from strategy.mcx_goldm_5pm_buyer.desk import McxGoldm5pmBuyerDesk
 from strategy.mcx_goldm_5pm_buyer.models import Mcx5pmBuyerConfig
+from strategy.mcx_goldm_5pm_buyer.signals import IST, normalize_ist_dt
 from strategy.order_manager import OrderManager
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -47,17 +48,40 @@ def _log_step(mode: str, res: Dict[str, Any]) -> None:
         logger.info("Step [%s]: %s", mode, res)
 
 
+def _is_outside_entry_window(desk: Any, res: Optional[Dict[str, Any]]) -> bool:
+    action = str((res or {}).get("action", "")).upper()
+    if action not in ("SESSION_CLOSED", "IDLE"):
+        return False
+    cfg = getattr(desk, "config", None)
+    start_raw = getattr(cfg, "entry_start_ist", None)
+    end_raw = getattr(cfg, "entry_end_ist", None)
+    if isinstance(start_raw, str) and isinstance(end_raw, str):
+        try:
+            start_t = dt_time.fromisoformat(start_raw)
+            end_t = dt_time.fromisoformat(end_raw)
+            now_fn = getattr(desk, "now_fn", None)
+            raw_now = now_fn() if callable(now_fn) else datetime.now(IST)
+            now_ist = normalize_ist_dt(raw_now) or datetime.now(IST)
+            return not (start_t <= now_ist.time() <= end_t)
+        except ValueError:
+            pass
+    reason = str((res or {}).get("reason", "")).lower()
+    return action == "SESSION_CLOSED" or "outside entry window" in reason
+
+
 def run_loop(
     desk: Any,
     mode: str,
     poll_seconds: int,
     sleep_fn: Callable[[float], Any] = time_mod.sleep,
     max_steps: Optional[int] = None,
+    idle_poll_seconds: Optional[int] = None,
 ) -> None:
-    """Run the 5s polling loop isolating transient step exceptions."""
+    """Run the two-speed polling loop isolating transient step exceptions."""
     steps = 0
     while max_steps is None or steps < max_steps:
         steps += 1
+        res: Optional[Dict[str, Any]] = None
         try:
             res = desk.step()
             _log_step(mode, res)
@@ -66,7 +90,12 @@ def run_loop(
         except Exception as exc:
             logger.exception("Unhandled error in MCX 5 PM Buyer desk loop [%s]: %s", mode, exc)
         if max_steps is None or steps < max_steps:
-            sleep_fn(poll_seconds)
+            use_idle = (
+                idle_poll_seconds is not None
+                and idle_poll_seconds > 0
+                and _is_outside_entry_window(desk, res)
+            )
+            sleep_fn(idle_poll_seconds if (use_idle and idle_poll_seconds is not None) else poll_seconds)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -90,6 +119,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-oi", type=int, default=0, help="Minimum option open interest (default: 0)")
     parser.add_argument("--poll", type=int, default=5, help="Poll interval seconds (default: 5)")
     parser.add_argument(
+        "--idle-poll",
+        type=int,
+        default=60,
+        help="Idle poll interval seconds outside entry window when closed/IDLE (default: 60)",
+    )
+    parser.add_argument(
         "--reconcile-sec", type=int, default=60, help="LIVE broker reconcile interval seconds (default: 60)"
     )
     parser.add_argument("--once", action="store_true", help="Run one desk step and exit (PAPER only)")
@@ -108,6 +143,8 @@ def _validate_args(parser: argparse.ArgumentParser, parsed: argparse.Namespace) 
         parser.error("--lots must be at least 1")
     if parsed.poll < 1:
         parser.error("--poll must be at least 1")
+    if parsed.idle_poll < 1:
+        parser.error("--idle-poll must be at least 1")
     if parsed.max_trades < 1:
         parser.error("--max-trades must be at least 1")
     if parsed.tp_pct < 0.0:
@@ -178,6 +215,7 @@ def main(args: Optional[Sequence[str]] = None) -> int:
         max_spread_pct=parsed.max_spread_pct,
         min_oi=parsed.min_oi,
         poll_interval_sec=parsed.poll,
+        idle_poll_interval_sec=parsed.idle_poll,
         reconcile_interval_sec=parsed.reconcile_sec,
         ignore_holidays=parsed.ignore_holidays,
         state_file=parsed.state_file,
@@ -210,7 +248,7 @@ def main(args: Optional[Sequence[str]] = None) -> int:
         parsed.poll,
     )
     try:
-        run_loop(desk=desk, mode=mode, poll_seconds=parsed.poll)
+        run_loop(desk=desk, mode=mode, poll_seconds=parsed.poll, idle_poll_seconds=parsed.idle_poll)
     except KeyboardInterrupt:
         logger.info("Shutdown requested; state saved at %s", desk_cfg.state_file)
     return 0

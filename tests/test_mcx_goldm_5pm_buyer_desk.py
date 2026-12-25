@@ -555,7 +555,7 @@ def test_desk_stale_live_entering_crash_recovery_promotes_and_guards_empty(tmp_p
     assert desk.state.status == "ENTERING"
     assert res_e1["action"] == "HOLD"
 
-    # 2. If broker shows open net qty=2 on poll 2, promote to OPEN, increment trades_today & hydrate prices
+    # 2. If broker shows open net qty=2 on poll 2, promote to OPEN, increment trades_today, hydrate prices & place resting TP
     kite.net_positions = [{"exchange": "MCX", "tradingsymbol": "GOLDM27JAN130000CE", "quantity": 2, "average_price": 2000.0}]
     res_p = desk.step()
     assert res_p["action"] == "HOLD"
@@ -564,11 +564,13 @@ def test_desk_stale_live_entering_crash_recovery_promotes_and_guards_empty(tmp_p
     assert desk.state.trades_today == 1
     assert desk.state.entry_price == 2000.0
     assert desk.state.tp_price == 2200.0
+    assert desk.state.tp_order_id == "TP_NEW_1"
     assert any("RECONCILED" in m for m in notifier.messages)
 
     # 3. Stale EXITING with 2 consecutive empty broker polls resets to IDLE and clears order IDs
     desk.state.status = "EXITING"
     desk.state.filled_qty = 0
+    desk.state.tp_order_id = ""
     desk.state.exit_order_id = "EXIT_STALE"
     desk.state.opt_tsym = "MCX:GOLDM27JAN130000CE"
     desk.save_state()
@@ -975,3 +977,294 @@ def test_desk_dry_run_is_strictly_read_only_on_non_idle_and_prior_day_states(tmp
     assert len(desk2.state.closed_trades) == 1
     assert desk2.state.last_signal_bar_dt == ""
     assert desk2.state.status == "IDLE"
+
+
+def test_desk_unconfirmed_tp_does_not_block_monitoring_and_eod(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 24, 17, 5, 0, tzinfo=IST)]
+    instruments = _make_instruments(date(2027, 2, 5), date(2027, 1, 25))
+    bars = _make_uptrend_bars(datetime(2026, 12, 24, 17, 0, tzinfo=IST))
+
+    class OrdersKite(FakeKite):
+        def __init__(self) -> None:
+            super().__init__(instruments, bars)
+            self.order_rows: List[Dict[str, Any]] = []
+
+        def orders(self) -> List[Dict[str, Any]]:
+            return list(self.order_rows)
+
+    class ExitLiveOM(LiveFakeOM):
+        def sell(self, symbol: str, quantity: int, price: float, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+            self.sell_calls.append({"symbol": symbol, "quantity": quantity, "price": price, **kwargs})
+            return {"order_id": f"EX_{len(self.sell_calls)}", "status": "COMPLETE", "filled_quantity": quantity, "average_price": price}
+
+    kite = OrdersKite()
+    kite.net_positions = [{"exchange": "MCX", "tradingsymbol": "GOLDM27JAN130000CE", "quantity": 2, "average_price": 2000.0}]
+    om = ExitLiveOM(kite=kite)
+    state_file = tmp_path / "state.json"
+
+    def _open_unconfirmed_tp_payload() -> Dict[str, Any]:
+        return {
+            "symbol": "GOLDM",
+            "contract_multiplier": 10,
+            "mode": "LIVE",
+            "status": "OPEN",
+            "trade_date": "2026-12-24",
+            "trades_today": 1,
+            "direction": "BULL",
+            "opt_type": "CE",
+            "opt_tsym": "MCX:GOLDM27JAN130000CE",
+            "entry_order_id": "ENT1",
+            "tp_order_id": "",
+            "unresolved_order_id": "",
+            "unresolved_order_side": "UNCONFIRMED_TP",
+            "filled_qty": 2,
+            "entry_price": 2000.0,
+            "tp_price": 2200.0,
+            "sl_price": 1600.0,
+            "entry_charges": 115.0,
+        }
+
+    # 1. Quote-fallback TP_TARGET fires while UNCONFIRMED_TP is set
+    JsonStateStore(state_file, enable_fallback=False).save(_open_unconfirmed_tp_payload())
+    kite.opt_quotes["MCX:GOLDM27JAN130000CE"]["depth"]["buy"][0]["price"] = 2210.0
+    kite.opt_quotes["MCX:GOLDM27JAN130000CE"]["last_price"] = 2210.0
+    desk_tp = McxGoldm5pmBuyerDesk(
+        kite=kite, order_manager=om, config=Mcx5pmBuyerConfig(mode="LIVE", lots=2, option_sl_pct=0.20, state_file=str(state_file)),
+        now_fn=lambda: clock[0], ledger_path=tmp_path / "ledger.csv"
+    )
+    res_tp = desk_tp.step()
+    assert res_tp["action"] == "EXITED"
+    assert res_tp["reason"] == "TP_TARGET"
+
+    # 2. Mandatory 23:00 EOD exit fires with MARKET while UNCONFIRMED_TP is set
+    om.sell_calls.clear()
+    JsonStateStore(state_file, enable_fallback=False).save(_open_unconfirmed_tp_payload())
+    clock[0] = datetime(2026, 12, 24, 23, 0, 5, tzinfo=IST)
+    kite.opt_quotes["MCX:GOLDM27JAN130000CE"]["depth"]["buy"][0]["price"] = 2050.0
+    kite.opt_quotes["MCX:GOLDM27JAN130000CE"]["last_price"] = 2050.0
+    desk_eod = McxGoldm5pmBuyerDesk(
+        kite=kite, order_manager=om, config=Mcx5pmBuyerConfig(mode="LIVE", lots=2, option_sl_pct=0.20, state_file=str(state_file)),
+        now_fn=lambda: clock[0], ledger_path=tmp_path / "ledger.csv"
+    )
+    res_eod = desk_eod.step()
+    assert res_eod["action"] == "EXITED"
+    assert res_eod["reason"] == "EOD"
+    assert om.sell_calls[-1]["order_type"] == "MARKET"
+
+
+def test_desk_ema_exit_retry_gating_double_count_and_reconcile_timer_guards(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 24, 16, 45, 6, tzinfo=IST)]
+    instruments = _make_instruments(date(2027, 2, 5), date(2027, 1, 25))
+    bars = _make_uptrend_bars(datetime(2026, 12, 24, 16, 30, tzinfo=IST))
+    bars.append(
+        {
+            "date": datetime(2026, 12, 24, 16, 30, tzinfo=IST),
+            "open": 130100.0,
+            "high": 130100.0,
+            "low": 124000.0,
+            "close": 124000.0,
+            "volume": 200,
+        }
+    )
+    kite = FakeKite(instruments, bars)
+    kite.net_positions = [{"exchange": "MCX", "tradingsymbol": "GOLDM27JAN130000CE", "quantity": 2, "average_price": 2000.0}]
+
+    class FailFirstThenMarketOM(LiveFakeOM):
+        def __init__(self) -> None:
+            super().__init__(kite=kite)
+            self.statuses: Dict[str, Dict[str, Any]] = {}
+
+        def sell(self, symbol: str, quantity: int, price: float, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+            self.sell_calls.append({"symbol": symbol, "quantity": quantity, "price": price, **kwargs})
+            order_type = kwargs.get("order_type", "LIMIT")
+            oid = f"EX_{len(self.sell_calls)}"
+            if order_type == "LIMIT":
+                self.statuses[oid] = {"order_id": oid, "status": "OPEN", "filled_quantity": 0, "average_price": 0.0}
+                return {"order_id": oid, "status": "SUBMITTED"}
+            self.statuses[oid] = {"order_id": oid, "status": "COMPLETE", "filled_quantity": quantity, "average_price": price}
+            return {"order_id": oid, "status": "COMPLETE", "filled_quantity": quantity, "average_price": price}
+
+        def cancel_order(self, oid: str) -> bool:
+            self.cancel_calls.append(oid)
+            if oid in self.statuses:
+                self.statuses[oid]["status"] = "CANCELLED"
+            return True
+
+        def get_order_status(self, oid: str) -> Dict[str, Any]:
+            return dict(self.statuses[oid])
+
+    state_file = tmp_path / "state.json"
+    JsonStateStore(state_file, enable_fallback=False).save(
+        {
+            "symbol": "GOLDM",
+            "contract_multiplier": 10,
+            "mode": "LIVE",
+            "status": "OPEN",
+            "trade_date": "2026-12-24",
+            "trades_today": 1,
+            "direction": "BULL",
+            "opt_type": "CE",
+            "opt_tsym": "MCX:GOLDM27JAN130000CE",
+            "entry_order_id": "ENT1",
+            "entry_time": "2026-12-24T16:30:05+05:30",
+            "last_eval_bar_dt": "2026-12-24T16:30:00+05:30",
+            "filled_qty": 2,
+            "entry_price": 2000.0,
+            "tp_price": 2200.0,
+        }
+    )
+    om = FailFirstThenMarketOM()
+    desk = McxGoldm5pmBuyerDesk(
+        kite=kite, order_manager=om, config=Mcx5pmBuyerConfig(mode="LIVE", lots=2, state_file=str(state_file)),
+        now_fn=lambda: clock[0], ledger_path=tmp_path / "ledger.csv"
+    )
+    desk.executor.terminal_timeout_sec = 0.01
+    desk.executor.poll_sleep_sec = 0.002
+
+    # Poll 1: EMA_EXIT fails (LIMIT timed out & cancelled) -> MUST NOT advance last_eval_bar_dt
+    r1 = desk.step()
+    assert r1["action"] == "EXIT_FAILED"
+    assert desk.state.last_eval_bar_dt == "2026-12-24T16:30:00+05:30"
+    assert desk.state.status == "OPEN"
+
+    # Poll 2 (5s later on SAME 16:45 bar): retries EMA_EXIT immediately and escalates to MARKET
+    clock[0] = datetime(2026, 12, 24, 16, 45, 11, tzinfo=IST)
+    r2 = desk.step()
+    assert r2["action"] == "EXITED"
+    assert r2["reason"] == "EMA_EXIT"
+    assert om.sell_calls[1]["order_type"] == "MARKET"
+
+    # _apply_resting_tp_status ignores double-count when filled_qty == 0 and exit_filled_qty > 0
+    desk.state.status = "OPEN"
+    desk.state.filled_qty = 0
+    desk.state.exit_filled_qty = 2
+    desk.state.exit_price = 2200.0
+    desk.state.entry_price = 2000.0
+    desk.state.opt_tsym = "MCX:GOLDM27JAN130000CE"
+    desk._apply_resting_tp_status("TP_DUP", {"status": "COMPLETE", "filled_quantity": 2, "average_price": 2200.0}, clock[0])
+    assert desk.state.closed_trades[-1]["lots"] == 2
+
+    # _reconcile_live_position does NOT update _last_reconcile_at on positions() failure or 1/2 empty poll,
+    # and resets _last_reconcile_at = None when _resolve_flat_broker_with_resting_tp returns UNRESOLVED
+    desk.state.status = "OPEN"
+    desk.state.filled_qty = 2
+    desk.state.tp_order_id = "TP_STUCK"
+    desk.state.opt_tsym = "MCX:GOLDM27JAN130000CE"
+    desk._last_reconcile_at = None
+    kite.positions_error = RuntimeError("timeout")
+    assert desk._reconcile_live_position(clock[0]) is None
+    assert desk._last_reconcile_at is None
+
+    kite.positions_error = None
+    kite.net_positions = []
+    assert desk._reconcile_live_position(clock[0]) is None
+    assert desk._last_reconcile_at is None  # 1/2 pending empty poll did NOT stamp timer
+
+    om.status_error = RuntimeError("unreadable")
+    om.cancel_error = RuntimeError("unreadable")
+    res_unres = desk._reconcile_live_position(clock[0] + timedelta(seconds=5))
+    assert res_unres is not None
+    assert res_unres["action"] == "UNRESOLVED"
+    assert desk._last_reconcile_at is None
+
+
+def test_desk_morning_idle_skips_history_proactive_refresh_and_startup_idle_adoption(tmp_path: Path) -> None:
+    clock = [datetime(2026, 12, 24, 10, 0, 0, tzinfo=IST)]
+    instruments = _make_instruments(date(2027, 2, 5), date(2027, 1, 25))
+    bars = _make_uptrend_bars(datetime(2026, 12, 24, 16, 30, tzinfo=IST))
+
+    class StartupKite(FakeKite):
+        def __init__(self) -> None:
+            super().__init__(instruments, bars)
+            self.ltp_calls = 0
+            self.order_rows: List[Dict[str, Any]] = []
+
+        def ltp(self, symbols: Any) -> Dict[str, Any]:
+            self.ltp_calls += 1
+            return super().ltp(symbols)
+
+        def orders(self) -> List[Dict[str, Any]]:
+            return list(self.order_rows)
+
+    kite = StartupKite()
+    # 1. External/manual MCX GOLDM option at startup (no matching desk BUY order today) -> warns once without taking over
+    kite.net_positions = [{"exchange": "MCX", "tradingsymbol": "GOLDM27JAN130000CE", "quantity": 2, "average_price": 1980.0}]
+    notifier = FakeNotifier()
+    refresher_calls: List[bool] = []
+    refreshed_kite = StartupKite()
+
+    def _refresher(cur_kite: Any, force_login: bool = False) -> Any:
+        refresher_calls.append(force_login)
+        return refreshed_kite
+
+    om = LiveFakeOM(kite=kite)
+    cfg = Mcx5pmBuyerConfig(mode="LIVE", lots=2, state_file=str(tmp_path / "state_ext.json"))
+    desk = McxGoldm5pmBuyerDesk(
+        kite=kite,
+        order_manager=om,
+        config=cfg,
+        notifier=notifier,
+        now_fn=lambda: clock[0],
+        session_refresher=_refresher,
+        ledger_path=tmp_path / "ledger.csv",
+    )
+
+    r_morning = desk.step()
+    assert r_morning["action"] == "IDLE"
+    assert r_morning["reason"] == "Outside entry window"
+    assert kite.hist_calls == 0
+    assert kite.ltp_calls == 0
+    assert desk.state.status == "IDLE"
+    assert len(notifier.messages) == 1
+    assert "RECONCILED" in notifier.messages[0]
+    assert refresher_calls == []  # before 16:00
+
+    # Second morning poll must NOT re-alert manual position or call historical_data
+    clock[0] = datetime(2026, 12, 24, 10, 1, 0, tzinfo=IST)
+    assert desk.step()["action"] == "IDLE"
+    assert kite.hist_calls == 0
+    assert len(notifier.messages) == 1
+
+    # 2. At >= 16:00 IST, proactive session_refresher fires ONCE per day and updates kite + LIVE om.kite
+    clock[0] = datetime(2026, 12, 24, 16, 0, 5, tzinfo=IST)
+    desk.step()
+    assert refresher_calls == [False]
+    assert desk.kite is refreshed_kite
+    assert om.kite is refreshed_kite
+
+    clock[0] = datetime(2026, 12, 24, 16, 1, 0, tzinfo=IST)
+    desk.step()
+    assert refresher_calls == [False]  # still once today
+
+    # 3. Fresh LIVE desk with matching BUY NRML order from today for active expiry adopts OPEN + places resting TP
+    kite2 = StartupKite()
+    kite2.net_positions = [{"exchange": "MCX", "tradingsymbol": "GOLDM27JAN130000CE", "quantity": 2, "average_price": 2000.0}]
+    kite2.order_rows = [
+        {
+            "order_id": "DESK_BUY_1",
+            "tradingsymbol": "GOLDM27JAN130000CE",
+            "product": "NRML",
+            "transaction_type": "BUY",
+            "status": "COMPLETE",
+            "filled_quantity": 2,
+            "average_price": 2000.0,
+            "order_timestamp": datetime(2026, 12, 24, 16, 30, 5),
+        }
+    ]
+    om2 = LiveFakeOM(tp_status={"order_id": "TP_NEW_1", "status": "OPEN", "filled_quantity": 0}, kite=kite2)
+    clock2 = [datetime(2026, 12, 24, 16, 35, 0, tzinfo=IST)]
+    desk2 = McxGoldm5pmBuyerDesk(
+        kite=kite2,
+        order_manager=om2,
+        config=Mcx5pmBuyerConfig(mode="LIVE", lots=2, state_file=str(tmp_path / "state_adopt.json")),
+        notifier=FakeNotifier(),
+        now_fn=lambda: clock2[0],
+        ledger_path=tmp_path / "ledger2.csv",
+    )
+    res_adopt = desk2.step()
+    assert res_adopt["action"] == "HOLD"
+    assert desk2.state.status == "OPEN"
+    assert desk2.state.filled_qty == 2
+    assert desk2.state.entry_order_id == "DESK_BUY_1"
+    assert desk2.state.tp_order_id == "TP_NEW_1"
+    assert desk2.state.trades_today == 1

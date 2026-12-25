@@ -19,6 +19,7 @@ def test_cli_defaults_match_approved_goldm_5pm_spec() -> None:
     assert ns.entry_end == "21:30"
     assert ns.exit_time == "23:00"
     assert ns.poll == 5
+    assert ns.idle_poll == 60
     assert ns.reconcile_sec == 60
     assert ns.dte_min == 3
     assert ns.dte_max == 45
@@ -87,6 +88,7 @@ def test_run_loop_and_main_propagate_and_handle_keyboard_interrupt(tmp_path: Pat
     [
         ["--lots", "0"],
         ["--poll", "0"],
+        ["--idle-poll", "0"],
         ["--max-trades", "0"],
         ["--tp-pct", "-0.01"],
         ["--option-sl-pct", "-0.01"],
@@ -133,3 +135,57 @@ def test_cli_dry_run_refuses_live_and_is_read_only_in_paper(tmp_path: Path) -> N
     assert om_cls.call_args.kwargs["product"] == "NRML"
     assert om_cls.call_args.kwargs["kite"] is None
     fake_desk.step.assert_called_once_with(dry_run=True)
+
+
+def test_run_loop_uses_two_speed_idle_poll_outside_entry_window(tmp_path: Path) -> None:
+    from datetime import datetime
+    from types import SimpleNamespace
+    from strategy.mcx_goldm_5pm_buyer.models import Mcx5pmBuyerConfig
+    from strategy.mcx_goldm_5pm_buyer.signals import IST
+
+    clock = [datetime(2026, 12, 24, 10, 0, 0, tzinfo=IST)]
+    fake_desk = SimpleNamespace(
+        config=Mcx5pmBuyerConfig(entry_start_ist="16:30", entry_end_ist="21:30"),
+        now_fn=lambda: clock[0],
+        _results=[
+            {"action": "SESSION_CLOSED", "reason": "Closed"},
+            {"action": "IDLE", "reason": "Outside entry window"},
+            {"action": "IDLE", "reason": "No signal"},
+            {"action": "HOLD", "opt_tsym": "MCX:GOLDM27JAN130000CE"},
+            {"action": "IDLE", "reason": "Outside entry window"},
+        ],
+    )
+    times = [
+        datetime(2026, 12, 24, 8, 30, 0, tzinfo=IST),
+        datetime(2026, 12, 24, 10, 0, 0, tzinfo=IST),
+        datetime(2026, 12, 24, 17, 0, 0, tzinfo=IST),
+        datetime(2026, 12, 24, 22, 0, 0, tzinfo=IST),
+        datetime(2026, 12, 24, 22, 5, 0, tzinfo=IST),
+    ]
+    idx = [0]
+
+    def _step() -> dict[str, Any]:
+        i = idx[0]
+        clock[0] = times[i]
+        idx[0] += 1
+        return fake_desk._results[i]
+
+    fake_desk.step = _step
+    sleeps: list[float] = []
+    run_loop(fake_desk, mode="PAPER", poll_seconds=5, sleep_fn=sleeps.append, max_steps=5, idle_poll_seconds=60)
+    assert sleeps == [60, 60, 5, 5]
+
+
+def test_cli_wires_idle_poll_flag_into_config_and_run_loop(tmp_path: Path) -> None:
+    fake_desk = MagicMock()
+    with patch("scripts.run_mcx_goldm_5pm_buyer_desk.load_config"), \
+         patch("scripts.run_mcx_goldm_5pm_buyer_desk.get_kite_client", return_value=MagicMock()), \
+         patch("scripts.run_mcx_goldm_5pm_buyer_desk.OrderManager"), \
+         patch("scripts.run_mcx_goldm_5pm_buyer_desk.McxGoldm5pmBuyerDesk", return_value=fake_desk) as desk_cls, \
+         patch("scripts.run_mcx_goldm_5pm_buyer_desk.run_loop") as loop_fn:
+        rc = main(
+            ["--paper", "--no-telegram", "--idle-poll", "45", "--log-dir", str(tmp_path), "--state-file", str(tmp_path / "state.json")]
+        )
+    assert rc == 0
+    assert desk_cls.call_args.kwargs["config"].idle_poll_interval_sec == 45
+    assert loop_fn.call_args.kwargs["idle_poll_seconds"] == 45

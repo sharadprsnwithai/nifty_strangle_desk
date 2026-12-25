@@ -646,11 +646,13 @@ def test_await_timeout_and_token_errors_across_all_broker_paths(tmp_path: Path) 
     store = JsonStateStore(tmp_path / "state.json", enable_fallback=False)
     spec = get_mcx_spread_spec("GOLDM")
     now = datetime(2026, 12, 24, 16, 30, 5, tzinfo=IST)
-    ex_to = Mcx5pmExecutor(TimeoutOM(), spec, store, terminal_timeout_sec=0.01, poll_sleep_sec=0.002)
+    timeout_om = TimeoutOM()
+    ex_to = Mcx5pmExecutor(timeout_om, spec, store, terminal_timeout_sec=0.01, poll_sleep_sec=0.002)
 
     st_ent = Mcx5pmPositionState(mode="LIVE")
     ent_res = ex_to.enter_long(st_ent, _candidate(), lots=2, tp_pct=0.10, option_sl_pct=0.25, now_ist=now)
     assert ent_res.ok is False
+    assert "ENT_OPEN" in timeout_om.cancelled
     persisted = store.load()
     assert persisted is not None
     assert persisted["unresolved_order_id"] == "ENT_OPEN"
@@ -659,6 +661,7 @@ def test_await_timeout_and_token_errors_across_all_broker_paths(tmp_path: Path) 
     st_ext = Mcx5pmPositionState(mode="LIVE", status="OPEN", opt_tsym="MCX:GOLDM27JAN130000CE", filled_qty=2)
     ext_res = ex_to.exit_long(st_ext, bid_price=2050.0, reason="EMA_EXIT")
     assert ext_res.ok is False
+    assert "EXT_OPEN" in timeout_om.cancelled
     persisted_ext = store.load()
     assert persisted_ext is not None
     assert persisted_ext["unresolved_order_id"] == "EXT_OPEN"
@@ -1117,3 +1120,408 @@ def test_unconfirmed_empty_oid_multislice_and_post_submit_exceptions(
     persisted_pctp = store.load()
     assert persisted_pctp is not None
     assert persisted_pctp.get("_retired_order_ids") == ["TP_PART"]
+
+
+def test_await_timeout_cancels_to_cancelled_and_escalates_exit_to_market(tmp_path: Path) -> None:
+    store = JsonStateStore(tmp_path / "state.json", enable_fallback=False)
+    spec = get_mcx_spread_spec("GOLDM")
+    now = datetime(2026, 12, 24, 16, 30, 5, tzinfo=IST)
+
+    # 1. _await_order_terminal polls BEFORE sleeping and falls back to fill_price when average_price is absent
+    class ImmediateFillPriceOM(_StrictLiveOMBase):
+        def get_order_status(self, order_id: str) -> Dict[str, Any]:
+            return {"order_id": order_id, "status": "COMPLETE", "filled_quantity": 2, "fill_price": 2012.5}
+
+    ex_imm = Mcx5pmExecutor(ImmediateFillPriceOM(), spec, store, terminal_timeout_sec=0.0, poll_sleep_sec=10.0)
+    st_imm, fq_imm, px_imm = ex_imm._await_order_terminal({"order_id": "IMM1", "status": "SUBMITTED"}, 1990.0)
+    assert (st_imm, fq_imm, px_imm) == ("COMPLETE", 2, 2012.5)
+
+    # 2. Timed-out ENTRY cancels and resolves CANCELLED (0 filled) -> resets IDLE cleanly
+    class CancelToCancelledOM(_StrictLiveOMBase):
+        def __init__(self) -> None:
+            super().__init__()
+            self.statuses: Dict[str, Dict[str, Any]] = {}
+
+        def buy(self, symbol: str, quantity: int, price: float, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+            self.buy_calls.append({"symbol": symbol, "quantity": quantity, "price": price})
+            self.statuses["ENT_TO"] = {"order_id": "ENT_TO", "status": "OPEN", "filled_quantity": 0, "average_price": 0.0}
+            return {"order_id": "ENT_TO", "status": "SUBMITTED"}
+
+        def sell(
+            self,
+            symbol: str,
+            quantity: int,
+            price: float,
+            order_type: str = "LIMIT",
+            buffer_pct: float = 0.05,
+            min_buffer_rs: float = 0.0,
+            product: Optional[str] = None,
+            tick_size: float = 0.05,
+            rollback_on_slice_error: bool = True,
+        ) -> Dict[str, Any]:
+            super().sell(
+                symbol, quantity, price, order_type, buffer_pct, min_buffer_rs, product, tick_size, rollback_on_slice_error
+            )
+            oid = f"EX_{len(self.sell_calls)}"
+            if order_type == "LIMIT":
+                self.statuses[oid] = {"order_id": oid, "status": "OPEN", "filled_quantity": 0, "average_price": 0.0}
+                return {"order_id": oid, "status": "SUBMITTED"}
+            self.statuses[oid] = {"order_id": oid, "status": "COMPLETE", "filled_quantity": quantity, "average_price": price}
+            return {"order_id": oid, "status": "COMPLETE", "filled_quantity": quantity, "average_price": price}
+
+        def cancel_order(self, order_id: str) -> bool:
+            self.cancelled.append(order_id)
+            if order_id in self.statuses:
+                self.statuses[order_id]["status"] = "CANCELLED"
+            return True
+
+        def get_order_status(self, order_id: str) -> Dict[str, Any]:
+            return dict(self.statuses[order_id])
+
+    om_cc = CancelToCancelledOM()
+    ex_cc = Mcx5pmExecutor(om_cc, spec, store, terminal_timeout_sec=0.01, poll_sleep_sec=0.002)
+    st_ent = Mcx5pmPositionState(mode="LIVE")
+    ent_res = ex_cc.enter_long(st_ent, _candidate(), lots=2, tp_pct=0.10, option_sl_pct=0.0, now_ist=now)
+    assert ent_res.ok is False
+    assert om_cc.cancelled == ["ENT_TO"]
+    assert st_ent.status == "IDLE"
+    assert st_ent.unresolved_order_id == ""
+
+    # 3. Timed-out LIMIT exit cancels to CANCELLED -> status returns to OPEN, _exit_retries=1 -> retry uses MARKET & clears _exit_retries
+    st_ex = Mcx5pmPositionState(mode="LIVE", status="OPEN", opt_tsym="MCX:GOLDM27JAN130000CE", filled_qty=2, entry_price=2000.0)
+    r1 = ex_cc.exit_long(st_ex, bid_price=1950.0, reason="EMA_EXIT")
+    assert r1.ok is False
+    assert om_cc.sell_calls[0]["order_type"] == "LIMIT"
+    assert "EX_1" in om_cc.cancelled
+    assert st_ex.status == "OPEN"
+    assert st_ex.unresolved_order_id == ""
+    assert st_ex.extra.get("_exit_retries") == 1
+
+    r2 = ex_cc.exit_long(st_ex, bid_price=1945.0, reason="EMA_EXIT")
+    assert r2.ok is True
+    assert om_cc.sell_calls[1]["order_type"] == "MARKET"
+    assert st_ex.filled_qty == 0
+    assert "_exit_retries" not in st_ex.extra
+
+    # 4. EOD / EOD_CARRYOVER exit uses MARKET immediately even when retries == 0
+    st_eod = Mcx5pmPositionState(mode="LIVE", status="OPEN", opt_tsym="MCX:GOLDM27JAN130000CE", filled_qty=2, entry_price=2000.0)
+    r_eod = ex_cc.exit_long(st_eod, bid_price=2010.0, reason="EOD")
+    assert r_eod.ok is True
+    assert om_cc.sell_calls[2]["order_type"] == "MARKET"
+
+    # 5. reconcile_unresolved_order cancels non-terminal EXIT and sets status=OPEN so desk retries immediately
+    om_cc.statuses["UNRES_EX"] = {"order_id": "UNRES_EX", "status": "OPEN", "filled_quantity": 0, "average_price": 0.0}
+    st_unres_ex = Mcx5pmPositionState(
+        mode="LIVE",
+        status="EXITING",
+        opt_tsym="MCX:GOLDM27JAN130000CE",
+        filled_qty=2,
+        exit_order_id="UNRES_EX",
+        unresolved_order_id="UNRES_EX",
+        unresolved_order_side="EXIT",
+    )
+    ok_uex, _ = ex_cc.reconcile_unresolved_order(st_unres_ex)
+    assert ok_uex is True
+    assert "UNRES_EX" in om_cc.cancelled
+    assert st_unres_ex.status == "OPEN"
+    assert st_unres_ex.unresolved_order_id == ""
+    assert st_unres_ex.extra.get("_exit_retries", 0) >= 1
+
+    # 6. Cancel failure keeps unresolved_order_id intact and propagates TokenException
+    class CancelFailOM(_StrictLiveOMBase):
+        def get_order_status(self, order_id: str) -> Dict[str, Any]:
+            return {"order_id": order_id, "status": "OPEN", "filled_quantity": 0, "average_price": 0.0}
+
+        def cancel_order(self, order_id: str) -> bool:
+            if order_id == "TOK":
+                raise TokenException("expired")
+            return False
+
+    ex_cf = Mcx5pmExecutor(CancelFailOM(), spec, store, terminal_timeout_sec=0.01, poll_sleep_sec=0.002)
+    st_cf = Mcx5pmPositionState(
+        mode="LIVE", status="EXITING", opt_tsym="MCX:GOLDM27JAN130000CE", filled_qty=2, unresolved_order_id="STUCK", unresolved_order_side="EXIT"
+    )
+    ok_cf, _ = ex_cf.reconcile_unresolved_order(st_cf)
+    assert ok_cf is False
+    assert st_cf.unresolved_order_id == "STUCK"
+
+    st_tok = Mcx5pmPositionState(
+        mode="LIVE", status="EXITING", opt_tsym="MCX:GOLDM27JAN130000CE", filled_qty=2, unresolved_order_id="TOK", unresolved_order_side="EXIT"
+    )
+    with pytest.raises(TokenException):
+        ex_cf.reconcile_unresolved_order(st_tok)
+
+
+def test_broker_backed_unconfirmed_resolution_and_pre_exit_tp_check(tmp_path: Path) -> None:
+    store = JsonStateStore(tmp_path / "state.json", enable_fallback=False)
+    spec = get_mcx_spread_spec("GOLDM")
+    now = datetime(2026, 12, 24, 16, 35, 0, tzinfo=IST)
+
+    class BrokerKite:
+        def __init__(self) -> None:
+            self.order_rows: List[Dict[str, Any]] = []
+            self.net_rows: List[Dict[str, Any]] = []
+            self.orders_error: Optional[Exception] = None
+
+        def orders(self) -> List[Dict[str, Any]]:
+            if self.orders_error is not None:
+                raise self.orders_error
+            return list(self.order_rows)
+
+        def positions(self) -> Dict[str, Any]:
+            return {"net": list(self.net_rows), "day": []}
+
+    class BrokerBackedOM(_StrictLiveOMBase):
+        def __init__(self, kite: BrokerKite) -> None:
+            super().__init__()
+            self.kite = kite
+            self.statuses: Dict[str, Dict[str, Any]] = {}
+
+        def cancel_order(self, order_id: str) -> bool:
+            self.cancelled.append(order_id)
+            if order_id in self.statuses:
+                self.statuses[order_id]["status"] = "CANCELLED"
+            return True
+
+        def get_order_status(self, order_id: str) -> Dict[str, Any]:
+            return dict(self.statuses[order_id])
+
+        def sell(
+            self,
+            symbol: str,
+            quantity: int,
+            price: float,
+            order_type: str = "LIMIT",
+            buffer_pct: float = 0.05,
+            min_buffer_rs: float = 0.0,
+            product: Optional[str] = None,
+            tick_size: float = 0.05,
+            rollback_on_slice_error: bool = True,
+        ) -> Dict[str, Any]:
+            super().sell(symbol, quantity, price, order_type, buffer_pct, min_buffer_rs, product, tick_size, rollback_on_slice_error)
+            oid = "TP_NEW" if buffer_pct == 0.0 else "EX_NEW"
+            st = "OPEN" if buffer_pct == 0.0 else "COMPLETE"
+            fq = 0 if buffer_pct == 0.0 else quantity
+            return {"order_id": oid, "status": st, "filled_quantity": fq, "average_price": price}
+
+    kite = BrokerKite()
+    om = BrokerBackedOM(kite)
+    ex = Mcx5pmExecutor(om, spec, store, terminal_timeout_sec=0.01, poll_sleep_sec=0.002)
+
+    # 1. UNCONFIRMED_ENTRY with working BUY order in kite.orders() -> cancels, PositionBook=0 -> resets IDLE
+    kite.order_rows = [
+        {
+            "order_id": "BUY_UNACK",
+            "tradingsymbol": "GOLDM27JAN130000CE",
+            "product": "NRML",
+            "transaction_type": "BUY",
+            "status": "OPEN",
+            "filled_quantity": 0,
+            "average_price": 0.0,
+        }
+    ]
+    om.statuses["BUY_UNACK"] = {"order_id": "BUY_UNACK", "status": "OPEN", "filled_quantity": 0, "average_price": 0.0}
+    st_u1 = Mcx5pmPositionState(
+        mode="LIVE",
+        status="ENTERING",
+        opt_tsym="MCX:GOLDM27JAN130000CE",
+        unresolved_order_id="",
+        unresolved_order_side="UNCONFIRMED_ENTRY",
+        extra={"_pending_tp_pct": 0.10},
+    )
+    ok1, _ = ex.reconcile_unresolved_order(st_u1, now_ist=now)
+    assert ok1 is True
+    assert "BUY_UNACK" in om.cancelled
+    assert st_u1.status == "IDLE"
+    assert st_u1.unresolved_order_side == ""
+
+    # 2. UNCONFIRMED_ENTRY absent in orders() (or COMPLETE) + PositionBook=2 -> promotes OPEN & places resting TP
+    kite.order_rows = []
+    kite.net_rows = [{"exchange": "MCX", "tradingsymbol": "GOLDM27JAN130000CE", "quantity": 2, "average_price": 2000.0}]
+    st_u2 = Mcx5pmPositionState(
+        mode="LIVE",
+        status="ENTERING",
+        opt_tsym="MCX:GOLDM27JAN130000CE",
+        unresolved_order_id="",
+        unresolved_order_side="UNCONFIRMED_ENTRY",
+        extra={"_pending_tp_pct": 0.10, "_pending_sl_pct": 0.20},
+    )
+    ok2, _ = ex.reconcile_unresolved_order(st_u2, now_ist=now)
+    assert ok2 is True
+    assert st_u2.status == "OPEN"
+    assert st_u2.filled_qty == 2
+    assert st_u2.tp_price == 2200.0
+    assert st_u2.sl_price == 1600.0
+    assert st_u2.tp_order_id == "TP_NEW"
+
+    # 3. UNCONFIRMED_EXIT: adopts COMPLETE SELL 1 lot + PositionBook=1 -> opens remaining 1 lot; then 0 -> flat
+    kite.order_rows = [
+        {
+            "order_id": "EX_UNACK",
+            "tradingsymbol": "GOLDM27JAN130000CE",
+            "product": "NRML",
+            "transaction_type": "SELL",
+            "status": "COMPLETE",
+            "filled_quantity": 1,
+            "average_price": 2120.0,
+        }
+    ]
+    kite.net_rows = [{"exchange": "MCX", "tradingsymbol": "GOLDM27JAN130000CE", "quantity": 1, "average_price": 2000.0}]
+    st_u3 = Mcx5pmPositionState(
+        mode="LIVE",
+        status="EXITING",
+        opt_tsym="MCX:GOLDM27JAN130000CE",
+        entry_order_id="B1",
+        filled_qty=2,
+        entry_price=2000.0,
+        unresolved_order_side="UNCONFIRMED_EXIT",
+    )
+    ok3, _ = ex.reconcile_unresolved_order(st_u3)
+    assert ok3 is True
+    assert st_u3.status == "OPEN"
+    assert st_u3.filled_qty == 1
+    assert st_u3.exit_filled_qty == 1
+    assert st_u3.exit_price == 2120.0
+    assert st_u3.unresolved_order_side == ""
+
+    # 4. exit_long while UNCONFIRMED_TP is set: adopts resting SELL TP from orders() and cancels (filled during cancel)
+    om.sell_calls.clear()
+    om.cancelled.clear()
+    kite.order_rows = [
+        {
+            "order_id": "TP_UNACK",
+            "tradingsymbol": "GOLDM27JAN130000CE",
+            "product": "NRML",
+            "transaction_type": "SELL",
+            "status": "OPEN",
+            "filled_quantity": 0,
+            "average_price": 0.0,
+        }
+    ]
+    om.statuses["TP_UNACK"] = {"order_id": "TP_UNACK", "status": "COMPLETE", "filled_quantity": 2, "average_price": 2200.0}
+    kite.net_rows = [{"exchange": "MCX", "tradingsymbol": "GOLDM27JAN130000CE", "quantity": 2, "average_price": 2000.0}]
+    st_tp_unconf = Mcx5pmPositionState(
+        mode="LIVE",
+        status="OPEN",
+        opt_tsym="MCX:GOLDM27JAN130000CE",
+        entry_order_id="B1",
+        filled_qty=2,
+        entry_price=2000.0,
+        tp_price=2200.0,
+        unresolved_order_side="UNCONFIRMED_TP",
+    )
+    res_tp_found = ex.exit_long(st_tp_unconf, bid_price=2150.0, reason="EMA_EXIT")
+    assert res_tp_found.ok is True
+    assert res_tp_found.tp_filled_during_cancel is True
+    assert "TP_UNACK" in om.cancelled
+    assert om.sell_calls == []  # NO duplicate SELL submitted!
+
+    # 5. exit_long while UNCONFIRMED_TP absent in orders() -> clears UNCONFIRMED_TP and submits exit SELL
+    kite.order_rows = []
+    st_tp_abs = Mcx5pmPositionState(
+        mode="LIVE",
+        status="OPEN",
+        opt_tsym="MCX:GOLDM27JAN130000CE",
+        entry_order_id="B1",
+        filled_qty=2,
+        entry_price=2000.0,
+        tp_price=2200.0,
+        unresolved_order_side="UNCONFIRMED_TP",
+    )
+    res_tp_abs = ex.exit_long(st_tp_abs, bid_price=2150.0, reason="EOD")
+    assert res_tp_abs.ok is True
+    assert st_tp_abs.unresolved_order_side == ""
+    assert len(om.sell_calls) == 1
+    assert om.sell_calls[0]["order_type"] == "MARKET"
+
+    # 6. Non-token error in orders() keeps UNCONFIRMED_* blocking; TokenException propagates
+    kite.orders_error = RuntimeError("timeout")
+    st_err = Mcx5pmPositionState(mode="LIVE", status="ENTERING", opt_tsym="MCX:GOLDM27JAN130000CE", unresolved_order_side="UNCONFIRMED_ENTRY")
+    ok_err, _ = ex.reconcile_unresolved_order(st_err)
+    assert ok_err is False
+    kite.orders_error = TokenException("expired")
+    with pytest.raises(TokenException):
+        ex.reconcile_unresolved_order(st_err)
+
+
+def test_exit_fill_guards_and_multislice_unconfirmed_sentinel(tmp_path: Path) -> None:
+    store = JsonStateStore(tmp_path / "state.json", enable_fallback=False)
+    spec = get_mcx_spread_spec("GOLDM")
+    om = _StrictLiveOMBase()
+    ex = Mcx5pmExecutor(om, spec, store)
+
+    # 1. _apply_exit_fill refuses fill_price <= 0.0 and refuses double-count when filled_qty == 0 and exit_filled_qty > 0
+    st_g = Mcx5pmPositionState(mode="LIVE", status="OPEN", filled_qty=2, exit_filled_qty=0, exit_price=0.0)
+    assert ex._apply_exit_fill(st_g, 2, 0.0) == 0
+    assert st_g.filled_qty == 2
+    assert st_g.exit_filled_qty == 0
+
+    assert ex._apply_exit_fill(st_g, 2, 2100.0) == 2
+    assert st_g.filled_qty == 0
+    assert st_g.exit_filled_qty == 2
+    # Subsequent duplicate call must NOT increment exit_filled_qty beyond 2
+    assert ex._apply_exit_fill(st_g, 1, 2150.0) == 0
+    assert st_g.exit_filled_qty == 2
+
+    # 2. _handle_exit_exception with exc_filled=2, exc_avg_px=0.0 and filled_qty=0 must NEVER return ok=True
+    st_bad = Mcx5pmPositionState(mode="LIVE", status="EXITING", opt_tsym="MCX:GOLDM27JAN130000CE", filled_qty=0, exit_filled_qty=0, exit_price=0.0)
+    bad_exc = RuntimeError("sell failed")
+    setattr(bad_exc, "filled_quantity", 2)
+    setattr(bad_exc, "average_price", 0.0)
+    bad_res = ex._handle_exit_exception(st_bad, "", "EMA_EXIT", bad_exc)
+    assert bad_res.ok is False
+
+    # 3. Multi-slice placed_order_ids + unconfirmed_submit=True stores _unconfirmed_extra_slice and transitions on resolve
+    class SlicePlusUnconfirmedOM(_StrictLiveOMBase):
+        def __init__(self) -> None:
+            super().__init__()
+            self.statuses = {
+                "E1": {"order_id": "E1", "status": "COMPLETE", "filled_quantity": 100, "average_price": 2000.0},
+                "X1": {"order_id": "X1", "status": "COMPLETE", "filled_quantity": 100, "average_price": 2100.0},
+            }
+
+        def buy(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+            err = RuntimeError("Slice 2 unconfirmed")
+            setattr(err, "placed_order_ids", ["E1"])
+            setattr(err, "unconfirmed_submit", True)
+            setattr(err, "filled_quantity", 100)
+            setattr(err, "average_price", 2000.0)
+            raise err
+
+        def sell(self, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+            err = RuntimeError("Exit slice 2 unconfirmed")
+            setattr(err, "placed_order_ids", ["X1"])
+            setattr(err, "unconfirmed_submit", True)
+            raise err
+
+        def get_order_status(self, order_id: str) -> Dict[str, Any]:
+            return dict(self.statuses[order_id])
+
+    om_su = SlicePlusUnconfirmedOM()
+    ex_su = Mcx5pmExecutor(om_su, spec, store)
+    st_ms = Mcx5pmPositionState(mode="LIVE")
+    now = datetime(2026, 12, 24, 16, 30, 5, tzinfo=IST)
+    r_ent = ex_su.enter_long(st_ms, _candidate(), lots=150, tp_pct=0.10, option_sl_pct=0.0, now_ist=now)
+    assert r_ent.ok is False
+    assert st_ms.unresolved_order_id == "E1"
+    assert st_ms.unresolved_order_side == "ENTRY"
+    assert st_ms.extra.get("_unconfirmed_extra_slice") == "UNCONFIRMED_ENTRY"
+
+    # Without broker kite on OM, resolving E1 transitions to UNCONFIRMED_ENTRY instead of forgetting slice 2
+    ok_s1, _ = ex_su.reconcile_unresolved_order(st_ms, now_ist=now)
+    assert ok_s1 is False
+    assert st_ms.unresolved_order_id == ""
+    assert st_ms.unresolved_order_side == "UNCONFIRMED_ENTRY"
+    assert "_unconfirmed_extra_slice" not in st_ms.extra
+
+    # Same for exit_long
+    st_ms_ex = Mcx5pmPositionState(mode="LIVE", status="OPEN", opt_tsym="MCX:GOLDM27JAN130000CE", filled_qty=150, entry_price=2000.0)
+    r_ex = ex_su.exit_long(st_ms_ex, bid_price=2100.0, reason="EMA_EXIT")
+    assert r_ex.ok is False
+    assert st_ms_ex.unresolved_order_id == "X1"
+    assert st_ms_ex.extra.get("_unconfirmed_extra_slice") == "UNCONFIRMED_EXIT"
+    ok_sx, _ = ex_su.reconcile_unresolved_order(st_ms_ex)
+    assert ok_sx is False
+    assert st_ms_ex.unresolved_order_id == ""
+    assert st_ms_ex.unresolved_order_side == "UNCONFIRMED_EXIT"
+    assert st_ms_ex.filled_qty == 50  # 100 filled from X1, 50 remaining pending UNCONFIRMED_EXIT verification

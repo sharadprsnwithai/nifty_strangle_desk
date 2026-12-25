@@ -44,6 +44,7 @@ class Mcx5pmBuyerConfig:
     max_spread_pct: float = 0.04
     min_oi: int = 0
     poll_interval_sec: int = 5
+    idle_poll_interval_sec: int = 60
     reconcile_interval_sec: int = 60
     bars_lookback_days: int = 15
     bar_close_guard_sec: int = 5
@@ -74,6 +75,7 @@ class Mcx5pmBuyerConfig:
             max_spread_pct=_opt_float(data, "max_spread_pct", 0.04),
             min_oi=_opt_int(data, "min_oi", 0),
             poll_interval_sec=_opt_int(data, "poll_interval_sec", 5),
+            idle_poll_interval_sec=_opt_int(data, "idle_poll_interval_sec", 60),
             reconcile_interval_sec=_opt_int(data, "reconcile_interval_sec", 60),
             bars_lookback_days=_opt_int(data, "bars_lookback_days", 15),
             bar_close_guard_sec=_opt_int(data, "bar_close_guard_sec", 5),
@@ -155,6 +157,10 @@ class Mcx5pmPositionState:
         self.exit_filled_qty = 0
         self.exit_price = 0.0
         self.entry_charges = 0.0
+        self.extra.pop("_exit_retries", None)
+        self.extra.pop("_unconfirmed_extra_slice", None)
+        self.extra.pop("_pending_tp_pct", None)
+        self.extra.pop("_pending_sl_pct", None)
 
     def reset_day(self, day_str: str) -> None:
         """Reset daily trade counters on date rollover while preserving trade history."""
@@ -164,6 +170,7 @@ class Mcx5pmPositionState:
         self.last_exit_bar_dt = ""
         self.last_exit_dt = ""
         self.realized_net_pnl_today = 0.0
+        self.extra.pop("_today_order_ids", None)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Mcx5pmPositionState":
@@ -213,5 +220,6 @@ class Mcx5pmPositionState:
         out: Dict[str, Any] = dict(self.extra)
         for f in fields(self):
             if f.name != "extra":
-                out[f.name] = getattr(self, f.name)
+                val = getattr(self, f.name)
+                out[f.name] = list(val) if isinstance(val, list) else val
         return out

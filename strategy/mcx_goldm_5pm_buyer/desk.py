@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, runtime_checkable
+from typing import Any, Callable, Dict, List, Optional, Protocol, Set, Tuple, runtime_checkable
 
 from kite.client import is_token_error
 from notifications.formatters import (
@@ -18,7 +18,12 @@ from notifications.formatters import (
 )
 from strategy.broker_utils import strip_exchange_prefix
 from strategy.ledger import DEFAULT_LEDGER_FILE, append_trade_ledger
-from strategy.mcx_goldm_5pm_buyer.executor import Mcx5pmExecutionResult, Mcx5pmExecutor
+from strategy.mcx_goldm_5pm_buyer.executor import (
+    Mcx5pmExecutionResult,
+    Mcx5pmExecutor,
+    _TERMINAL_STATUSES,
+    sum_mcx_broker_long,
+)
 from strategy.mcx_goldm_5pm_buyer.models import Mcx5pmBuyerConfig, Mcx5pmPositionState
 from strategy.mcx_goldm_5pm_buyer.signals import (
     BAR_MINUTES,
@@ -42,7 +47,7 @@ from strategy.mcx_goldm_5pm_buyer.signals import (
     validate_option_liquidity,
 )
 from strategy.mcx_spreads.specs import McxSpreadInstrumentSpec, compute_mcx_spread_leg_charges, get_mcx_spread_spec
-from strategy.protocols import OrderExecutionPort, PositionBook, clear_order_slices
+from strategy.protocols import OrderExecutionPort, PositionBook
 from strategy.state_store import JsonStateStore
 
 logger = logging.getLogger("strategy.mcx_goldm_5pm_buyer.desk")
@@ -74,25 +79,6 @@ def _compute_dte_cal(opt_expiry: str, today: date) -> int:
         return (date.fromisoformat(opt_expiry) - today).days
     except ValueError:
         return 0
-
-
-def _sum_mcx_broker_long(net_rows: List[Dict[str, Any]], bare_tsym: str) -> Tuple[int, float]:
-    """Sum MCX net quantity for bare_tsym and return (net_qty, positive_row_weighted_avg_price)."""
-    net_qty = 0
-    pos_qty = 0
-    pos_val = 0.0
-    for row in net_rows:
-        if str(row.get("exchange", "")).upper() != "MCX":
-            continue
-        if str(row.get("tradingsymbol", "")).upper() != bare_tsym:
-            continue
-        qty = int(row.get("quantity", 0) or 0)
-        net_qty += qty
-        if qty > 0:
-            pos_qty += qty
-            pos_val += qty * float(row.get("average_price", 0.0) or 0.0)
-    avg_px = (pos_val / pos_qty) if pos_qty > 0 else 0.0
-    return net_qty, avg_px
 
 
 class McxGoldm5pmBuyerDesk:
@@ -143,6 +129,8 @@ class McxGoldm5pmBuyerDesk:
         self._last_unresolved_alert_key: str = ""
         self._skip_gate_day: Optional[date] = None
         self._skip_gate_key: str = ""
+        self._session_refreshed_date: Optional[date] = None
+        self._startup_reconciled: bool = False
         self.load_state()
 
     def _log_prefix(self) -> str:
@@ -181,19 +169,17 @@ class McxGoldm5pmBuyerDesk:
             logger.log(level, "%s %s", self._log_prefix(), msg)
 
     def _record_retired_order_id(self, order_id: str) -> None:
-        if not order_id:
-            return
-        raw = self.state.extra.get("_retired_order_ids")
-        retired: List[str] = [str(x) for x in raw if x] if isinstance(raw, list) else []
-        if order_id not in retired:
-            retired.append(order_id)
-            self.state.extra["_retired_order_ids"] = retired
+        self.executor.record_retired_order_ids(self.state, order_id)
 
     def _clear_state_order_slices(self, *extra_order_ids: str) -> None:
         """Clear slice mappings for all tracked/retired order IDs (never tradingsymbols)."""
-        raw_retired = self.state.extra.pop("_retired_order_ids", None)
+        self.executor.clear_state_order_slices(self.state, *extra_order_ids)
+
+    def _archive_today_order_ids(self, *extra_order_ids: str) -> None:
+        raw_retired = self.state.extra.get("_retired_order_ids")
         retired = [str(x) for x in raw_retired if x] if isinstance(raw_retired, list) else []
-        seen: List[str] = []
+        raw_today = self.state.extra.get("_today_order_ids")
+        today_ids: List[str] = [str(x) for x in raw_today if x] if isinstance(raw_today, list) else []
         for oid in (
             self.state.entry_order_id,
             self.state.tp_order_id,
@@ -201,12 +187,13 @@ class McxGoldm5pmBuyerDesk:
             *retired,
             *extra_order_ids,
         ):
-            if oid and oid not in seen:
-                seen.append(oid)
-        for oid in seen:
-            clear_order_slices(self.order_manager, oid)
+            if oid and str(oid) not in today_ids:
+                today_ids.append(str(oid))
+        if today_ids:
+            self.state.extra["_today_order_ids"] = today_ids
 
     def _reset_and_clear_leg(self, *extra_order_ids: str) -> None:
+        self._archive_today_order_ids(*extra_order_ids)
         self._clear_state_order_slices(*extra_order_ids)
         self.state.reset_active_leg()
         self.save_state()
@@ -240,17 +227,38 @@ class McxGoldm5pmBuyerDesk:
     def save_state(self) -> bool:
         return self.state_store.save(self.state.to_dict())
 
+    def _refresh_kite_session(self, force_login: bool = False) -> Any:
+        if self.session_refresher is None:
+            return self.kite
+        refreshed = self.session_refresher(self.kite, force_login=force_login)
+        if refreshed is not None:
+            self.kite = refreshed
+            if self.config.mode == "LIVE" and hasattr(self.order_manager, "kite"):
+                self.order_manager.kite = refreshed
+        return self.kite
+
+    def _maybe_refresh_daily_session(self, now_ist: datetime) -> None:
+        if self.session_refresher is None:
+            return
+        today = now_ist.date()
+        if self._session_refreshed_date == today or now_ist.time() < time(16, 0):
+            return
+        try:
+            self._refresh_kite_session(force_login=False)
+            self._session_refreshed_date = today
+        except Exception as exc:
+            if is_token_error(exc):
+                raise
+            self._session_refreshed_date = today
+            logger.warning("%s Proactive daily Kite session refresh failed: %s", self._log_prefix(), exc)
+
     def _call_kite(self, op_desc: str, fn: Callable[[], Any]) -> Any:
         try:
             return fn()
         except Exception as exc:
             if is_token_error(exc) and self.session_refresher is not None:
                 logger.warning("%s Token error during %s; refreshing Kite session...", self._log_prefix(), op_desc)
-                refreshed = self.session_refresher(self.kite, force_login=False)
-                if refreshed is not None:
-                    self.kite = refreshed
-                    if self.config.mode == "LIVE" and hasattr(self.order_manager, "kite"):
-                        self.order_manager.kite = refreshed
+                self._refresh_kite_session(force_login=False)
                 return fn()
             raise
 
@@ -392,16 +400,19 @@ class McxGoldm5pmBuyerDesk:
     ) -> Optional[Dict[str, Any]]:
         status = str((st or {}).get("status", "")).upper()
         filled = int((st or {}).get("filled_quantity", 0) or 0)
-        avg_px = float((st or {}).get("average_price", 0.0) or 0.0) or self.state.tp_price
+        avg_px = float((st or {}).get("average_price") or (st or {}).get("fill_price") or 0.0) or self.state.tp_price
 
         if status == "COMPLETE" or (status in ("CANCELLED", "REJECTED") and filled > 0):
-            eff_filled = min(filled, self.state.filled_qty) if self.state.filled_qty > 0 else filled
-            if eff_filled > 0:
-                self.state.filled_qty = max(0, self.state.filled_qty - eff_filled)
-                self.executor.accumulate_exit_fill(self.state, eff_filled, avg_px)
+            if self.state.filled_qty > 0 or self.state.exit_filled_qty == 0:
+                self.executor.apply_exit_fill(self.state, filled, avg_px)
             self.state.tp_order_id = ""
             if self.state.filled_qty == 0:
-                return self._finalize_closed_trade("TP_TARGET", now_ist, extra_order_ids=(tp_oid,))
+                if self.state.exit_filled_qty > 0 and self.state.exit_price > 0.0:
+                    return self._finalize_closed_trade("TP_TARGET", now_ist, extra_order_ids=(tp_oid,))
+                opt_tsym = self.state.opt_tsym
+                self._reset_and_clear_leg(tp_oid)
+                self._notify(format_mcx_5pm_reconciled(opt_tsym, 0, 0, "resting TP closed without valid fill; reset IDLE"))
+                return {"action": "RECONCILED_FLAT", "opt_tsym": opt_tsym}
             self._record_retired_order_id(tp_oid)
             self.save_state()
         elif status in ("CANCELLED", "REJECTED"):
@@ -453,6 +464,18 @@ class McxGoldm5pmBuyerDesk:
         """Confirm resting TP is terminal/cancelled before resetting a flat broker position."""
         opt_tsym = self.state.opt_tsym
         prev_status = self.state.status
+        if (
+            self.config.mode == "LIVE"
+            and not self.state.tp_order_id
+            and self.state.unresolved_order_side == "UNCONFIRMED_TP"
+            and not self.state.unresolved_order_id
+        ):
+            ok_tp, err_tp = self.executor.resolve_unconfirmed_tp_before_exit(self.state)
+            if not ok_tp:
+                self._last_reconcile_at = None
+                self._alert_unresolved_once("", "UNCONFIRMED_TP", err_tp)
+                return {"action": "UNRESOLVED", "order_id": "", "side": "UNCONFIRMED_TP", "error": err_tp}
+
         tp_oid_before = self.state.tp_order_id
         tp_filled_during_cancel = 0
 
@@ -471,6 +494,7 @@ class McxGoldm5pmBuyerDesk:
                         raise
                     err = f"Failed cancelling resting TP {tp_oid_before}: {exc}"
                     logger.warning("%s %s", self._log_prefix(), err)
+                    self._last_reconcile_at = None
                     self._alert_unresolved_once(tp_oid_before, "TP_RESTING", err)
                     return {"action": "UNRESOLVED", "order_id": tp_oid_before, "side": "TP_RESTING", "error": err}
                 if (
@@ -481,6 +505,7 @@ class McxGoldm5pmBuyerDesk:
                     oid = self.state.unresolved_order_id or self.state.tp_order_id
                     side = self.state.unresolved_order_side or "TP_RESTING"
                     msg = f"Resting TP {oid} still active/unresolved after cancel attempt"
+                    self._last_reconcile_at = None
                     self._alert_unresolved_once(oid, side, msg)
                     return {"action": "UNRESOLVED", "order_id": oid, "side": side, "error": msg}
 
@@ -518,7 +543,6 @@ class McxGoldm5pmBuyerDesk:
         )
         if not due:
             return None
-        self._last_reconcile_at = now_ist
 
         net_rows = self._read_positions_net()
         if net_rows is None:
@@ -529,12 +553,14 @@ class McxGoldm5pmBuyerDesk:
         if not net_rows:
             if not self._check_empty_net_guard("Reconciliation", opt_tsym):
                 return None
+            self._last_reconcile_at = now_ist
             return self._resolve_flat_broker_with_resting_tp(
                 now_ist, self.state.filled_qty, "broker flat across 2 consecutive polls; reset IDLE"
             )
 
+        self._last_reconcile_at = now_ist
         self._empty_reconcile_count = 0
-        broker_qty, _ = _sum_mcx_broker_long(net_rows, bare)
+        broker_qty, _ = sum_mcx_broker_long(net_rows, bare)
         if broker_qty < 0:
             logger.warning(
                 "%s Reconciliation: unexpected short qty %d on %s; preserving state.",
@@ -600,7 +626,7 @@ class McxGoldm5pmBuyerDesk:
             return {"action": "UNRESOLVED", "order_id": prev_oid, "side": prev_side, "error": err}
 
         self._last_unresolved_alert_key = ""
-        if prev_side == "ENTRY" and self.state.status == "OPEN" and self.state.filled_qty > 0:
+        if prev_side in ("ENTRY", "UNCONFIRMED_ENTRY") and self.state.status == "OPEN" and self.state.filled_qty > 0:
             self.state.trades_today += 1
             self.save_state()
             dte_cal = _compute_dte_cal(self.state.opt_expiry, now_ist.date())
@@ -632,10 +658,14 @@ class McxGoldm5pmBuyerDesk:
                 msg = f"Unconfirmed live submit ({unconf_side}) after entry recovery"
                 self._alert_unresolved_once("", unconf_side, msg)
                 return {"action": "UNRESOLVED", "order_id": "", "side": unconf_side, "error": msg}
-        elif prev_side in ("EXIT", "TP_RESTING") and self.state.filled_qty == 0 and self.state.opt_tsym:
+        elif (
+            prev_side in ("EXIT", "TP_RESTING", "UNCONFIRMED_EXIT", "UNCONFIRMED_TP")
+            and self.state.filled_qty == 0
+            and self.state.opt_tsym
+        ):
             extra_ids = (prev_oid,) if prev_oid else ()
-            if self.state.exit_filled_qty > 0:
-                reason = "TP_TARGET" if prev_side == "TP_RESTING" else "RECOVERED_EXIT"
+            if self.state.exit_filled_qty > 0 and self.state.exit_price > 0.0:
+                reason = "TP_TARGET" if prev_side in ("TP_RESTING", "UNCONFIRMED_TP") else "RECOVERED_EXIT"
                 return self._finalize_closed_trade(reason, now_ist, extra_order_ids=extra_ids)
             opt_tsym = self.state.opt_tsym
             self._reset_and_clear_leg(*extra_ids)
@@ -685,7 +715,7 @@ class McxGoldm5pmBuyerDesk:
             )
 
         self._empty_reconcile_count = 0
-        broker_qty, avg_px = _sum_mcx_broker_long(net_rows, strip_exchange_prefix(opt_tsym).upper())
+        broker_qty, avg_px = sum_mcx_broker_long(net_rows, strip_exchange_prefix(opt_tsym).upper())
         if broker_qty > 0:
             self.state.status = "OPEN"
             self.state.filled_qty = broker_qty
@@ -694,6 +724,8 @@ class McxGoldm5pmBuyerDesk:
             self._hydrate_promoted_entry(avg_px, now_ist)
             self._last_reconcile_at = now_ist
             self.save_state()
+            if prev_status == "ENTERING" and self.state.tp_price > 0.0 and not self.state.unresolved_order_side:
+                self.executor.place_tp_order(self.state)
             self._notify(
                 format_mcx_5pm_reconciled(
                     opt_tsym, 0, broker_qty, f"promoted stale {prev_status} to OPEN from broker qty"
@@ -739,7 +771,35 @@ class McxGoldm5pmBuyerDesk:
         eff_reason = "TP_TARGET" if res.tp_filled_during_cancel else reason
         return self._finalize_closed_trade(eff_reason, now_ist, exit_bar_dt=exit_bar_dt)
 
+    def _probe_unconfirmed_tp_nonblocking(self) -> None:
+        if (
+            self.config.mode != "LIVE"
+            or self.state.tp_order_id
+            or self.state.unresolved_order_side != "UNCONFIRMED_TP"
+            or self.state.unresolved_order_id
+            or not hasattr(self.kite, "orders")
+        ):
+            return
+        try:
+            broker_orders = self._call_kite("orders", self.kite.orders)
+        except Exception as exc:
+            if is_token_error(exc):
+                raise
+            logger.warning("%s Non-blocking UNCONFIRMED_TP orders() check failed: %s", self._log_prefix(), exc)
+            return
+        if not isinstance(broker_orders, list):
+            return
+        matched = self.executor.find_matching_broker_order(
+            broker_orders, self.state.opt_tsym, "SELL", self.executor._known_leg_order_ids(self.state)
+        )
+        if matched is not None:
+            self.state.tp_order_id = str(matched.get("order_id") or "")
+            self.state.unresolved_order_side = ""
+            self.state.unresolved_order_id = ""
+            self.save_state()
+
     def _monitor_open_position(self, now_ist: datetime, pair: Optional[McxContractPair]) -> Dict[str, Any]:
+        self._probe_unconfirmed_tp_nonblocking()
         tp_done = self._try_check_resting_tp(now_ist)
         if tp_done is not None:
             return tp_done
@@ -781,8 +841,6 @@ class McxGoldm5pmBuyerDesk:
                 after_entry = entry_dt is None or curr.bar_close_dt > entry_dt
                 fresh_bar = last_eval is None or curr.bar_close_dt > last_eval
                 if after_entry and fresh_bar:
-                    self.state.last_eval_bar_dt = curr.bar_close_dt.isoformat()
-                    self.save_state()
                     if evaluate_ema_exit(curr, self.state.direction):
                         res = self.executor.exit_long(
                             self.state,
@@ -790,7 +848,12 @@ class McxGoldm5pmBuyerDesk:
                             reason="EMA_EXIT",
                             exit_buffer_pct=self.config.exit_order_buffer_pct,
                         )
+                        if self.state.filled_qty == 0:
+                            self.state.last_eval_bar_dt = curr.bar_close_dt.isoformat()
+                            self.save_state()
                         return self._handle_exit_result(res, "EMA_EXIT", now_ist, exit_bar_dt=curr.bar_close_dt)
+                    self.state.last_eval_bar_dt = curr.bar_close_dt.isoformat()
+                    self.save_state()
 
         return {"action": "HOLD", "opt_tsym": self.state.opt_tsym, "mark_px": mark_px, "tp_price": self.state.tp_price}
 
@@ -882,7 +945,17 @@ class McxGoldm5pmBuyerDesk:
         )
         return candidate, None
 
+    def _is_within_entry_scan_bounds(self, now_ist: datetime) -> bool:
+        entry_start_t = time.fromisoformat(self.config.entry_start_ist)
+        entry_end_t = time.fromisoformat(self.config.entry_end_ist)
+        scan_start = datetime.combine(now_ist.date(), entry_start_t, tzinfo=IST) - timedelta(minutes=1)
+        scan_end = datetime.combine(now_ist.date(), entry_end_t, tzinfo=IST) + timedelta(minutes=2)
+        return scan_start <= now_ist <= scan_end
+
     def _evaluate_entry(self, now_ist: datetime, pair: Optional[McxContractPair], dry_run: bool) -> Dict[str, Any]:
+        if not self._is_within_entry_scan_bounds(now_ist):
+            return {"action": "IDLE", "reason": "Outside entry window"}
+
         if pair is None:
             msg = f"No {self.spec.name} expiry in {self.config.dte_min}-{self.config.dte_max} DTE"
             self._log_skip_gate(now_ist.date(), "NO_EXPIRY", msg)
@@ -961,6 +1034,146 @@ class McxGoldm5pmBuyerDesk:
             "tp_price": self.state.tp_price,
         }
 
+    def _find_todays_desk_buy_order(
+        self,
+        orders: List[Dict[str, Any]],
+        bare_tsym: str,
+        now_ist: datetime,
+    ) -> Optional[Dict[str, Any]]:
+        excluded = self.executor._known_leg_order_ids(self.state)
+        last_exit = normalize_ist_dt(self.state.last_exit_dt)
+        prod = self.config.product.upper()
+        for row in reversed(orders):
+            if not isinstance(row, dict):
+                continue
+            oid = str(row.get("order_id") or "")
+            if not oid or oid in excluded:
+                continue
+            exch = str(row.get("exchange") or "").upper()
+            if exch and exch != "MCX":
+                continue
+            if strip_exchange_prefix(str(row.get("tradingsymbol") or "")).upper() != bare_tsym:
+                continue
+            if str(row.get("product") or "").upper() != prod:
+                continue
+            if str(row.get("transaction_type") or "").upper() != "BUY":
+                continue
+            if int(row.get("filled_quantity") or 0) <= 0:
+                continue
+            ts_norm = normalize_ist_dt(row.get("order_timestamp"))
+            if ts_norm is not None:
+                if ts_norm.date() != now_ist.date():
+                    continue
+                if last_exit is not None and ts_norm <= last_exit:
+                    continue
+            return row
+        return None
+
+    def _startup_idle_broker_check(
+        self,
+        now_ist: datetime,
+        instruments: List[Dict[str, Any]],
+        pair: Optional[McxContractPair],
+    ) -> None:
+        if self.config.mode != "LIVE" or self._startup_reconciled:
+            return
+        if self.state.status != "IDLE" or not isinstance(self.kite, PositionBook):
+            self._startup_reconciled = True
+            return
+
+        net_rows = self._read_positions_net()
+        if net_rows is None:
+            return
+
+        peer_syms = get_active_mcx_spread_symbols(Path(self.config.state_file).parent)
+        seen_bare: Set[str] = set()
+        candidates: List[Tuple[str, int, float]] = []
+        for row in net_rows:
+            if not isinstance(row, dict) or str(row.get("exchange", "")).upper() != "MCX":
+                continue
+            bare = strip_exchange_prefix(str(row.get("tradingsymbol", ""))).upper()
+            if (
+                not bare
+                or bare in seen_bare
+                or bare in peer_syms
+                or not bare.startswith(self.spec.name)
+                or not (bare.endswith("CE") or bare.endswith("PE"))
+            ):
+                continue
+            seen_bare.add(bare)
+            qty, avg_px = sum_mcx_broker_long(net_rows, bare)
+            if qty > 0:
+                candidates.append((bare, qty, avg_px))
+        if not candidates:
+            self._startup_reconciled = True
+            return
+
+        inst_by_sym: Dict[str, Dict[str, Any]] = {
+            strip_exchange_prefix(str(r.get("tradingsymbol", ""))).upper(): r
+            for r in instruments
+            if isinstance(r, dict) and str(r.get("exchange", "")).upper() == "MCX"
+        }
+        broker_orders: List[Dict[str, Any]] = []
+        if hasattr(self.kite, "orders"):
+            try:
+                raw_orders = self._call_kite("startup orders", self.kite.orders)
+                if isinstance(raw_orders, list):
+                    broker_orders = raw_orders
+            except Exception as exc:
+                if is_token_error(exc):
+                    raise
+                logger.warning("%s Startup orders() lookup failed: %s", self._log_prefix(), exc)
+                return
+        self._startup_reconciled = True
+
+        for bare, net_qty, avg_px in candidates:
+            inst = inst_by_sym.get(bare)
+            inst_exp = inst.get("expiry") if isinstance(inst, dict) else None
+            expiry_str = inst_exp.isoformat() if isinstance(inst_exp, date) else str(inst_exp or "")
+            matches_active_expiry = pair is not None and expiry_str == pair.opt_expiry.isoformat()
+            buy_row = self._find_todays_desk_buy_order(broker_orders, bare, now_ist) if matches_active_expiry else None
+            if matches_active_expiry and buy_row is not None and pair is not None:
+                opt_type = str(inst.get("instrument_type") or bare[-2:]).upper() if isinstance(inst, dict) else bare[-2:]
+                strike = float((inst or {}).get("strike") or 0.0)
+                order_px = float(buy_row.get("average_price") or buy_row.get("fill_price") or 0.0)
+                self.state.status = "OPEN"
+                self.state.trade_date = now_ist.date().isoformat()
+                self.state.trades_today += 1
+                self.state.direction = "BULL" if opt_type == "CE" else "BEAR"
+                self.state.opt_type = opt_type
+                self.state.opt_tsym = f"MCX:{bare}"
+                self.state.opt_strike = strike
+                self.state.opt_expiry = pair.opt_expiry.isoformat()
+                self.state.fut_symbol = pair.fut_symbol
+                self.state.entry_order_id = str(buy_row.get("order_id") or "")
+                self.state.filled_qty = net_qty
+                self.state.entry_price = order_px if order_px > 0.0 else avg_px
+                self._hydrate_promoted_entry(self.state.entry_price, now_ist)
+                open_sell = self.executor.find_matching_broker_order(
+                    broker_orders,
+                    self.state.opt_tsym,
+                    "SELL",
+                    self.executor._known_leg_order_ids(self.state),
+                )
+                if open_sell is not None and str(open_sell.get("status") or "").upper() not in _TERMINAL_STATUSES:
+                    self.state.tp_order_id = str(open_sell.get("order_id") or "")
+                self._last_reconcile_at = now_ist
+                self.save_state()
+                if not self.state.tp_order_id and self.state.tp_price > 0.0:
+                    self.executor.place_tp_order(self.state)
+                self._notify(
+                    format_mcx_5pm_reconciled(
+                        self.state.opt_tsym, 0, net_qty, "adopted unpersisted LIVE desk position at startup"
+                    )
+                )
+                return
+
+            msg = f"external/manual MCX GOLDM option {bare} ({net_qty} lots) detected; leaving untouched"
+            logger.warning("%s %s", self._log_prefix(), msg)
+            self._notify(
+                format_mcx_5pm_reconciled(f"MCX:{bare}", 0, net_qty, "external/manual position untouched")
+            )
+
     def step(self, dry_run: bool = False) -> Dict[str, Any]:
         """Execute one desk evaluation step (recovery -> monitor -> entry)."""
         now_ist = normalize_ist_dt(self.now_fn()) or _default_now_ist()
@@ -985,12 +1198,14 @@ class McxGoldm5pmBuyerDesk:
             )
             return self._evaluate_entry(now_ist, pair, dry_run=True)
 
+        self._maybe_refresh_daily_session(now_ist)
+
         today_str = now_ist.date().isoformat()
         if self.state.trade_date != today_str and self.state.status == "IDLE":
             self.state.reset_day(today_str)
             self.save_state()
 
-        if self.state.unresolved_order_id or self.state.unresolved_order_side.startswith("UNCONFIRMED_"):
+        if self.state.unresolved_order_id or self.state.unresolved_order_side in ("UNCONFIRMED_ENTRY", "UNCONFIRMED_EXIT"):
             recovered = self._recover_unresolved_order(now_ist)
             if recovered is not None:
                 return recovered
@@ -999,7 +1214,7 @@ class McxGoldm5pmBuyerDesk:
             self.state.status in ("ENTERING", "EXITING", "OPEN")
             and self.state.filled_qty == 0
             and not self.state.unresolved_order_id
-            and not self.state.unresolved_order_side.startswith("UNCONFIRMED_")
+            and self.state.unresolved_order_side not in ("UNCONFIRMED_ENTRY", "UNCONFIRMED_EXIT")
         ):
             stale_res = self._recover_stale_state(now_ist)
             if stale_res is not None:
@@ -1013,6 +1228,8 @@ class McxGoldm5pmBuyerDesk:
             dte_min=self.config.dte_min,
             dte_max=self.config.dte_max,
         )
+
+        self._startup_idle_broker_check(now_ist, instruments, pair)
 
         if self.state.status != "IDLE" and self.state.filled_qty > 0:
             return self._monitor_open_position(now_ist, pair)
