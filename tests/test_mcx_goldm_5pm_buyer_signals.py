@@ -6,6 +6,7 @@ import pytest
 
 from strategy.mcx_goldm_5pm_buyer.signals import (
     IST,
+    Mcx5pmBarIndicators,
     compute_dual_ema_ha_indicators,
     evaluate_ema_exit,
     evaluate_entry_signal,
@@ -196,3 +197,98 @@ def test_normalize_ist_dt_and_edge_cases(tmp_path: Path) -> None:
         {"status": "IDLE", "short_tsym": "MCX:GOLDM27JAN130000PE"}
     )
     assert get_active_mcx_spread_symbols(tmp_path) == set()
+
+
+def _make_indicator(
+    bar_dt: datetime,
+    ema8: float,
+    ema21: float,
+    bull_ok: bool,
+    bear_ok: bool,
+    ha_bull: bool,
+    ha_bear: bool,
+) -> Mcx5pmBarIndicators:
+    return Mcx5pmBarIndicators(
+        bar_dt=bar_dt,
+        bar_close_dt=bar_dt + timedelta(minutes=15),
+        open=130000.0,
+        high=130050.0,
+        low=129950.0,
+        close=130000.0,
+        ha_open=130000.0,
+        ha_close=130010.0 if ha_bull else 129990.0,
+        ema8=ema8,
+        ema21=ema21,
+        ema50=129900.0,
+        ema90=129800.0,
+        bull_ok=bull_ok,
+        bear_ok=bear_ok,
+        ha_bull=ha_bull,
+        ha_bear=ha_bear,
+    )
+
+
+def test_evaluate_ema_exit_triggers_and_ha_veto() -> None:
+    bar_dt = datetime(2026, 12, 24, 17, 0, tzinfo=IST)
+    bull_cross_down = _make_indicator(bar_dt, ema8=129990.0, ema21=130000.0, bull_ok=False, bear_ok=False, ha_bull=False, ha_bear=True)
+    bull_equal = _make_indicator(bar_dt, ema8=130000.0, ema21=130000.0, bull_ok=False, bear_ok=False, ha_bull=True, ha_bear=False)
+    bull_above = _make_indicator(bar_dt, ema8=130010.0, ema21=130000.0, bull_ok=True, bear_ok=False, ha_bull=True, ha_bear=False)
+
+    assert evaluate_ema_exit(bull_cross_down, "BULL") is True
+    assert evaluate_ema_exit(bull_equal, "BULL") is False
+    assert evaluate_ema_exit(bull_above, "BULL") is False
+
+    assert evaluate_ema_exit(bull_above, "BEAR") is True
+    assert evaluate_ema_exit(bull_equal, "BEAR") is False
+    assert evaluate_ema_exit(bull_cross_down, "BEAR") is False
+
+    assert evaluate_ema_exit(bull_cross_down, "UNKNOWN") is False
+    assert evaluate_ema_exit(bull_above, "") is False
+
+    # Heikin-Ashi veto blocks BULL EMA transition when ha_bull=False
+    prev_dt = datetime(2026, 12, 24, 16, 45, tzinfo=IST)
+    curr_dt = datetime(2026, 12, 24, 17, 0, tzinfo=IST)
+    prev_flat = _make_indicator(prev_dt, ema8=129995.0, ema21=130000.0, bull_ok=False, bear_ok=False, ha_bull=False, ha_bear=False)
+    curr_bull_no_ha = _make_indicator(curr_dt, ema8=130010.0, ema21=130000.0, bull_ok=True, bear_ok=False, ha_bull=False, ha_bear=True)
+    assert evaluate_entry_signal([prev_flat, curr_bull_no_ha], curr_dt + timedelta(minutes=15, seconds=5)) is None
+
+    # Heikin-Ashi veto blocks BEAR EMA transition when ha_bear=False
+    curr_bear_no_ha = _make_indicator(curr_dt, ema8=129990.0, ema21=130000.0, bull_ok=False, bear_ok=True, ha_bull=True, ha_bear=False)
+    assert evaluate_entry_signal([prev_flat, curr_bear_no_ha], curr_dt + timedelta(minutes=15, seconds=5)) is None
+
+
+def test_evaluate_entry_signal_rejects_stale_bar_mid_window() -> None:
+    start = datetime(2026, 12, 24, 16, 15, tzinfo=IST) - timedelta(minutes=15 * 109)
+    closes = [129000.0 + i * 20.0 for i in range(110)]
+    bars = _make_bars(start, closes, ha_bias=5.0)
+    inds = compute_dual_ema_ha_indicators(bars, min_bars=90)
+    assert inds[-1].bar_close_dt == datetime(2026, 12, 24, 16, 30, tzinfo=IST)
+
+    # Same 16:30 bar evaluated at 19:00 is stale (> 16m old) and must return None
+    assert evaluate_entry_signal(inds, datetime(2026, 12, 24, 19, 0, 5, tzinfo=IST)) is None
+
+
+def test_peer_exclusion_reads_fallback_only_state(tmp_path: Path) -> None:
+    spread_store = JsonStateStore(tmp_path / "mcx_goldm_spread_state.json", enable_fallback=True)
+    buyer_store = JsonStateStore(tmp_path / "mcx_goldm_5pm_buyer_state.json", enable_fallback=True)
+    try:
+        JsonStateStore._atomic_write_json(
+            spread_store.fallback_file,
+            {
+                "status": "OPEN",
+                "short_tsym": "MCX:GOLDM27JAN130000PE",
+                "long_tsym": "MCX:GOLDM27JAN126000PE",
+            },
+        )
+        assert not spread_store.state_file.exists()
+        assert get_active_mcx_spread_symbols(tmp_path) == {"GOLDM27JAN130000PE", "GOLDM27JAN126000PE"}
+
+        JsonStateStore._atomic_write_json(
+            buyer_store.fallback_file,
+            {"status": "OPEN", "opt_tsym": "MCX:GOLDM27JAN131000CE"},
+        )
+        assert not buyer_store.state_file.exists()
+        assert get_active_mcx_5pm_buyer_symbols(tmp_path) == {"GOLDM27JAN131000CE"}
+    finally:
+        spread_store.clear()
+        buyer_store.clear()

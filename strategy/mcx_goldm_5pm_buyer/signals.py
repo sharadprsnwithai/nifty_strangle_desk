@@ -248,6 +248,8 @@ def evaluate_entry_signal(
         return None
     if not (start_t <= bar_close_t <= end_t):
         return None
+    if curr.bar_close_dt > now_norm or (now_norm - curr.bar_close_dt) > timedelta(minutes=BAR_MINUTES, seconds=60):
+        return None
     window_close_grace = datetime.combine(now_norm.date(), end_t, tzinfo=IST) + timedelta(minutes=2)
     if now_norm > window_close_grace or now_norm.time() < start_t:
         return None
@@ -295,7 +297,7 @@ def _load_active_state_symbols(
 ) -> Set[str]:
     """Load bare uppercase option tradingsymbols from a non-IDLE desk state file."""
     base_dir = Path(state_dir) if state_dir is not None else Path("data")
-    data = JsonStateStore(base_dir / state_filename, enable_fallback=False).load()
+    data = JsonStateStore(base_dir / state_filename, enable_fallback=True).load()
     if not isinstance(data, dict) or str(data.get("status") or "IDLE").upper() == "IDLE":
         return set()
     syms: Set[str] = set()
