@@ -1915,6 +1915,53 @@ def test_run_session_passes_min_leg_premium_and_records_switch_note(tmp_path):
     assert "leg LTP &lt; Rs 25" in msg
 
 
+def test_run_strategy_cli_no_telegram_disables_notifier_everywhere(tmp_path):
+    with patch("run_strategy.load_config"), \
+         patch("run_strategy.get_kite_client", return_value=MagicMock()), \
+         patch("run_strategy.TelegramNotifier") as mock_tg_cls, \
+         patch("run_strategy.OrderManager") as mock_om_cls, \
+         patch("run_strategy.StrangleDesk") as mock_desk_cls:
+        mock_desk = MagicMock()
+        mock_desk.state_file = tmp_path / "paper_trades_today.json"
+        mock_desk_cls.return_value = mock_desk
+        exit_code = run_strategy_cli(["--paper", "--no-telegram", "--once"])
+        assert exit_code == 0
+        mock_tg_cls.assert_not_called()
+        assert mock_om_cls.call_args.kwargs["mode"] == "PAPER"
+        assert mock_desk_cls.call_args.kwargs["notifier"] is None
+        assert mock_desk_cls.call_args.kwargs["regime_classifier"].notifier is None
+
+
+def test_run_strategy_cli_no_telegram_fatal_error_sends_no_alert():
+    with patch("run_strategy.load_config"), \
+         patch("run_strategy.get_kite_client", return_value=MagicMock()), \
+         patch("run_strategy.TelegramNotifier") as mock_tg_cls, \
+         patch("run_strategy.OrderManager"), \
+         patch("run_strategy.StrangleDesk") as mock_desk_cls:
+        mock_desk = MagicMock()
+        mock_desk.run_session.side_effect = RuntimeError("boom")
+        mock_desk_cls.return_value = mock_desk
+        exit_code = run_strategy_cli(["--paper", "--no-telegram", "--once"])
+        assert exit_code == 1
+        mock_tg_cls.assert_not_called()
+
+
+def test_run_strategy_cli_telegram_env_override(monkeypatch, tmp_path):
+    monkeypatch.setenv("STRANGLE_TELEGRAM", "false")
+    with patch("run_strategy.load_config"), \
+         patch("run_strategy.get_kite_client", return_value=MagicMock()), \
+         patch("run_strategy.TelegramNotifier") as mock_tg_cls, \
+         patch("run_strategy.StrangleDesk") as mock_desk_cls:
+        mock_desk = MagicMock()
+        mock_desk.state_file = tmp_path / "paper_trades_today.json"
+        mock_desk_cls.return_value = mock_desk
+        assert run_strategy_cli(["--paper", "--once"]) == 0
+        mock_tg_cls.assert_not_called()
+        assert run_strategy_cli(["--paper", "--telegram", "--once"]) == 0
+        mock_tg_cls.assert_called_once()
+
+
+
 
 
 

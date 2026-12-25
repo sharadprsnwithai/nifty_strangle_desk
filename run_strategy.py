@@ -77,6 +77,9 @@ def run_strategy_cli(args=None) -> int:
     parser.add_argument("--skip-event-days", dest="skip_event_days", action="store_true", default=True, help="Skip new entries on NIFTY Budget/Election/RBI MPC event days (default: True)")
     parser.add_argument("--no-skip-event-days", dest="skip_event_days", action="store_false", help="Allow new entries on NIFTY event days")
     parser.add_argument("--candle-interval", type=int, default=int(os.getenv("STRANGLE_CANDLE_INTERVAL", "5")), help="Candle close interval in minutes for PnL/SL/target checks (0 = every poll, default: 5)")
+    telegram_default = os.getenv("STRANGLE_TELEGRAM", "true").lower() in ("true", "1", "yes")
+    parser.add_argument("--telegram", dest="telegram", action="store_true", default=telegram_default, help="Enable Telegram alert notifications (default: True)")
+    parser.add_argument("--no-telegram", dest="telegram", action="store_false", help="Disable all Telegram alert notifications for StrangleDesk")
 
     parsed = parser.parse_args(args)
     if parsed.no_sl:
@@ -96,7 +99,11 @@ def run_strategy_cli(args=None) -> int:
         ignore_holidays=parsed.ignore_holidays
     )
 
-    notifier = TelegramNotifier(bot_token=config.telegram_bot_token, chat_id=config.telegram_chat_id)
+    notifier = (
+        TelegramNotifier(bot_token=config.telegram_bot_token, chat_id=config.telegram_chat_id)
+        if parsed.telegram
+        else None
+    )
 
     state_file_path = None
     if parsed.state_file:
@@ -144,7 +151,7 @@ def run_strategy_cli(args=None) -> int:
         logger.warning("Per-leg stop is disabled; portfolio max-loss trigger Rs %.0f remains active.", parsed.strategy_max_loss)
     logger.info(
         "Strangle config | mode=%s lots=%d max_loss=Rs %.0f use_leg_sl=%s trail_to_cost=%s "
-        "strike_mode=%s atr_mult=%.2f min_leg_prem=Rs %.1f morning_filter=%s (%.2f%%) exit_time=%s state_file=%s",
+        "strike_mode=%s atr_mult=%.2f min_leg_prem=Rs %.1f morning_filter=%s (%.2f%%) exit_time=%s telegram=%s state_file=%s",
         mode,
         parsed.lots,
         parsed.strategy_max_loss,
@@ -156,6 +163,7 @@ def run_strategy_cli(args=None) -> int:
         parsed.morning_filter,
         parsed.morning_filter_pct,
         parsed.exit_time,
+        parsed.telegram,
         desk.state_file,
     )
 
