@@ -16,7 +16,7 @@ ACTIVE_LOG_NAMES: Set[str] = {
     "etf_swing.log",
     "orb_option_seller_desk.log",
     "mcx_goldm_spread_desk.log",
-    "hb_put_seller_desk.log",
+    "hb_stock_seller_desk.log",
 }
 
 

@@ -6,7 +6,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from contextlib import contextmanager
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from kiteconnect import KiteConnect
 from kiteconnect.exceptions import TokenException
 from config import load_config, KiteConfig
@@ -21,6 +21,8 @@ LOGIN_FAILURE_COOLDOWN_SECONDS = 30.0
 SAFE_RETRY_METHODS = frozenset({
     "profile",
     "margins",
+    "order_margins",
+    "basket_order_margins",
     "orders",
     "order_history",
     "trades",
@@ -308,6 +310,56 @@ class ManagedKiteClient:
                 self._needs_validation = False
                 return True
 
+    def _invoke_safe(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        """Invoke a read-only KiteConnect method with shared session sync and single token recovery."""
+        self._sync_from_shared_session()
+        token_used = self._current_token
+        try:
+            return getattr(self._kite, name)(*args, **kwargs)
+        except Exception as e:
+            if not is_token_error(e):
+                raise
+            logger.warning("[KITE] Token error on %s(): %s. Recovering shared session...", name, e)
+            self._recover_session(failed_token=token_used)
+            return getattr(self._kite, name)(*args, **kwargs)
+
+    # Explicit forwarding methods so runtime Protocol checks (PositionBook, QuoteFeed,
+    # MarginEstimator) succeed cleanly under Python 3.12+ without __getattr__ bypasses.
+    def ltp(self, *instruments: Any) -> Dict[str, Any]:
+        return dict(self._invoke_safe("ltp", *instruments) or {})
+
+    def quote(self, *instruments: Any) -> Dict[str, Any]:
+        return dict(self._invoke_safe("quote", *instruments) or {})
+
+    def ohlc(self, *instruments: Any) -> Dict[str, Any]:
+        return dict(self._invoke_safe("ohlc", *instruments) or {})
+
+    def historical_data(self, *args: Any, **kwargs: Any) -> Any:
+        return self._invoke_safe("historical_data", *args, **kwargs)
+
+    def instruments(self, exchange: Optional[str] = None) -> List[Dict[str, Any]]:
+        res = self._invoke_safe("instruments", exchange) if exchange is not None else self._invoke_safe("instruments")
+        return list(res or [])
+
+    def positions(self) -> Dict[str, Any]:
+        return dict(self._invoke_safe("positions") or {})
+
+    def orders(self) -> List[Dict[str, Any]]:
+        return list(self._invoke_safe("orders") or [])
+
+    def order_history(self, order_id: Any) -> List[Dict[str, Any]]:
+        return list(self._invoke_safe("order_history", order_id) or [])
+
+    def trades(self) -> List[Dict[str, Any]]:
+        return list(self._invoke_safe("trades") or [])
+
+    def margins(self, segment: Optional[str] = None) -> Dict[str, Any]:
+        res = self._invoke_safe("margins", segment) if segment is not None else self._invoke_safe("margins")
+        return dict(res or {})
+
+    def order_margins(self, params: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return list(self._invoke_safe("order_margins", params) or [])
+
     def __getattr__(self, name: str) -> Any:
         attr = getattr(self._kite, name)
         if not callable(attr):
@@ -315,16 +367,7 @@ class ManagedKiteClient:
 
         if name in SAFE_RETRY_METHODS:
             def _safe_wrapped(*args: Any, **kwargs: Any) -> Any:
-                self._sync_from_shared_session()
-                token_used = self._current_token
-                try:
-                    return getattr(self._kite, name)(*args, **kwargs)
-                except Exception as e:
-                    if not is_token_error(e):
-                        raise
-                    logger.warning("[KITE] Token error on %s(): %s. Recovering shared session...", name, e)
-                    self._recover_session(failed_token=token_used)
-                    return getattr(self._kite, name)(*args, **kwargs)
+                return self._invoke_safe(name, *args, **kwargs)
 
             return _safe_wrapped
 

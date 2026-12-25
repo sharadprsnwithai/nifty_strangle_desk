@@ -12,6 +12,13 @@ class PositionBook(Protocol):
 
 
 @runtime_checkable
+class MarginEstimator(Protocol):
+    """Optional broker port for querying live SPAN+ELM order margins."""
+
+    def order_margins(self, params: List[Dict[str, Any]]) -> List[Dict[str, Any]]: ...
+
+
+@runtime_checkable
 class QuoteFeed(Protocol):
     """Minimal broker port required to query quotes, bars, and instruments."""
 

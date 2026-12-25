@@ -383,6 +383,178 @@ def format_mcx_spread_exit(
     )
 
 
+def format_hb_stock_entry(
+    mode: str,
+    underlying: str,
+    opt_tsym: str,
+    qty: int,
+    lots: int,
+    entry_price: float,
+    spot: float,
+    ema20_h: float,
+    ema200: float,
+    w_rsi: float,
+    beta60: float,
+    dte_t: int,
+    expiry: Any,
+    otm_pct: float = 0.04,
+) -> str:
+    """Format a Telegram notification for a Short Put entry on the HB Stock Seller desk."""
+    credit_rs = entry_price * qty
+    otm_int = int(round(otm_pct * 100))
+    return (
+        f"🟢 <b>[HB-STOCK-{html.escape(mode)}] {html.escape(underlying)} SHORT {otm_int}%-OTM PE ENTRY</b>\n"
+        f"• <b>SELL:</b> <code>{html.escape(opt_tsym)}</code> x {qty} ({lots} lots) @ ₹{entry_price:,.2f} "
+        f"(Credit ₹{credit_rs:,.0f})\n"
+        f"• <b>Spot:</b> {spot:,.1f} (&gt; 20EMA-H {ema20_h:,.1f} &amp; 200EMA {ema200:,.1f})\n"
+        f"• <b>Wk-RSI:</b> {w_rsi:.1f} | <b>Beta60:</b> {beta60:.2f} | <b>DTE:</b> {dte_t}t ({html.escape(str(expiry))})"
+    )
+
+
+def format_hb_stock_exit(
+    mode: str,
+    underlying: str,
+    reason: str,
+    opt_tsym: str,
+    qty: int,
+    entry_px: float,
+    exit_px: float,
+    net_pnl: float,
+    costs: float,
+    hold_days: int,
+) -> str:
+    """Format a Telegram notification for a Short Put exit on the HB Stock Seller desk."""
+    emoji = "✅" if net_pnl >= 0 else "❌"
+    return (
+        f"{emoji} <b>[HB-STOCK-{html.escape(mode)}] {html.escape(underlying)} EXIT ({html.escape(reason)})</b>\n"
+        f"• <b>Contract:</b> <code>{html.escape(opt_tsym)}</code> x {qty}\n"
+        f"• <b>Entry:</b> ₹{entry_px:,.2f} → <b>Exit:</b> ₹{exit_px:,.2f} | <b>Hold:</b> {hold_days}d\n"
+        f"• <b>Costs:</b> ₹{costs:,.2f} | <b>Net P&amp;L:</b> ₹{net_pnl:+,.2f}"
+    )
+
+
+def format_hb_stock_partial(mode: str, side: str, opt_tsym: str, filled: int, target: int) -> str:
+    """Format a partial fill alert for HB Stock Seller desk."""
+    return (
+        f"⚠️ <b>[HB-STOCK-{html.escape(mode)}] {html.escape(side)} PARTIAL</b>: "
+        f"<code>{html.escape(opt_tsym)}</code> filled {filled}/{target}"
+    )
+
+
+def format_hb_stock_unresolved(mode: str, side: str, opt_tsym: str, detail: str) -> str:
+    """Format an unresolved order alert for HB Stock Seller desk."""
+    return (
+        f"⚠️ <b>[HB-STOCK-{html.escape(mode)}] UNRESOLVED {html.escape(side)}</b>: "
+        f"<code>{html.escape(opt_tsym)}</code>\n{html.escape(detail)}"
+    )
+
+
+def format_hb_stock_already_flat(underlying: str, opt_tsym: str, reason: str, est_pnl: float) -> str:
+    """Format an already-flat broker notice before exit."""
+    return (
+        f"ℹ️ <b>[HB-STOCK] {html.escape(underlying)} ALREADY FLAT ({html.escape(reason)})</b>\n"
+        f"<code>{html.escape(opt_tsym)}</code> had 0 short qty at broker. Est P&amp;L: ₹{est_pnl:+,.2f}"
+    )
+
+
+def format_hb_stock_reconciled(underlying: str, opt_tsym: str, detail: str) -> str:
+    """Format a broker position reconciliation alert."""
+    return (
+        f"🔄 <b>[HB-STOCK] {html.escape(underlying)} RECONCILED</b>: "
+        f"<code>{html.escape(opt_tsym)}</code> — {html.escape(detail)}"
+    )
+
+
+def format_hb_stock_universe_refresh(count: int, top_summary: str) -> str:
+    """Format a weekly High-Beta universe refresh summary."""
+    return (
+        f"📋 <b>[HB-STOCK] Universe Refreshed ({count} F&amp;O stocks)</b>\n"
+        f"{html.escape(top_summary)}"
+    )
+
+
+def format_hb_stock_regime_skip(
+    mode: str,
+    reasons: Any,
+    spot: float,
+    ema50: float,
+    vix: float,
+    vix_ma5: float,
+) -> str:
+    """Format a regime gate skip alert for Bull Short Puts."""
+    reason_str = "; ".join(str(r) for r in reasons) if isinstance(reasons, (list, tuple)) else str(reasons)
+    return (
+        f"🛡️ <b>[HB-STOCK-{html.escape(mode)}] ENTRY SCAN SKIPPED (REGIME GATE)</b>: {html.escape(reason_str)}\n"
+        f"• <b>NIFTY:</b> {spot:,.1f} (50EMA {ema50:,.1f}) | <b>VIX:</b> {vix:.2f} (5D MA {vix_ma5:.2f})"
+    )
+
+
+def format_hb_stock_earnings_skip(mode: str, skipped: Any) -> str:
+    """Format an earnings guard skip summary."""
+    if isinstance(skipped, (list, tuple)):
+        items = ", ".join(f"{html.escape(str(sym))} ({html.escape(str(dt))})" for sym, dt in skipped)
+    else:
+        items = html.escape(str(skipped))
+    return f"📆 <b>[HB-STOCK-{html.escape(mode)}] RESULTS GUARD (EARNINGS AVOIDED)</b>: {items}"
+
+
+def format_hb_stock_error(err_msg: str) -> str:
+    """Format an unhandled loop error alert for HB Stock Seller desk."""
+    return f"🚨 <b>[HB-STOCK] Desk Error</b>: {html.escape(err_msg)}"
+
+
+def format_hb_bear_spread_entry(
+    mode: str,
+    underlying: str,
+    short_tsym: str,
+    long_tsym: str,
+    qty: int,
+    lots: int,
+    entry_credit: float,
+    short_px: float,
+    long_px: float,
+    spot: float,
+    ema20: float,
+    ema50: float,
+    vix: float,
+    dte_t: int,
+    expiry: Any,
+) -> str:
+    """Format a Telegram notification for a Bear Call Credit Spread entry."""
+    credit_rs = entry_credit * qty
+    return (
+        f"🔴 <b>[HB-STOCK-BEAR-{html.escape(mode)}] {html.escape(underlying)} CALL SPREAD ENTRY</b>\n"
+        f"• <b>SELL Short:</b> <code>{html.escape(short_tsym)}</code> x {qty} ({lots} lots) @ ₹{short_px:,.2f}\n"
+        f"• <b>BUY Wing:</b> <code>{html.escape(long_tsym)}</code> x {qty} @ ₹{long_px:,.2f}\n"
+        f"• <b>Net Credit:</b> ₹{entry_credit:,.2f} (₹{credit_rs:,.0f}) | <b>DTE:</b> {dte_t}t ({html.escape(str(expiry))})\n"
+        f"• <b>NIFTY:</b> {spot:,.1f} (&lt; EMA20 {ema20:,.1f} &amp; EMA50 {ema50:,.1f}) | <b>VIX:</b> {vix:.2f}"
+    )
+
+
+def format_hb_bear_spread_exit(
+    mode: str,
+    underlying: str,
+    reason: str,
+    short_tsym: str,
+    long_tsym: str,
+    qty: int,
+    entry_credit: float,
+    exit_debit: float,
+    net_pnl: float,
+    costs: float,
+    hold_days: int,
+) -> str:
+    """Format a Telegram notification for a Bear Call Credit Spread exit."""
+    emoji = "✅" if net_pnl >= 0 else "❌"
+    return (
+        f"{emoji} <b>[HB-STOCK-BEAR-{html.escape(mode)}] {html.escape(underlying)} EXIT ({html.escape(reason)})</b>\n"
+        f"• <b>Short:</b> <code>{html.escape(short_tsym)}</code> | <b>Long:</b> <code>{html.escape(long_tsym)}</code> x {qty}\n"
+        f"• <b>Credit:</b> ₹{entry_credit:,.2f} → <b>Debit:</b> ₹{exit_debit:,.2f} | <b>Hold:</b> {hold_days}d\n"
+        f"• <b>Costs:</b> ₹{costs:,.2f} | <b>Net P&amp;L:</b> ₹{net_pnl:+,.2f}"
+    )
+
+
+
 def format_mcx_spread_error(err_msg: str) -> str:
     return f"🚨 <b>MCX Spread Desk Error</b>: {html.escape(err_msg)}"
 
@@ -401,12 +573,14 @@ def format_hb_put_entry(
     beta60: float,
     dte_trading: int,
     expiry: str,
+    tp_pct: float = 0.60,
 ) -> str:
     credit_rs = fill_px * qty
+    tp_target_px = fill_px * (1.0 - tp_pct)
     return (
         f"🟢 <b>[HB-PUT-{html.escape(mode)}] {html.escape(underlying)} SHORT 4%-OTM PE</b>\n"
         f"• <b>SELL:</b> <code>{html.escape(opt_tsym)}</code> x {lots} lot ({qty} qty) @ ₹{fill_px:,.2f}\n"
-        f"• <b>Credit:</b> ₹{credit_rs:,.0f} | <b>TP Target (60%):</b> ₹{fill_px * 0.40:,.2f}\n"
+        f"• <b>Credit:</b> ₹{credit_rs:,.0f} | <b>TP Target ({tp_pct * 100:.0f}%):</b> ₹{tp_target_px:,.2f}\n"
         f"• <b>Expiry:</b> {html.escape(expiry)} ({dte_trading} trading DTE)\n"
         f"• <b>Spot:</b> ₹{spot:,.2f} | <b>EMA20-Low SL:</b> ₹{ema20_low:,.2f} | <b>EMA200:</b> ₹{ema200:,.2f}\n"
         f"• <b>Weekly RSI14:</b> {weekly_rsi:.1f} | <b>Beta60:</b> {beta60:.2f}"

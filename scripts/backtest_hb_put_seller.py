@@ -23,9 +23,9 @@ if str(ROOT_DIR) not in sys.path:
 from kite import get_kite_client
 from strategy.costs import calculate_trade_costs
 from strategy.event_calendar import event_day_name
-from strategy.hb_put_seller.models import HbPutSellerConfig
-from strategy.hb_put_seller.sectors import KNOWN_FNO_SECTORS
-from strategy.hb_put_seller.signals import INDIA_VIX_TOKEN
+from strategy.hb_stock_seller.models import HbStockSellerConfig as HbPutSellerConfig
+from strategy.hb_stock_seller.sectors import KNOWN_FNO_SECTORS
+from strategy.hb_stock_seller.signals import INDIA_VIX_TOKEN
 from strategy.holidays import is_nse_holiday
 from strategy.indicators import NIFTY_INDEX_TOKEN, compute_rsi14
 from strategy.options_model import black_76_price

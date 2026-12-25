@@ -1,12 +1,12 @@
-"""Broad economic NSE F&O sector classification for HB Put Seller concentration limits."""
+"""Broad economic NSE F&O sector classification for HB Stock Seller concentration limits."""
 from __future__ import annotations
 
 import logging
 from typing import Callable, Dict, Optional, Tuple
 
-from strategy.hb_put_seller.models import UniverseSnapshot
+from strategy.hb_stock_seller.models import UniverseSnapshot
 
-logger = logging.getLogger("strategy.hb_put_seller.sectors")
+logger = logging.getLogger("strategy.hb_stock_seller.sectors")
 
 # Fast-path deterministic mapping grouping Banks + NBFCs + Brokers + Insurers into FINANCIALS.
 KNOWN_FNO_SECTORS: Dict[str, str] = {

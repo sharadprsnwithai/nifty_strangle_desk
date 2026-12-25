@@ -22,19 +22,21 @@ def _normalize_side(side: str) -> str:
     return side_norm
 
 
-def get_broker_net_position(kite: Any, symbol: str, side: str = "SHORT") -> Tuple[int, float]:
-    """
-    Query net broker positions for `symbol` on the requested `side` ('SHORT' or 'LONG').
-    Returns `(held_qty, avg_price)` where `held_qty > 0` when net on that side, else `(0, 0.0)`.
-    Raises any broker read exception (including TokenException) to the caller.
-    """
+def compute_net_position_from_rows(
+    net_positions: Any,
+    symbol: str,
+    side: str = "SHORT",
+) -> Tuple[int, float]:
+    """Compute `(held_qty, avg_price)` for `symbol` on `side` from a broker `net` rows sequence."""
     side_norm = _normalize_side(side)
     tsym = strip_exchange_prefix(symbol)
-    net_positions = kite.positions().get("net", [])
+    rows = net_positions or []
     total_qty = 0
     weighted_val = 0.0
     total_side_rows_qty = 0
-    for pos in net_positions:
+    for pos in rows:
+        if not isinstance(pos, dict):
+            continue
         if pos.get("tradingsymbol") == tsym:
             qty = int(pos.get("quantity") or 0)
             total_qty += qty
@@ -48,6 +50,18 @@ def get_broker_net_position(kite: Any, symbol: str, side: str = "SHORT") -> Tupl
         return 0, 0.0
     avg_px = (weighted_val / total_side_rows_qty) if total_side_rows_qty > 0 else 0.0
     return abs(total_qty), avg_px
+
+
+def get_broker_net_position(kite: Any, symbol: str, side: str = "SHORT") -> Tuple[int, float]:
+    """
+    Query net broker positions for `symbol` on the requested `side` ('SHORT' or 'LONG').
+    Returns `(held_qty, avg_price)` where `held_qty > 0` when net on that side, else `(0, 0.0)`.
+    Raises any broker read exception (including TokenException) to the caller.
+    """
+    side_norm = _normalize_side(side)
+    raw_book = kite.positions()
+    net_positions = (raw_book.get("net") if isinstance(raw_book, dict) else None) or []
+    return compute_net_position_from_rows(net_positions, symbol, side=side_norm)
 
 
 def get_broker_net_short(kite: Any, symbol: str) -> Tuple[int, float]:
@@ -80,7 +94,8 @@ def reconcile_pre_exit_position(
     tsym = strip_exchange_prefix(symbol)
     prefix = f"{label}: " if label else ""
     try:
-        net_positions = kite.positions().get("net", [])
+        raw_book = kite.positions()
+        net_positions = raw_book.get("net", []) if isinstance(raw_book, dict) else []
         if isinstance(net_positions, list):
             if not net_positions:
                 logger.warning(

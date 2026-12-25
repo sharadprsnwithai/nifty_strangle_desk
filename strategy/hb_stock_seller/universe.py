@@ -4,21 +4,19 @@ from __future__ import annotations
 import logging
 import time as time_mod
 from datetime import date, datetime, timedelta
-from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
-import numpy as np
 import pandas as pd
 
 from kite.client import is_token_error
-from strategy.hb_put_seller.models import HbPutSellerConfig, UniverseSnapshot, UniverseStock
-from strategy.hb_put_seller.sectors import backfill_universe_sectors, resolve_stock_sector
+from strategy.hb_stock_seller.models import HbStockSellerConfig, UniverseSnapshot, UniverseStock
+from strategy.hb_stock_seller.sectors import backfill_universe_sectors, resolve_stock_sector
 from strategy.indicators import NIFTY_INDEX_TOKEN
 from strategy.protocols import QuoteFeed
 from strategy.state_store import JsonStateStore
 
-logger = logging.getLogger("strategy.hb_put_seller.universe")
+logger = logging.getLogger("strategy.hb_stock_seller.universe")
 _IST = ZoneInfo("Asia/Kolkata")
 _INDEX_UNDERLYINGS = frozenset({"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SENSEX", "BANKEX"})
 
@@ -93,7 +91,7 @@ class HighBetaUniverseManager:
     def __init__(
         self,
         kite: QuoteFeed,
-        config: HbPutSellerConfig,
+        config: HbStockSellerConfig,
         state_store: Optional[JsonStateStore] = None,
         sleep_fn: Callable[[float], Any] = time_mod.sleep,
         rate_limit_sec: float = 0.36,

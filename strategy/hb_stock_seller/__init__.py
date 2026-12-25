@@ -1,0 +1,71 @@
+"""High-Beta Stock Seller Desk (Bull Short Puts + Bear NIFTY Call Credit Spreads)."""
+from strategy.hb_stock_seller.desk import HbPutSellerDesk, HbStockSellerDesk
+from strategy.hb_stock_seller.executor import HbPutExecutor, HbStockExecutor, LegExecutionResult, URGENT_EXIT_REASONS
+from strategy.hb_stock_seller.models import (
+    BearCallSpreadPosition,
+    HbPutDeskState,
+    HbPutSellerConfig,
+    HbStockDeskState,
+    HbStockSellerConfig,
+    ShortPutPosition,
+    UniverseSnapshot,
+    UniverseStock,
+)
+from strategy.hb_stock_seller.sectors import KNOWN_FNO_SECTORS, backfill_universe_sectors, resolve_stock_sector
+from strategy.hb_stock_seller.signals import (
+    BearCallSpreadCandidate,
+    DailySignalSnapshot,
+    INDIA_VIX_SYMBOL,
+    INDIA_VIX_TOKEN,
+    NIFTY_50_SYMBOL,
+    PutOptionCandidate,
+    compute_daily_and_weekly_indicators,
+    estimate_option_iv,
+    estimate_put_iv,
+    evaluate_nifty_ema50_gate,
+    evaluate_nifty_ema_state,
+    evaluate_vix_spike_gate,
+    select_4otm_put_contract,
+    select_nifty_bear_call_spread,
+)
+from strategy.hb_stock_seller.spread_executor import BEAR_URGENT_EXIT_REASONS, BearSpreadExecutor, SpreadExecutionResult
+from strategy.hb_stock_seller.universe import HighBetaUniverseManager, compute_ols_beta
+
+__all__ = [
+    "BEAR_URGENT_EXIT_REASONS",
+    "BearCallSpreadCandidate",
+    "BearCallSpreadPosition",
+    "BearSpreadExecutor",
+    "DailySignalSnapshot",
+    "HbPutDeskState",
+    "HbPutExecutor",
+    "HbPutSellerConfig",
+    "HbPutSellerDesk",
+    "HbStockDeskState",
+    "HbStockExecutor",
+    "HbStockSellerConfig",
+    "HbStockSellerDesk",
+    "HighBetaUniverseManager",
+    "INDIA_VIX_SYMBOL",
+    "INDIA_VIX_TOKEN",
+    "KNOWN_FNO_SECTORS",
+    "LegExecutionResult",
+    "NIFTY_50_SYMBOL",
+    "PutOptionCandidate",
+    "ShortPutPosition",
+    "SpreadExecutionResult",
+    "URGENT_EXIT_REASONS",
+    "UniverseSnapshot",
+    "UniverseStock",
+    "backfill_universe_sectors",
+    "compute_daily_and_weekly_indicators",
+    "compute_ols_beta",
+    "estimate_option_iv",
+    "estimate_put_iv",
+    "evaluate_nifty_ema50_gate",
+    "evaluate_nifty_ema_state",
+    "evaluate_vix_spike_gate",
+    "resolve_stock_sector",
+    "select_4otm_put_contract",
+    "select_nifty_bear_call_spread",
+]
