@@ -227,6 +227,15 @@ def _maybe_warmup_session(
         return last_warmup_date
 
 
+def _send_error_alert(desk: Nifty180BuyerDesk, detail: str) -> None:
+    if not desk.config.telegram_enabled or desk.notifier is None:
+        return
+    try:
+        desk.notifier.send_message(format_nifty_180_error(detail))
+    except Exception as notify_err:
+        logger.warning("[N180-%s] Telegram error alert failed: %s", desk.config.mode, notify_err)
+
+
 def run_loop(
     desk: Nifty180BuyerDesk,
     poll_seconds: int,
@@ -276,13 +285,10 @@ def run_loop(
                             desk.order_manager.kite = refreshed
                 except Exception as ref_err:
                     logger.error("[N180-%s] Session refresh failed: %s", desk.config.mode, ref_err)
+                    _send_error_alert(desk, f"Session refresh failed: {ref_err}")
             else:
                 logger.exception("[N180-%s] Unhandled loop error: %s", desk.config.mode, exc)
-                if desk.config.telegram_enabled and desk.notifier is not None:
-                    try:
-                        desk.notifier.send_message(format_nifty_180_error(str(exc)))
-                    except Exception:
-                        pass
+                _send_error_alert(desk, str(exc))
         if max_steps is not None and steps >= max_steps:
             break
         sleep_fn(float(poll_seconds))

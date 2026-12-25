@@ -831,3 +831,237 @@ def test_reconcile_unresolved_preserves_recorded_and_exit_px_on_zero_avg_px() ->
     assert pos3.exit_filled_qty == 260
     assert pos3.exit_price == pytest.approx(224.0)
 
+
+def test_cancel_unconfirmed_working_orders_defers_on_non_list_orders_payload() -> None:
+    cfg = Nifty180BuyerConfig(mode="LIVE", product="MIS")
+    om = StubOrderPort("LIVE")
+    pos = _make_position(filled_qty=650, entry_price=185.0, sl_price=165.0, tp_price=225.0)
+    pos.unresolved_order_id = "UNCONFIRMED_EXIT"
+    pos.unresolved_order_side = "EXIT"
+    state = Nifty180BuyerState(date="2026-12-25", mode="LIVE", status="EXITING", position=pos)
+    ex = Long180Executor(om, cfg, fill_timeout_sec=0.01, poll_sleep_sec=0.002)
+
+    # 1. Initial orders() returns None / non-list dict -> must defer UNRESOLVED
+    bad_payloads: List[Any] = [None, {"orders": []}]
+    for bad_payload in bad_payloads:
+        kite_bad = MagicMock()
+        kite_bad.orders.return_value = bad_payload
+        kite_bad.positions.return_value = {"net": []}
+        out_bad = ex.reconcile_unresolved(pos, kite=kite_bad, state=state)
+        assert out_bad.unresolved is True and out_bad.status == "UNRESOLVED"
+        assert "invalid orders() payload" in out_bad.message
+        kite_bad.positions.assert_not_called()
+
+    # 2. Initial orders() sees open order, cancels it, but post-cancel refresh returns non-list -> must defer UNRESOLVED
+    kite_refresh_bad = MagicMock()
+    kite_refresh_bad.orders.side_effect = [
+        [
+            {
+                "order_id": "ORD_OPEN_SELL",
+                "tradingsymbol": "NIFTY26DEC24500CE",
+                "transaction_type": "SELL",
+                "product": "MIS",
+                "status": "OPEN",
+            }
+        ],
+        None,
+    ]
+    kite_refresh_bad.positions.return_value = {"net": []}
+    out_ref = ex.reconcile_unresolved(pos, kite=kite_refresh_bad, state=state)
+    assert out_ref.unresolved is True and out_ref.status == "UNRESOLVED"
+    assert "ORD_OPEN_SELL" in om.cancelled_ids
+    assert "invalid orders() payload" in out_ref.message
+    kite_refresh_bad.positions.assert_not_called()
+
+
+def test_real_order_manager_two_slice_buy_failure_recovers_without_double_buy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("strategy.order_manager._FREEZE_QTY_BY_PREFIX", (("NIFTY", 325, True),))
+    cfg = Nifty180BuyerConfig(mode="LIVE", product="MIS", lots=10, sl_points=20.0, tp_points=40.0)
+
+    class TwoSliceBuyFailBroker:
+        EXCHANGE_NFO = "NFO"
+        PRODUCT_MIS = "MIS"
+        VALIDITY_DAY = "DAY"
+        VARIETY_REGULAR = "regular"
+        TRANSACTION_TYPE_SELL = "SELL"
+        TRANSACTION_TYPE_BUY = "BUY"
+        ORDER_TYPE_LIMIT = "LIMIT"
+        ORDER_TYPE_MARKET = "MARKET"
+
+        def __init__(self, *, slice2_landed: bool) -> None:
+            self.slice2_landed = slice2_landed
+            self.place_calls = 0
+            self.cancel_calls: List[str] = []
+            self.open_orders: List[Dict[str, Any]] = []
+
+        def place_order(self, **kwargs: Any) -> str:
+            self.place_calls += 1
+            if self.place_calls == 1:
+                return "SL_B1"
+            raise RuntimeError("socket timeout on buy slice 2")
+
+        def order_history(self, order_id: str) -> List[Dict[str, Any]]:
+            if order_id == "SL_B1":
+                return [
+                    {
+                        "order_id": "SL_B1",
+                        "status": "COMPLETE",
+                        "filled_quantity": 325,
+                        "pending_quantity": 0,
+                        "average_price": 184.0,
+                    }
+                ]
+            return []
+
+        def cancel_order(self, variety: str, order_id: str) -> None:
+            self.cancel_calls.append(order_id)
+
+        def orders(self) -> List[Dict[str, Any]]:
+            return [dict(row) for row in self.open_orders]
+
+        def positions(self) -> Dict[str, Any]:
+            if self.slice2_landed:
+                return {
+                    "net": [
+                        {
+                            "tradingsymbol": "NIFTY26DEC24500CE",
+                            "product": "MIS",
+                            "quantity": 650,
+                            "average_price": 185.0,
+                        }
+                    ]
+                }
+            return {
+                "net": [
+                    {
+                        "tradingsymbol": "NIFTY26DEC24500CE",
+                        "product": "MIS",
+                        "quantity": 325,
+                        "average_price": 184.0,
+                    }
+                ]
+            }
+
+    # Scenario A: slice 1 filled 325, slice 2 timed out without landing on broker -> adopts 325 PARTIAL
+    br_a = TwoSliceBuyFailBroker(slice2_landed=False)
+    om_a = OrderManager(mode="LIVE", kite=br_a, product="MIS")
+    ex_a = Long180Executor(om_a, cfg, fill_timeout_sec=0.01, poll_sleep_sec=0.002)
+    pos_a = _make_position()
+    state_a = Nifty180BuyerState(date="2026-12-25", mode="LIVE", status="WATCHING", position=pos_a)
+
+    out_a1 = ex_a.enter_long(pos_a, 185.0, state=state_a)
+    assert out_a1.unresolved is True and out_a1.status == "UNRESOLVED"
+    assert pos_a.unresolved_order_id == "UNCONFIRMED_ENTRY"
+    assert br_a.place_calls == 2
+
+    out_a2 = ex_a.reconcile_unresolved(pos_a, kite=br_a, state=state_a)
+    assert out_a2.success is True and out_a2.status == "PARTIAL"
+    assert br_a.place_calls == 2  # NO double-buy!
+    assert pos_a.filled_qty == 325 and pos_a.lots == 5
+    assert pos_a.entry_price == pytest.approx(184.0)
+    assert pos_a.sl_price == pytest.approx(164.0) and pos_a.tp_price == pytest.approx(224.0)
+    assert state_a.status == "OPEN"
+
+    # Scenario B: slice 2 actually landed on broker -> reconcile adopts full 650 without double-buy
+    br_b = TwoSliceBuyFailBroker(slice2_landed=True)
+    om_b = OrderManager(mode="LIVE", kite=br_b, product="MIS")
+    ex_b = Long180Executor(om_b, cfg, fill_timeout_sec=0.01, poll_sleep_sec=0.002)
+    pos_b = _make_position()
+    state_b = Nifty180BuyerState(date="2026-12-25", mode="LIVE", status="WATCHING", position=pos_b)
+
+    out_b1 = ex_b.enter_long(pos_b, 185.0, state=state_b)
+    assert out_b1.unresolved is True
+    out_b2 = ex_b.enter_long(pos_b, 185.0, state=state_b)  # calling enter_long again reconciles instead of re-buying
+    assert out_b2.success is True and out_b2.status == "COMPLETE"
+    assert br_b.place_calls == 2  # NO double-buy!
+    assert pos_b.filled_qty == 650 and pos_b.lots == 10
+    assert pos_b.entry_price == pytest.approx(185.0)
+    assert state_b.status == "OPEN"
+
+
+def test_exit_long_token_exception_in_market_escalation_preserves_limit_partial_and_recovers() -> None:
+    cfg = Nifty180BuyerConfig(mode="LIVE", product="MIS")
+
+    # Scenario A: LIMIT fills 260 @ 164.0, MARKET escalation raises TokenException (never landed),
+    # recovery preserves 260 partial fill and sells ONLY remaining 390 @ 162.0
+    om_a = StubOrderPort("LIVE")
+    kite_a = MagicMock()
+    kite_a.orders.return_value = []
+    kite_a.positions.side_effect = [
+        {"net": [{"tradingsymbol": "NIFTY26DEC24500CE", "product": "MIS", "quantity": 650, "average_price": 185.0}]},
+        {"net": [{"tradingsymbol": "NIFTY26DEC24500CE", "product": "MIS", "quantity": 390, "average_price": 185.0}]},
+        {"net": [{"tradingsymbol": "NIFTY26DEC24500CE", "product": "MIS", "quantity": 390, "average_price": 185.0}]},
+    ]
+    om_a.kite = kite_a
+    om_a.status_map["ORD_LIM_PART"] = [
+        {"order_id": "ORD_LIM_PART", "status": "CANCELLED", "filled_quantity": 260, "average_price": 164.0}
+    ]
+    om_a.status_map["ORD_MKT_RETRY"] = [
+        {"order_id": "ORD_MKT_RETRY", "status": "COMPLETE", "filled_quantity": 390, "average_price": 162.0}
+    ]
+    om_a.next_sell_behaviors.extend(
+        [
+            {"order_id": "ORD_LIM_PART", "status": "SUBMITTED"},
+            TokenException("token expired on secondary MARKET escalation"),
+            {"order_id": "ORD_MKT_RETRY", "status": "SUBMITTED"},
+        ]
+    )
+
+    pos_a = _make_position(filled_qty=650, entry_price=185.0, sl_price=165.0, tp_price=225.0)
+    pos_a.last_bid = 163.0
+    state_a = Nifty180BuyerState(date="2026-12-25", mode="LIVE", status="OPEN", position=pos_a)
+    ex_a = Long180Executor(om_a, cfg, fill_timeout_sec=0.01, poll_sleep_sec=0.002)
+
+    with pytest.raises(TokenException):
+        ex_a.exit_long(pos_a, 164.0, "SL_HIT", kite=kite_a, state=state_a)
+    assert pos_a.unresolved_order_id == "UNCONFIRMED_EXIT"
+    assert pos_a.exit_filled_qty == 260
+    assert pos_a.exit_price == pytest.approx(164.0)
+    assert pos_a.remaining_qty == 390
+    assert state_a.status == "EXITING"
+
+    out_a = ex_a.exit_long(pos_a, 162.0, "SL_HIT", kite=kite_a, state=state_a)
+    assert out_a.success is True and out_a.status == "COMPLETE"
+    assert len(om_a.sell_calls) == 3  # initial LIMIT(650), failed MARKET(390), retry LIMIT(390) - NO double-sell of 650!
+    assert om_a.sell_calls[2]["quantity"] == 390
+    assert pos_a.exit_filled_qty == 650 and pos_a.remaining_qty == 0
+    assert pos_a.exit_price == pytest.approx((260 * 164.0 + 390 * 162.0) / 650.0)
+    assert state_a.status == "COMPLETED"
+
+    # Scenario B: MARKET escalation actually landed and flattened broker before TokenException raised
+    om_b = StubOrderPort("LIVE")
+    kite_b = MagicMock()
+    kite_b.orders.return_value = []
+    kite_b.positions.side_effect = [
+        {"net": [{"tradingsymbol": "NIFTY26DEC24500CE", "product": "MIS", "quantity": 650, "average_price": 185.0}]},
+        {"net": [{"tradingsymbol": "OTHER", "product": "MIS", "quantity": 1}]},
+    ]
+    om_b.kite = kite_b
+    om_b.status_map["ORD_LIM_B"] = [
+        {"order_id": "ORD_LIM_B", "status": "CANCELLED", "filled_quantity": 260, "average_price": 164.0}
+    ]
+    om_b.next_sell_behaviors.extend(
+        [
+            {"order_id": "ORD_LIM_B", "status": "SUBMITTED"},
+            TokenException("token expired right after MARKET fill"),
+        ]
+    )
+
+    pos_b = _make_position(filled_qty=650, entry_price=185.0, sl_price=165.0, tp_price=225.0)
+    pos_b.last_bid = 162.0
+    state_b = Nifty180BuyerState(date="2026-12-25", mode="LIVE", status="OPEN", position=pos_b)
+    ex_b = Long180Executor(om_b, cfg, fill_timeout_sec=0.01, poll_sleep_sec=0.002)
+
+    with pytest.raises(TokenException):
+        ex_b.exit_long(pos_b, 164.0, "SL_HIT", kite=kite_b, state=state_b)
+    assert pos_b.exit_filled_qty == 260 and pos_b.remaining_qty == 390
+
+    out_b = ex_b.reconcile_unresolved(pos_b, kite=kite_b, state=state_b)
+    assert out_b.success is True and out_b.status == "COMPLETE"
+    assert len(om_b.sell_calls) == 2  # NO third sell!
+    assert pos_b.exit_filled_qty == 650 and pos_b.remaining_qty == 0
+    assert pos_b.exit_price == pytest.approx((260 * 164.0 + 390 * 162.0) / 650.0)
+    assert state_b.status == "COMPLETED"
+

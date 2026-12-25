@@ -196,3 +196,98 @@ def test_state_and_position_lossless_and_validation() -> None:
         )
     with pytest.raises(ValueError):
         Nifty180BuyerState(status="INVALID_STATUS")
+
+
+def test_as_bool_string_parsing_and_to_dict_precedence() -> None:
+    cfg_false = Nifty180BuyerConfig.from_dict(
+        {
+            "skip_dte0": "false",
+            "skip_event_days": " 0 ",
+            "ignore_holidays": "NO",
+            "telegram_enabled": "off",
+        }
+    )
+    assert cfg_false.skip_dte0 is False
+    assert cfg_false.skip_event_days is False
+    assert cfg_false.ignore_holidays is False
+    assert cfg_false.telegram_enabled is False
+
+    cfg_empty = Nifty180BuyerConfig.from_dict({"telegram_enabled": ""})
+    assert cfg_empty.telegram_enabled is False
+
+    cfg_true = Nifty180BuyerConfig.from_dict(
+        {
+            "skip_dte0": "true",
+            "skip_event_days": " 1 ",
+            "ignore_holidays": "YES",
+            "telegram_enabled": "on",
+        }
+    )
+    assert cfg_true.skip_dte0 is True
+    assert cfg_true.skip_event_days is True
+    assert cfg_true.ignore_holidays is True
+    assert cfg_true.telegram_enabled is True
+
+    with pytest.raises(ValueError):
+        Nifty180BuyerConfig.from_dict({"skip_dte0": "maybe"})
+
+    # Live typed fields must always take precedence over colliding extra keys in to_dict()
+    cfg = Nifty180BuyerConfig(
+        mode="PAPER",
+        lots=10,
+        extra={"mode": "LIVE", "lots": 99, "watch_time": "11:00", "custom": "kept"},
+    )
+    cfg_d = cfg.to_dict()
+    assert cfg_d["mode"] == "PAPER"
+    assert cfg_d["lots"] == 10
+    assert cfg_d["watch_time"] == "09:25"
+    assert cfg_d["custom"] == "kept"
+
+    cand = WatchCandidate(
+        side="CE",
+        symbol="NFO:NIFTY_CE",
+        strike=24450.0,
+        expiry="2026-12-24",
+        lot_size=65,
+        tick_size=0.05,
+        watch_price=174.0,
+        captured_at="09:25",
+        extra={"watch_price": 999.0, "side": "PE", "oi": 100},
+    )
+    cand_d = cand.to_dict()
+    assert cand_d["watch_price"] == 174.0
+    assert cand_d["side"] == "CE"
+    assert cand_d["oi"] == 100
+
+    pos = Long180Position(
+        symbol="NFO:NIFTY_CE",
+        opt_type="CE",
+        strike=24450.0,
+        expiry="2026-12-24",
+        lots=10,
+        lot_size=65,
+        tick_size=0.05,
+        target_qty=650,
+        filled_qty=650,
+        entry_price=185.0,
+        sl_price=165.0,
+        tp_price=225.0,
+        watch_price=174.0,
+        trigger_price=185.0,
+        extra={"filled_qty": 0, "entry_price": 1.0, "tag": "ok"},
+    )
+    pos_d = pos.to_dict()
+    assert pos_d["filled_qty"] == 650
+    assert pos_d["entry_price"] == 185.0
+    assert pos_d["tag"] == "ok"
+
+    st = Nifty180BuyerState(
+        date="2026-12-24",
+        mode="PAPER",
+        status="COMPLETED",
+        extra={"status": "OPEN", "realized_pnl": -999.0, "note": "keep"},
+    )
+    st_d = st.to_dict()
+    assert st_d["status"] == "COMPLETED"
+    assert st_d["realized_pnl"] == 0.0
+    assert st_d["note"] == "keep"

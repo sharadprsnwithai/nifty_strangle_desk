@@ -309,3 +309,77 @@ def test_select_0925_edge_cases_tiebreak_and_empty_triggers() -> None:
 
     win_empty, px_empty, reason_empty = evaluate_0930_trigger(None, None, lambda s: ({}, {}), cfg)
     assert win_empty is None and px_empty == 0.0 and "NONE_ELIGIBLE" in reason_empty
+
+
+def test_extract_leg_quote_guards_crossed_book_zero_q_ltp_nan_and_dynamic_lot_size() -> None:
+    from strategy.nifty_180_buyer.signals import _safe_float, _safe_int
+
+    # Crossed book (bid > ask > 0) invalidates depth
+    bid_x, ask_x, ltp_x, oi_x = extract_leg_quote(
+        {"last_price": 185.0, "oi": 500, "depth": {"buy": [{"price": 190.0}], "sell": [{"price": 184.0}]}},
+        {"last_price": 185.0},
+    )
+    assert (bid_x, ask_x, ltp_x, oi_x) == (0.0, 0.0, 185.0, 500)
+
+    # q_ltp == 0 with ltp_fallback > 0 invalidates stale depth
+    bid_z, ask_z, ltp_z, oi_z = extract_leg_quote(
+        {"last_price": 0.0, "oi": 700, "depth": {"buy": [{"price": 170.0}], "sell": [{"price": 171.0}]}},
+        {"last_price": 185.0},
+    )
+    assert (bid_z, ask_z, ltp_z, oi_z) == (0.0, 0.0, 185.0, 700)
+
+    # NaN, inf, and malformed strings fall back safely without raising
+    assert _safe_float("NaN", 1.5) == 1.5
+    assert _safe_float(float("inf"), 2.5) == 2.5
+    assert _safe_float("bad_float", 3.5) == 3.5
+    assert _safe_int(float("nan"), 7) == 7
+    assert _safe_int(float("inf"), 8) == 8
+    assert _safe_int("bad_int", 9) == 9
+
+    bid_n, ask_n, ltp_n, oi_n = extract_leg_quote(
+        {
+            "last_price": "NaN",
+            "oi": "bad",
+            "depth": {"buy": [{"price": float("inf")}], "sell": [{"price": "bad"}]},
+        },
+        {"last_price": "182.5"},
+    )
+    assert (bid_n, ask_n, ltp_n, oi_n) == (0.0, 0.0, 182.5, 0)
+
+    # Dynamic non-65 lot_size (75) vs missing/malformed lot_size fallback (65)
+    today = date(2026, 12, 24)
+    insts = [
+        {
+            "name": "NIFTY",
+            "instrument_type": "CE",
+            "tradingsymbol": "NIFTY26DEC24450CE",
+            "strike": 24450.0,
+            "expiry": today,
+            "lot_size": 75,
+            "tick_size": 0.05,
+        },
+        {
+            "name": "NIFTY",
+            "instrument_type": "PE",
+            "tradingsymbol": "NIFTY26DEC24500PE",
+            "strike": 24500.0,
+            "expiry": today,
+            "lot_size": "NaN",
+            "tick_size": 0.05,
+        },
+    ]
+    quotes = {
+        "NFO:NIFTY26DEC24450CE": {"last_price": 175.0, "oi": 5000},
+        "NFO:NIFTY26DEC24500PE": {"last_price": 176.0, "oi": 5000},
+    }
+    ce, pe, msg = select_0925_watch_candidates(
+        insts,
+        lambda syms: ({k: quotes[k] for k in syms if k in quotes}, {}),
+        24480.0,
+        today,
+        Nifty180BuyerConfig(),
+        "2026-12-24T09:25:01",
+    )
+    assert msg == "OK"
+    assert ce is not None and ce.lot_size == 75
+    assert pe is not None and pe.lot_size == 65

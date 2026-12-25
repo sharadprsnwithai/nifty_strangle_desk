@@ -27,13 +27,14 @@ from strategy.costs import calculate_long_option_costs
 from strategy.event_calendar import DEFAULT_EVENT_FILE, event_day_name
 from strategy.holidays import is_market_open
 from strategy.ledger import append_trade_ledger, observe_premium, record_exit_diagnostic
-from strategy.nifty_180_buyer.executor import ExecutionOutcome, Long180Executor
+from strategy.nifty_180_buyer.executor import ExecutionOutcome, Long180Executor, URGENT_EXIT_REASONS
 from strategy.nifty_180_buyer.models import (
     Long180Position,
     Nifty180BuyerConfig,
     Nifty180BuyerState,
 )
 from strategy.nifty_180_buyer.signals import (
+    _safe_float,
     evaluate_0930_trigger,
     evaluate_open_exit_reason,
     extract_leg_quote,
@@ -75,8 +76,7 @@ def _extract_last_price(mapping: Dict[str, Any], symbol: str) -> float:
     payload = _lookup_symbol_payload(mapping, symbol)
     if payload is None:
         return 0.0
-    raw = payload.get("last_price")
-    return max(0.0, float(raw)) if raw not in (None, "") else 0.0
+    return max(0.0, _safe_float(payload.get("last_price"), 0.0))
 
 
 class Nifty180BuyerDesk:
@@ -131,6 +131,8 @@ class Nifty180BuyerDesk:
         self._reconcile_empty_polls: Dict[str, int] = {}
         self._last_skip_log_key: Optional[Tuple[date, str, str]] = None
         self._last_unresolved_alert: Optional[Tuple[str, str]] = None
+        self._last_upward_reconcile_alert: Optional[Tuple[str, int, int]] = None
+        self._last_urgent_exit_alert: Optional[Tuple[str, str, str]] = None
 
         self.state = self._load_initial_state()
 
@@ -303,6 +305,8 @@ class Nifty180BuyerDesk:
         self._reconcile_empty_polls.clear()
         self._last_skip_log_key = None
         self._last_unresolved_alert = None
+        self._last_upward_reconcile_alert = None
+        self._last_urgent_exit_alert = None
         self._save_state()
 
     def _check_event_day_block(self, today: date) -> Optional[Dict[str, Any]]:
@@ -558,6 +562,18 @@ class Nifty180BuyerDesk:
         pos_book = self._call_kite("positions", lambda: cast(Any, self._require_kite()).positions())
         if not isinstance(pos_book, dict) or not isinstance(pos_book.get("net"), list):
             logger.warning("%s Reconciliation skipped: invalid positions() payload.", self._log_prefix())
+            if (
+                self.config.mode == "LIVE"
+                and self.config.product == "MIS"
+                and self.state.date
+                and self.state.date < now_ist.date().isoformat()
+            ):
+                return False, {
+                    "action": "HOLD",
+                    "symbol": pos.symbol,
+                    "reason": "RECONCILE_INVALID_POSITIONS",
+                    "status": "OPEN",
+                }
             return True, None
 
         net_rows = pos_book["net"]
@@ -572,7 +588,7 @@ class Nifty180BuyerDesk:
             return False, self._settle_external_flat(pos, now_ist, reason)
 
         self._reconcile_empty_polls.pop(pos.symbol, None)
-        broker_long_qty, _ = compute_net_position_from_rows(
+        broker_long_qty, broker_avg_px = compute_net_position_from_rows(
             net_rows,
             pos.symbol,
             side="LONG",
@@ -606,9 +622,29 @@ class Nifty180BuyerDesk:
                 )
             )
         elif broker_long_qty > rem_local:
-            pos.filled_qty = pos.exit_filled_qty + broker_long_qty
+            target_cap = pos.target_qty if pos.target_qty > 0 else (pos.exit_filled_qty + broker_long_qty)
+            new_filled = min(target_cap, pos.exit_filled_qty + broker_long_qty)
+            prev_filled = pos.filled_qty
+            if new_filled > prev_filled:
+                pos.filled_qty = new_filled
+                if broker_avg_px > 0.0 and (
+                    pos.entry_price <= 0.0 or (pos.exit_filled_qty + broker_long_qty) <= target_cap
+                ):
+                    pos.entry_price = round(broker_avg_px, 4)
+                    if pos.sl_price <= 0.0 or prev_filled == 0 or pos.exit_filled_qty == 0:
+                        pos.sl_price = round(pos.entry_price - self.config.sl_points, 2)
+                        pos.tp_price = round(pos.entry_price + self.config.tp_points, 2)
             pos.lots = max(1, pos.filled_qty // max(1, pos.lot_size))
             self._save_state()
+            detail = (
+                f"broker_long_qty={broker_long_qty} > local_remaining={rem_local}; "
+                f"capped filled_qty at {pos.filled_qty}/{target_cap}"
+            )
+            logger.warning("%s %s (%s)", self._log_prefix(), detail, pos.symbol)
+            alert_key = (pos.symbol, broker_long_qty, pos.filled_qty)
+            if self._last_upward_reconcile_alert != alert_key:
+                self._last_upward_reconcile_alert = alert_key
+                self._notify(format_nifty_180_unresolved(self.config.mode, "RECONCILE", pos.symbol, detail))
 
         return True, None
 
@@ -777,10 +813,12 @@ class Nifty180BuyerDesk:
         )
         if outcome.status == "ALREADY_FLAT":
             self._last_unresolved_alert = None
+            self._last_urgent_exit_alert = None
             return self._record_already_flat(pos, pos.exit_reason or exit_reason, now_ist)
 
         if outcome.success and self.state.status == "COMPLETED":
             self._last_unresolved_alert = None
+            self._last_urgent_exit_alert = None
             final_reason = pos.exit_reason or exit_reason
             net_pnl = self._record_closed_trade(pos, final_reason, now_ist)
             return {
@@ -822,6 +860,12 @@ class Nifty180BuyerDesk:
                 "status": self.state.status,
             }
 
+        if exit_reason in URGENT_EXIT_REASONS and outcome.status == "FAILED":
+            retry_key = (pos.symbol, exit_reason, outcome.message)
+            if self._last_urgent_exit_alert != retry_key:
+                self._last_urgent_exit_alert = retry_key
+                self._notify(format_nifty_180_error(f"Urgent {exit_reason} retry ({pos.symbol}): {outcome.message}"))
+
         return {
             "action": "EXIT_RETRY",
             "symbol": pos.symbol,
@@ -831,11 +875,21 @@ class Nifty180BuyerDesk:
         }
 
     def _monitor_open_position(self, pos: Long180Position, now_ist: datetime) -> Dict[str, Any]:
-        still_open, rec_res = self._reconcile_live_positions(pos, now_ist)
-        if not still_open and rec_res is not None:
-            return rec_res
+        today_iso = now_ist.date().isoformat()
+        quotes_map: Dict[str, Any] = {}
+        ltps_map: Dict[str, Any] = {}
+        try:
+            quotes_map, ltps_map = self._fetch_quotes_and_ltps([pos.symbol])
+        except Exception as exc:
+            if is_token_error(exc) or not (self.state.date and self.state.date < today_iso):
+                raise
+            logger.warning(
+                "%s Quote fetch failed for prior-day %s (%s); continuing reconciliation with cached prices.",
+                self._log_prefix(),
+                pos.symbol,
+                exc,
+            )
 
-        quotes_map, ltps_map = self._fetch_quotes_and_ltps([pos.symbol])
         q_payload = _lookup_symbol_payload(quotes_map, pos.symbol)
         l_payload = _lookup_symbol_payload(ltps_map, pos.symbol)
         bid, _, ltp, _ = extract_leg_quote(q_payload, l_payload)
@@ -855,7 +909,19 @@ class Nifty180BuyerDesk:
             pos.observed_high = float(obs_dict["observed_high"])
             pos.observed_low = float(obs_dict["observed_low"])
 
-        today_iso = now_ist.date().isoformat()
+        still_open, rec_res = self._reconcile_live_positions(pos, now_ist)
+        if not still_open and rec_res is not None:
+            return rec_res
+
+        if self._reconcile_empty_polls.get(pos.symbol, 0) > 0:
+            self._save_state()
+            return {
+                "action": "HOLD",
+                "symbol": pos.symbol,
+                "reason": "RECONCILE_DEFER_EMPTY_NET",
+                "status": "OPEN",
+            }
+
         exit_reason = pos.pending_exit_reason
         if not exit_reason:
             if self.state.date and self.state.date < today_iso:

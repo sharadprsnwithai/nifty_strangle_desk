@@ -160,6 +160,47 @@ def test_apply_cumulative_fill_across_retries_and_capping():
     assert avg5 == pytest.approx((500 * 100.0 + 150 * 120.0) / 650)
 
 
+def test_apply_cumulative_fill_guards_stale_poll_and_zeros_base_val():
+    from strategy.broker_utils import apply_cumulative_fill
+
+    # Stale poll where 0 < ord_q < rec_q must never back out already-recorded fills
+    tot_stale, avg_stale, d_stale = apply_cumulative_fill(
+        325,
+        185.0,
+        200,
+        180.0,
+        already_recorded_qty=325,
+        already_recorded_px=185.0,
+        remaining_open_qty=325,
+    )
+    assert (tot_stale, avg_stale, d_stale) == (325, 185.0, 0)
+
+    # Stale poll with base_qty > 0 and 0 < ord_q < rec_q also preserves prior_q without backing out
+    tot_stale2, avg_stale2, d_stale2 = apply_cumulative_fill(
+        400,
+        185.0,
+        150,
+        180.0,
+        already_recorded_qty=200,
+        already_recorded_px=185.0,
+        remaining_open_qty=250,
+    )
+    assert (tot_stale2, avg_stale2, d_stale2) == (400, 185.0, 0)
+
+    # When prior_q == rec_q (base_qty == 0), base_val is explicitly 0.0 (no rounding drift leaked)
+    tot_exact, avg_exact, d_exact = apply_cumulative_fill(
+        3,
+        100.3334,
+        6,
+        105.0,
+        already_recorded_qty=3,
+        already_recorded_px=100.3330,
+        remaining_open_qty=10,
+    )
+    assert (tot_exact, d_exact) == (6, 3)
+    assert avg_exact == 105.0
+
+
 def test_get_active_nifty_180_buyer_symbols_filters_status_and_date(tmp_path):
     import json
     from strategy.option_chain import get_active_nifty_180_buyer_symbols

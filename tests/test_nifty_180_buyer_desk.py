@@ -1011,3 +1011,345 @@ def test_partial_entry_partial_tp_exit_blended_pnl_and_enter_token_recovery(tmp_
     assert len(om_tok.buy_calls) == 1  # NO double-buy!
     assert desk_tok.state.status == "OPEN"
     assert desk_tok.state.position is not None and desk_tok.state.position.filled_qty == 650
+
+
+def test_empty_net_poll1_deferral_pauses_execute_exit_day2_carryover_and_same_day_sl_time(tmp_path: Path) -> None:
+    # (a) Day-2 LIVE MIS prior-day OPEN carryover with net=[] must HOLD on Poll 1 (zero sells),
+    #     then RECONCILED_FLAT on Poll 2 (zero sells)
+    d2_path = tmp_path / "day2_mis_empty.json"
+    store_d2 = JsonStateStore(d2_path, enable_fallback=False)
+    store_d2.save(
+        Nifty180BuyerState(
+            date="2026-12-23",
+            mode="LIVE",
+            status="OPEN",
+            triggered_date="2026-12-23",
+            position=Long180Position(
+                symbol="NFO:NIFTY26DEC24450CE",
+                opt_type="CE",
+                strike=24450.0,
+                expiry="2026-12-23",
+                lots=10,
+                lot_size=65,
+                tick_size=0.05,
+                target_qty=650,
+                filled_qty=650,
+                entry_price=185.0,
+                sl_price=165.0,
+                tp_price=225.0,
+                watch_price=175.0,
+                trigger_price=185.0,
+                product="MIS",
+                last_bid=120.0,
+                last_ltp=121.0,
+            ),
+        ).to_dict()
+    )
+    kite_d2 = StubKite()
+    kite_d2.net_positions = []
+    om_d2 = StubOrderPort("LIVE", kite=kite_d2)
+    desk_d2 = Nifty180BuyerDesk(
+        config=Nifty180BuyerConfig(mode="LIVE", product="MIS", state_file=str(d2_path)),
+        kite=kite_d2,
+        order_manager=om_d2,
+        notifier=StubNotifier(),
+        state_store=store_d2,
+        now_fn=lambda: datetime(2026, 12, 24, 9, 20, 0, tzinfo=_IST),
+    )
+
+    r_d2_1 = desk_d2.step()
+    assert r_d2_1["action"] == "HOLD"
+    assert r_d2_1["reason"] == "RECONCILE_DEFER_EMPTY_NET"
+    assert desk_d2.state.status == "OPEN"
+    assert len(om_d2.sell_calls) == 0
+
+    r_d2_2 = desk_d2.step()
+    assert r_d2_2["action"] == "RECONCILED_FLAT"
+    assert desk_d2.state.status == "COMPLETED"
+    assert len(om_d2.sell_calls) == 0
+
+    # (b) Same-day manual flat (net=[]) right when SL_HIT or TIME_EXIT is active -> Poll 1 HOLD, Poll 2 RECONCILED_FLAT
+    for label, dt_check, bid_val in [
+        ("sl", datetime(2026, 12, 24, 9, 35, 0, tzinfo=_IST), 160.0),
+        ("time", datetime(2026, 12, 24, 9, 45, 5, tzinfo=_IST), 190.0),
+    ]:
+        s_path = tmp_path / f"same_day_{label}.json"
+        store_s = JsonStateStore(s_path, enable_fallback=False)
+        store_s.save(
+            Nifty180BuyerState(
+                date="2026-12-24",
+                mode="LIVE",
+                status="OPEN",
+                triggered_date="2026-12-24",
+                position=Long180Position(
+                    symbol="NFO:NIFTY26DEC24450CE",
+                    opt_type="CE",
+                    strike=24450.0,
+                    expiry="2026-12-24",
+                    lots=10,
+                    lot_size=65,
+                    tick_size=0.05,
+                    target_qty=650,
+                    filled_qty=650,
+                    entry_price=185.0,
+                    sl_price=165.0,
+                    tp_price=225.0,
+                    watch_price=175.0,
+                    trigger_price=185.0,
+                    product="MIS",
+                    last_bid=bid_val,
+                    last_ltp=bid_val + 0.5,
+                ),
+            ).to_dict()
+        )
+        kite_s = StubKite()
+        kite_s.set_option_price("NFO:NIFTY26DEC24450CE", bid=bid_val, ask=bid_val + 0.5, ltp=bid_val + 0.2)
+        kite_s.net_positions = []
+        om_s = StubOrderPort("LIVE", kite=kite_s)
+
+        def _clock(dt: datetime = dt_check) -> datetime:
+            return dt
+
+        desk_s = Nifty180BuyerDesk(
+            config=Nifty180BuyerConfig(mode="LIVE", product="MIS", state_file=str(s_path)),
+            kite=kite_s,
+            order_manager=om_s,
+            notifier=StubNotifier(),
+            state_store=store_s,
+            now_fn=_clock,
+        )
+
+        r1 = desk_s.step()
+        assert r1["action"] == "HOLD"
+        assert r1["reason"] == "RECONCILE_DEFER_EMPTY_NET"
+        assert desk_s.state.status == "OPEN"
+        assert len(om_s.sell_calls) == 0
+
+        r2 = desk_s.step()
+        assert r2["action"] == "RECONCILED_FLAT"
+        assert desk_s.state.status == "COMPLETED"
+        assert len(om_s.sell_calls) == 0
+
+
+def test_upward_reconcile_caps_at_target_qty_and_alerts_once(tmp_path: Path) -> None:
+    s_path = tmp_path / "upward_cap.json"
+    store = JsonStateStore(s_path, enable_fallback=False)
+    store.save(
+        Nifty180BuyerState(
+            date="2026-12-24",
+            mode="LIVE",
+            status="OPEN",
+            triggered_date="2026-12-24",
+            position=Long180Position(
+                symbol="NFO:NIFTY26DEC24450CE",
+                opt_type="CE",
+                strike=24450.0,
+                expiry="2026-12-24",
+                lots=10,
+                lot_size=65,
+                tick_size=0.05,
+                target_qty=650,
+                filled_qty=650,
+                entry_price=185.0,
+                sl_price=165.0,
+                tp_price=225.0,
+                watch_price=175.0,
+                trigger_price=185.0,
+                product="MIS",
+            ),
+        ).to_dict()
+    )
+    kite = StubKite()
+    kite.set_option_price("NFO:NIFTY26DEC24450CE", bid=195.0, ask=195.5, ltp=195.2)
+    kite.net_positions = [
+        {"tradingsymbol": "NIFTY26DEC24450CE", "product": "MIS", "quantity": 1300, "average_price": 192.0}
+    ]
+    notif = StubNotifier()
+    desk = Nifty180BuyerDesk(
+        config=Nifty180BuyerConfig(mode="LIVE", product="MIS", state_file=str(s_path)),
+        kite=kite,
+        order_manager=StubOrderPort("LIVE", kite=kite),
+        notifier=notif,
+        state_store=store,
+        now_fn=lambda: datetime(2026, 12, 24, 9, 34, 0, tzinfo=_IST),
+    )
+
+    r1 = desk.step()
+    assert r1["action"] == "HOLD"
+    assert desk.state.position is not None
+    assert desk.state.position.filled_qty == 650  # capped at target_qty=650, NOT 1300!
+    assert desk.state.position.lots == 10
+    assert desk.state.position.entry_price == pytest.approx(185.0)
+    assert len(notif.messages) == 1
+    assert "RECONCILE" in notif.messages[0]
+    assert "1300" in notif.messages[0] and "650" in notif.messages[0]
+
+    # Repeated 5s poll with same mismatch must not flood Telegram
+    r2 = desk.step()
+    assert r2["action"] == "HOLD"
+    assert len(notif.messages) == 1
+
+    # Partial entry (filled=325, target=650) with broker_long_qty=1300 also caps at target_qty=650
+    s_part_path = tmp_path / "upward_cap_part.json"
+    store_p = JsonStateStore(s_part_path, enable_fallback=False)
+    store_p.save(
+        Nifty180BuyerState(
+            date="2026-12-24",
+            mode="LIVE",
+            status="OPEN",
+            triggered_date="2026-12-24",
+            position=Long180Position(
+                symbol="NFO:NIFTY26DEC24450CE",
+                opt_type="CE",
+                strike=24450.0,
+                expiry="2026-12-24",
+                lots=5,
+                lot_size=65,
+                tick_size=0.05,
+                target_qty=650,
+                filled_qty=325,
+                entry_price=185.0,
+                sl_price=165.0,
+                tp_price=225.0,
+                watch_price=175.0,
+                trigger_price=185.0,
+                product="MIS",
+            ),
+        ).to_dict()
+    )
+    notif_p = StubNotifier()
+    desk_p = Nifty180BuyerDesk(
+        config=Nifty180BuyerConfig(mode="LIVE", product="MIS", state_file=str(s_part_path)),
+        kite=kite,
+        order_manager=StubOrderPort("LIVE", kite=kite),
+        notifier=notif_p,
+        state_store=store_p,
+        now_fn=lambda: datetime(2026, 12, 24, 9, 34, 0, tzinfo=_IST),
+    )
+    r_p = desk_p.step()
+    assert r_p["action"] == "HOLD"
+    assert desk_p.state.position is not None
+    assert desk_p.state.position.filled_qty == 650
+    assert desk_p.state.position.lots == 10
+    assert len(notif_p.messages) == 1
+    assert "RECONCILE" in notif_p.messages[0]
+
+
+def test_urgent_exit_retry_emits_deduplicated_error_alert(tmp_path: Path) -> None:
+    s_path = tmp_path / "exit_retry_alert.json"
+    store = JsonStateStore(s_path, enable_fallback=False)
+    store.save(
+        Nifty180BuyerState(
+            date="2026-12-24",
+            mode="LIVE",
+            status="OPEN",
+            triggered_date="2026-12-24",
+            position=Long180Position(
+                symbol="NFO:NIFTY26DEC24450CE",
+                opt_type="CE",
+                strike=24450.0,
+                expiry="2026-12-24",
+                lots=10,
+                lot_size=65,
+                tick_size=0.05,
+                target_qty=650,
+                filled_qty=650,
+                entry_price=185.0,
+                sl_price=165.0,
+                tp_price=225.0,
+                watch_price=175.0,
+                trigger_price=185.0,
+                product="MIS",
+            ),
+        ).to_dict()
+    )
+    kite = StubKite()
+    kite.set_option_price("NFO:NIFTY26DEC24450CE", bid=164.0, ask=164.5, ltp=164.2)
+    kite.net_positions = [
+        {"tradingsymbol": "NIFTY26DEC24450CE", "product": "MIS", "quantity": 650, "average_price": 185.0}
+    ]
+    om = StubOrderPort("LIVE", kite=kite)
+    # 1st SL_HIT -> LIMIT rejected + MARKET escalation rejected
+    # 2nd SL_HIT -> identical rejection (deduplicated)
+    # 3rd SL_HIT -> different rejection message (alerts again)
+    om.next_sell_behaviors.extend(
+        [
+            RuntimeError("margin rejected"),
+            RuntimeError("margin rejected"),
+            RuntimeError("margin rejected"),
+            RuntimeError("margin rejected"),
+            RuntimeError("exchange freeze error"),
+            RuntimeError("exchange freeze error"),
+        ]
+    )
+    notif = StubNotifier()
+    desk = Nifty180BuyerDesk(
+        config=Nifty180BuyerConfig(mode="LIVE", product="MIS", state_file=str(s_path)),
+        kite=kite,
+        order_manager=om,
+        notifier=notif,
+        state_store=store,
+        now_fn=lambda: datetime(2026, 12, 24, 9, 34, 0, tzinfo=_IST),
+    )
+
+    r1 = desk.step()
+    assert r1["action"] == "EXIT_RETRY"
+    assert len(notif.messages) == 1
+    assert "SL_HIT" in notif.messages[0] and "margin rejected" in notif.messages[0]
+
+    r2 = desk.step()
+    assert r2["action"] == "EXIT_RETRY"
+    assert len(notif.messages) == 1  # deduplicated identical retry failure
+
+    r3 = desk.step()
+    assert r3["action"] == "EXIT_RETRY"
+    assert len(notif.messages) == 2
+    assert "exchange freeze error" in notif.messages[1]
+
+    # Non-urgent TP_HIT EXIT_RETRY does NOT emit urgent error alert
+    s_tp_path = tmp_path / "tp_retry_no_alert.json"
+    store_tp = JsonStateStore(s_tp_path, enable_fallback=False)
+    store_tp.save(
+        Nifty180BuyerState(
+            date="2026-12-24",
+            mode="LIVE",
+            status="OPEN",
+            triggered_date="2026-12-24",
+            position=Long180Position(
+                symbol="NFO:NIFTY26DEC24450CE",
+                opt_type="CE",
+                strike=24450.0,
+                expiry="2026-12-24",
+                lots=10,
+                lot_size=65,
+                tick_size=0.05,
+                target_qty=650,
+                filled_qty=650,
+                entry_price=185.0,
+                sl_price=165.0,
+                tp_price=225.0,
+                watch_price=175.0,
+                trigger_price=185.0,
+                product="MIS",
+            ),
+        ).to_dict()
+    )
+    kite_tp = StubKite()
+    kite_tp.set_option_price("NFO:NIFTY26DEC24450CE", bid=226.0, ask=226.5, ltp=226.2)
+    kite_tp.net_positions = [
+        {"tradingsymbol": "NIFTY26DEC24450CE", "product": "MIS", "quantity": 650, "average_price": 185.0}
+    ]
+    om_tp = StubOrderPort("LIVE", kite=kite_tp)
+    om_tp.next_sell_behaviors.append(RuntimeError("limit tick rejected"))
+    notif_tp = StubNotifier()
+    desk_tp = Nifty180BuyerDesk(
+        config=Nifty180BuyerConfig(mode="LIVE", product="MIS", state_file=str(s_tp_path)),
+        kite=kite_tp,
+        order_manager=om_tp,
+        notifier=notif_tp,
+        state_store=store_tp,
+        now_fn=lambda: datetime(2026, 12, 24, 9, 34, 0, tzinfo=_IST),
+    )
+    r_tp = desk_tp.step()
+    assert r_tp["action"] == "EXIT_RETRY"
+    assert len(notif_tp.messages) == 0

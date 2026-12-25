@@ -30,9 +30,30 @@ def _as_str(data: Dict[str, Any], key: str, default: str) -> str:
     return str(raw) if raw is not None else default
 
 
+_TRUE_STRINGS = frozenset({"true", "1", "yes", "on"})
+_FALSE_STRINGS = frozenset({"false", "0", "no", "off", ""})
+
+
 def _as_bool(data: Dict[str, Any], key: str, default: bool) -> bool:
     raw = data.get(key)
-    return bool(raw) if raw is not None else default
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in _TRUE_STRINGS:
+            return True
+        if norm in _FALSE_STRINGS:
+            return False
+        raise ValueError(f"Invalid boolean value for {key!r}: {raw!r}")
+    return bool(raw)
+
+
+def _merge_extra(extra: Any, known: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = dict(extra) if isinstance(extra, dict) else {}
+    out.update(known)
+    return out
 
 
 def _parse_time_value(raw: Any, default: time) -> time:
@@ -192,13 +213,12 @@ class Nifty180BuyerConfig:
         )
 
     def to_dict(self) -> Dict[str, Any]:
-        out = asdict(self)
-        extra = out.pop("extra", {})
-        out["watch_time"] = _format_time_value(self.watch_time)
-        out["entry_time"] = _format_time_value(self.entry_time)
-        out["exit_time"] = _format_time_value(self.exit_time)
-        out.update(extra)
-        return out
+        known = asdict(self)
+        extra = known.pop("extra", {})
+        known["watch_time"] = _format_time_value(self.watch_time)
+        known["entry_time"] = _format_time_value(self.entry_time)
+        known["exit_time"] = _format_time_value(self.exit_time)
+        return _merge_extra(extra, known)
 
 
 @dataclass
@@ -252,10 +272,9 @@ class WatchCandidate:
         )
 
     def to_dict(self) -> Dict[str, Any]:
-        out = asdict(self)
-        extra = out.pop("extra", {})
-        out.update(extra)
-        return out
+        known = asdict(self)
+        extra = known.pop("extra", {})
+        return _merge_extra(extra, known)
 
 
 @dataclass
@@ -389,10 +408,9 @@ class Long180Position:
         )
 
     def to_dict(self) -> Dict[str, Any]:
-        out = asdict(self)
-        extra = out.pop("extra", {})
-        out.update(extra)
-        return out
+        known = asdict(self)
+        extra = known.pop("extra", {})
+        return _merge_extra(extra, known)
 
 
 @dataclass
@@ -452,7 +470,7 @@ class Nifty180BuyerState:
         )
 
     def to_dict(self) -> Dict[str, Any]:
-        out: Dict[str, Any] = {
+        known: Dict[str, Any] = {
             "date": self.date,
             "mode": self.mode,
             "status": self.status,
@@ -463,5 +481,4 @@ class Nifty180BuyerState:
             "closed_trades": [dict(item) for item in self.closed_trades],
             "realized_pnl": self.realized_pnl,
         }
-        out.update(self.extra)
-        return out
+        return _merge_extra(self.extra, known)

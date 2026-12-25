@@ -164,11 +164,11 @@ def _cancel_unconfirmed_working_orders(
         logger.warning("[N180-EXEC] Cannot inspect orders() for %s (%s): %s", symbol, expected_tx, exc)
         return False, f"deferring {label} ({expected_tx}): orders() error: {exc}"
 
+    tx_norm = expected_tx.upper()
     if not isinstance(order_rows, list):
-        return True, ""
+        return False, f"deferring {label} ({tx_norm}): invalid orders() payload"
 
     bare = strip_exchange_prefix(symbol).upper()
-    tx_norm = expected_tx.upper()
     prod_norm = product.upper().strip()
 
     def _matching_open_oids(rows: Any) -> List[str]:
@@ -211,7 +211,9 @@ def _cancel_unconfirmed_working_orders(
             raise
         return False, f"deferring {label} ({tx_norm}): cancel confirmation failed: {exc}"
 
-    still_open = _matching_open_oids(refreshed_rows) if isinstance(refreshed_rows, list) else []
+    if not isinstance(refreshed_rows, list):
+        return False, f"deferring {label} ({tx_norm}): invalid orders() payload"
+    still_open = _matching_open_oids(refreshed_rows)
     if still_open:
         return False, f"deferring {label} ({tx_norm}): working orders {still_open} still open"
     return True, ""

@@ -224,3 +224,82 @@ def test_cli_main_handles_keyboard_interrupt_cleanly(tmp_path: Path) -> None:
         rc = main(["--log-dir", str(tmp_path / "logs")])
 
     assert rc == 0
+
+
+def test_run_loop_token_recovery_refresh_failure_alert_and_holiday_warmup_skip(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from kiteconnect.exceptions import TokenException
+    from scripts.run_nifty_180_buyer_desk import _maybe_warmup_session
+
+    # 1. _maybe_warmup_session skips market holiday unless ignore_holidays=True
+    fake_desk_w = MagicMock()
+    fake_desk_w.config = config_from_args(build_parser().parse_args(["--live", "--state-file", str(tmp_path / "w.json")]))
+    fake_desk_w.kite = MagicMock()
+    fake_desk_w.order_manager = MagicMock()
+    refresher_w = MagicMock(return_value=MagicMock())
+    xmas_0815 = datetime(2026, 12, 25, 8, 15, tzinfo=_IST)
+
+    with patch("scripts.run_nifty_180_buyer_desk.is_trading_holiday", return_value=(True, "Christmas")):
+        res_skip = _maybe_warmup_session(fake_desk_w, xmas_0815, None, False, refresher_w)
+        assert res_skip is None
+        refresher_w.assert_not_called()
+
+        res_force = _maybe_warmup_session(fake_desk_w, xmas_0815, None, True, refresher_w)
+        assert res_force == xmas_0815.date()
+        refresher_w.assert_called_once()
+
+    # 2. run_loop recovers from TokenException by refreshing & rebinding kite + order_manager.kite
+    stale_kite = MagicMock()
+    fresh_kite = MagicMock()
+    fake_om = MagicMock()
+    fake_notifier = MagicMock()
+    fake_desk = MagicMock()
+    fake_desk.config = config_from_args(build_parser().parse_args(["--live", "--state-file", str(tmp_path / "rl.json")]))
+    fake_desk.kite = stale_kite
+    fake_desk.order_manager = fake_om
+    fake_desk.notifier = fake_notifier
+    fake_desk.step.side_effect = [
+        TokenException("expired"),
+        {"action": "HOLD", "status": "OPEN"},
+    ]
+    refresher_ok = MagicMock(return_value=fresh_kite)
+    run_loop(
+        desk=fake_desk,
+        poll_seconds=1,
+        ignore_holidays=True,
+        session_refresher=refresher_ok,
+        now_fn=lambda: datetime(2026, 12, 24, 9, 32, tzinfo=_IST),
+        sleep_fn=lambda _s: None,
+        max_steps=2,
+    )
+    refresher_ok.assert_called_once_with(stale_kite)
+    assert fake_desk.kite is fresh_kite
+    assert fake_om.kite is fresh_kite
+    fake_notifier.send_message.assert_not_called()
+
+    # 3. run_loop emits Telegram error alert when session_refresher fails, and logs warning if Telegram fails
+    fake_notifier_fail = MagicMock()
+    fake_notifier_fail.send_message.side_effect = RuntimeError("tg timeout")
+    fake_desk_fail = MagicMock()
+    fake_desk_fail.config = config_from_args(build_parser().parse_args(["--live", "--state-file", str(tmp_path / "rl2.json")]))
+    fake_desk_fail.kite = stale_kite
+    fake_desk_fail.order_manager = MagicMock()
+    fake_desk_fail.notifier = fake_notifier_fail
+    fake_desk_fail.step.side_effect = TokenException("expired")
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        run_loop(
+            desk=fake_desk_fail,
+            poll_seconds=1,
+            ignore_holidays=True,
+            session_refresher=MagicMock(side_effect=RuntimeError("totp error")),
+            now_fn=lambda: datetime(2026, 12, 24, 9, 32, tzinfo=_IST),
+            sleep_fn=lambda _s: None,
+            max_steps=1,
+        )
+    fake_notifier_fail.send_message.assert_called_once()
+    sent_html = fake_notifier_fail.send_message.call_args.args[0]
+    assert "Session refresh failed" in sent_html and "totp error" in sent_html
+    assert any("tg timeout" in rec.message for rec in caplog.records)

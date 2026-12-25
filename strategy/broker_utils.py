@@ -209,10 +209,10 @@ def apply_cumulative_fill(
     )
 
     base_qty = max(0, prior_q - rec_q)
-    base_val = max(0.0, prior_q * float(prior_avg_px) - rec_q * eff_rec_px)
+    base_val = 0.0 if base_qty == 0 else max(0.0, prior_q * float(prior_avg_px) - rec_q * eff_rec_px)
 
-    if rec_q > 0 and ord_q <= 0:
-        return base_qty + rec_q, float(prior_avg_px), 0
+    if rec_q > 0 and ord_q <= rec_q:
+        return prior_q, float(prior_avg_px), 0
 
     raw_delta = ord_q - rec_q
     if remaining_open_qty is not None and raw_delta > max(0, int(remaining_open_qty)):

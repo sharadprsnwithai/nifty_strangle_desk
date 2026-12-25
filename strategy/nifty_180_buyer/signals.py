@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+import math
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from strategy.broker_utils import strip_exchange_prefix
@@ -32,11 +33,26 @@ def _parse_expiry_date(raw: Any) -> Optional[date]:
 
 
 def _safe_float(raw: Any, default: float = 0.0) -> float:
-    return float(raw) if raw not in (None, "") else default
+    if raw in (None, "") or isinstance(raw, bool):
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return val if math.isfinite(val) else default
 
 
 def _safe_int(raw: Any, default: int = 0) -> int:
-    return int(raw) if raw not in (None, "") else default
+    if raw in (None, "") or isinstance(raw, bool):
+        return default
+    if isinstance(raw, float):
+        if not math.isfinite(raw):
+            return default
+        return int(raw)
+    try:
+        return int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 def _extract_depth_top_price(depth: Dict[str, Any], side_key: str) -> float:
@@ -72,7 +88,7 @@ def _spread_exceeds_limit(bid: float, ask: float, ltp: float, max_spread_pct: fl
 
 
 def extract_leg_quote(quote_payload: Any, ltp_payload: Any) -> Tuple[float, float, float, int]:
-    """Return ``(bid, ask, ltp, oi)`` while invalidating stale depth quotes >1% away from LTP."""
+    """Return ``(bid, ask, ltp, oi)`` while invalidating crossed or stale depth quotes."""
     bid = 0.0
     ask = 0.0
     q_ltp = 0.0
@@ -83,16 +99,21 @@ def extract_leg_quote(quote_payload: Any, ltp_payload: Any) -> Tuple[float, floa
         bid = _extract_depth_top_price(depth, "buy")
         ask = _extract_depth_top_price(depth, "sell")
         q_ltp = max(0.0, _safe_float(quote_payload.get("last_price"), 0.0))
-        oi = _safe_int(quote_payload.get("oi"), 0)
+        oi = max(0, _safe_int(quote_payload.get("oi"), 0))
 
     ltp_fallback = 0.0
     if isinstance(ltp_payload, dict):
         ltp_fallback = max(0.0, _safe_float(ltp_payload.get("last_price"), 0.0))
 
-    if ltp_fallback > 0.0 and q_ltp > 0.0 and abs(ltp_fallback - q_ltp) > 0.01 * max(ltp_fallback, q_ltp):
-        return 0.0, 0.0, ltp_fallback, oi
+    crossed_book = bid > 0.0 and ask > 0.0 and bid > ask
+    stale_depth = ltp_fallback > 0.0 and (
+        q_ltp <= 0.0 or abs(ltp_fallback - q_ltp) > 0.01 * max(ltp_fallback, q_ltp)
+    )
+    if crossed_book or stale_depth:
+        bid = 0.0
+        ask = 0.0
 
-    eff_ltp = q_ltp if q_ltp > 0.0 else ltp_fallback
+    eff_ltp = ltp_fallback if stale_depth else (q_ltp if q_ltp > 0.0 else ltp_fallback)
     return bid, ask, eff_ltp, oi
 
 
