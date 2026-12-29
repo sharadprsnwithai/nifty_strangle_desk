@@ -28,10 +28,10 @@ def test_select_strike_above_target():
     spot = 24000.0
     dte = 4.0
     iv = 0.13
-    
+
     ce_strike, ce_price = select_strike_above_target(spot, dte, iv, "CE", target_price=30.0)
     pe_strike, pe_price = select_strike_above_target(spot, dte, iv, "PE", target_price=30.0)
-    
+
     assert ce_strike >= spot
     assert pe_strike <= spot
     assert ce_price >= 30.0
@@ -67,7 +67,7 @@ def test_run_backtest_simulation_structure(sample_5min_bars):
     assert "summary" in results
     assert "trades" in results
     assert "monthly" in results
-    
+
     summary = results["summary"]
     assert "total_days_traded" in summary
     assert "win_rate_pct" in summary
@@ -143,10 +143,7 @@ def test_run_backtest_simulation_strategy_max_loss_exit():
     base_time = datetime(2026, 11, 2, 9, 15)
     for i in range(75):
         t = base_time + timedelta(minutes=i * 5)
-        if i < 15:
-            spot = 24000.0
-        else:
-            spot = 24000.0 + ((i - 14) * 15.0)  # Steady strong rally
+        spot = 24000.0 if i < 15 else 24000.0 + ((i - 14) * 15.0)
         rows.append({"timestamps": t, "open": spot, "high": spot + 1.0, "low": spot - 1.0, "close": spot})
     df = pd.DataFrame(rows)
 
@@ -175,10 +172,7 @@ def test_run_backtest_simulation_single_leg_exit():
     base_time = datetime(2026, 11, 2, 9, 15)
     for i in range(75):
         t = base_time + timedelta(minutes=i * 5)
-        if i < 15:
-            spot = 24000.0
-        else:
-            spot = 24000.0 + ((i - 14) * 15.0)  # Steady strong rally
+        spot = 24000.0 if i < 15 else 24000.0 + ((i - 14) * 15.0)
         rows.append({"timestamps": t, "open": spot, "high": spot + 1.0, "low": spot - 1.0, "close": spot})
     df = pd.DataFrame(rows)
 

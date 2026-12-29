@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
 import os
 from pathlib import Path
@@ -23,10 +24,8 @@ from strategy.mcx_spreads.models import McxSpreadConfig
 from strategy.order_manager import OrderManager
 
 if hasattr(sys.stdout, "reconfigure"):
-    try:
+    with contextlib.suppress(Exception):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
 
 logger = logging.getLogger("strategy.mcx_spreads.cli")
 _ROUTINE_POLL_ACTIONS = frozenset({"SESSION_CLOSED", "HOLD", "IDLE"})

@@ -1,7 +1,8 @@
+import contextlib
+import logging
 import os
 import re
 import time
-import logging
 from pathlib import Path
 from typing import Optional, Union
 import pyotp
@@ -33,10 +34,8 @@ def save_access_token_to_env(access_token: str, env_path: Optional[Union[str, Pa
         except OSError:
             target_path.write_text(content, encoding="utf-8")
             if tmp_path.exists():
-                try:
+                with contextlib.suppress(OSError):
                     tmp_path.unlink()
-                except Exception:
-                    pass
         return True
 
     lines = target_path.read_text(encoding="utf-8").splitlines()
@@ -65,10 +64,8 @@ def save_access_token_to_env(access_token: str, env_path: Optional[Union[str, Pa
         # Directly writing in-place updates the mounted file without breaking the inode.
         target_path.write_text(content, encoding="utf-8")
         if tmp_path.exists():
-            try:
+            with contextlib.suppress(OSError):
                 tmp_path.unlink()
-            except Exception:
-                pass
     return True
 
 def login_with_totp(
@@ -100,10 +97,10 @@ def login_with_totp(
                             logger.info("Detected fresh access token from concurrent container in .env. Reusing token.")
                             os.environ["KITE_ACCESS_TOKEN"] = cached_token
                             return cached_token
-                        except Exception:
-                            pass
-        except Exception:
-            pass
+                        except Exception as profile_err:
+                            logger.debug("Cached .env access token not valid: %s", profile_err)
+        except (OSError, UnicodeDecodeError) as env_err:
+            logger.debug("Could not inspect %s for cached access token: %s", target_env, env_err)
 
     for attempt in range(1, max_retries + 1):
         try:

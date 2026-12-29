@@ -68,7 +68,7 @@ def test_fetch_positions_calls_kite():
 
 def test_summarize_positions(sample_positions_payload):
     summary = summarize_positions(sample_positions_payload)
-    
+
     assert summary["totals"]["total_realised"] == 600.0
     assert summary["totals"]["total_unrealised"] == 1250.0
     assert summary["totals"]["total_pnl"] == 1850.0
@@ -80,7 +80,7 @@ def test_summarize_positions(sample_positions_payload):
 def test_format_positions_table(sample_positions_payload):
     summary = summarize_positions(sample_positions_payload)
     table_text = format_positions_table(summary, view="net", open_only=False)
-    
+
     assert "NIFTY26NOV24500CE" in table_text
     assert "BANKNIFTY26NOV52000PE" in table_text
     assert "Total Net P&L" in table_text
@@ -89,7 +89,7 @@ def test_format_positions_table(sample_positions_payload):
 def test_format_positions_table_open_only(sample_positions_payload):
     summary = summarize_positions(sample_positions_payload)
     table_text = format_positions_table(summary, view="net", open_only=True)
-    
+
     assert "NIFTY26NOV24500CE" in table_text
     # Closed position should be filtered out
     assert "BANKNIFTY26NOV52000PE" not in table_text
@@ -104,7 +104,7 @@ def test_empty_positions():
 def test_format_positions_table_day_view(sample_positions_payload):
     summary = summarize_positions(sample_positions_payload)
     table_text = format_positions_table(summary, view="day", open_only=False)
-    
+
     assert "DAY POSITIONS (Intraday)" in table_text
     assert "Day Qty" in table_text
     assert "BANKNIFTY26NOV52000PE" in table_text

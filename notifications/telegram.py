@@ -69,9 +69,8 @@ class TelegramNotifier:
                 if 200 <= status < 300:
                     logger.debug("Telegram alert delivered successfully.")
                     return True
-                else:
-                    logger.warning("Telegram API returned non-200 status code: %d", status)
-                    return False
+                logger.warning("Telegram API returned non-200 status code: %d", status)
+                return False
         except urllib.error.HTTPError as e:
             # If HTML parsing fails (HTTP 400 Bad Request, e.g. unclosed tags or unescaped '<'),
             # retry sending without HTML parse_mode so critical trade/risk alerts are never dropped.

@@ -36,8 +36,8 @@ def test_telegram_connection():
     test_msg = (
         "🔔 <b>TRADING DESK CONNECTIVITY TEST</b>\n"
         f"• Environment: <code>Windows / Docker</code>\n"
-        f"• Strangle Desk: <b>10 Lots NIFTY Options</b>\n"
-        f"• Stock Futures: <b>2 Lots Momentum 30</b>\n"
+        f"• Strangle / ORB / N180 Desks: <b>NIFTY Options</b>\n"
+        f"• Gold Spread Desk: <b>MCX GOLDM Options</b>\n"
         f"• Status: <b>✅ ALL SYSTEMS OPERATIONAL</b>\n"
         f"• Timestamp: <code>{now_str}</code>\n\n"
         "<i>If you received this message, Telegram trade alerts and error logging are working properly!</i>"
@@ -50,9 +50,8 @@ def test_telegram_connection():
         print("✅ SUCCESS: Telegram notification delivered successfully!")
         print("Check your Telegram chat/channel to verify message appearance.")
         return True
-    else:
-        print("❌ FAILED: Could not deliver Telegram alert. Check bot token, chat ID, and network.")
-        return False
+    print("❌ FAILED: Could not deliver Telegram alert. Check bot token, chat ID, and network.")
+    return False
 
 if __name__ == "__main__":
     ok = test_telegram_connection()

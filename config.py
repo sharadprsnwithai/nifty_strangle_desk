@@ -19,7 +19,7 @@ def load_config(env_path: Optional[Path] = None) -> KiteConfig:
     target_env = env_path or (Path(__file__).resolve().parent / ".env")
     if target_env.exists():
         load_dotenv(dotenv_path=target_env, override=True)
-    
+
     api_key = os.getenv("KITE_API_KEY", "").strip()
     api_secret = os.getenv("KITE_API_SECRET", "").strip()
     user_id = os.getenv("KITE_USER_ID", "").strip()
@@ -30,11 +30,16 @@ def load_config(env_path: Optional[Path] = None) -> KiteConfig:
     telegram_chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip() or None
 
     missing = []
-    if not api_key: missing.append("KITE_API_KEY")
-    if not api_secret: missing.append("KITE_API_SECRET")
-    if not user_id: missing.append("KITE_USER_ID")
-    if not password: missing.append("KITE_PASSWORD")
-    if not totp_key: missing.append("KITE_TOTP_KEY")
+    if not api_key:
+        missing.append("KITE_API_KEY")
+    if not api_secret:
+        missing.append("KITE_API_SECRET")
+    if not user_id:
+        missing.append("KITE_USER_ID")
+    if not password:
+        missing.append("KITE_PASSWORD")
+    if not totp_key:
+        missing.append("KITE_TOTP_KEY")
 
     if missing:
         raise ValueError(

@@ -1,6 +1,5 @@
 import json
-from datetime import date, datetime, time
-from pathlib import Path
+from datetime import datetime
 from unittest.mock import MagicMock
 from zoneinfo import ZoneInfo
 
@@ -9,7 +8,6 @@ import pytest
 
 from strategy.nifty_regime import (
     NiftyRegimeClassifier,
-    NiftyRegimeDecision,
     extract_0945_features,
 )
 
@@ -219,3 +217,32 @@ def test_partial_opening_cannot_authorize_or_cache_early(tmp_path):
     assert result.regime == "CASH_SKIP"
 
 
+
+def test_nifty_regime_decision_from_dict_lossless_and_vix_token_propagation(tmp_path):
+    from kiteconnect.exceptions import TokenException
+    from strategy.nifty_regime import NiftyRegimeDecision
+
+    raw = {
+        "regime": "NON_DIRECTIONAL",
+        "direction": "NEUTRAL",
+        "confidence": 0.75,
+        "conviction": "MEDIUM",
+        "primary_driver": "OPENING_RANGE_ADX",
+        "rationale": "Quiet morning range.",
+        "source": "OPENING_RANGE_V1",
+        "timestamp": "2026-11-30T09:45:00+05:30",
+        "features": {"range_pct": 0.35, "adx14": 14.0},
+        "schema_version": 2,
+        "desk_note": "preserve me",
+    }
+    dec = NiftyRegimeDecision.from_dict(raw)
+    assert dec.to_dict()["schema_version"] == 2
+    assert dec.to_dict()["desk_note"] == "preserve me"
+
+    mock_kite = MagicMock()
+    mock_kite.quote.side_effect = TokenException("Token expired on VIX quote")
+    classifier = NiftyRegimeClassifier(state_file=tmp_path / "r.json", log_file=tmp_path / "r.csv")
+    now = datetime(2026, 11, 30, 9, 45, tzinfo=IST)
+    bars = _make_morning_df(range_pct=0.40)
+    with pytest.raises(TokenException):
+        classifier.evaluate_0945(mock_kite, now_dt=now, df_5m=bars)

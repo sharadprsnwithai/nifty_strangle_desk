@@ -1,11 +1,12 @@
-"""Intraday NIFTY 09:25-09:45 180 breakout option-buying desk orchestrator."""
+"""Intraday NIFTY 09:25-09:50 180 breakout option-buying desk orchestrator."""
 from __future__ import annotations
 
+import contextlib
 import logging
 import time as time_mod
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, TypeVar, cast, runtime_checkable
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, TypeVar, runtime_checkable
 from zoneinfo import ZoneInfo
 
 from kite.client import ensure_kite_session, is_token_error
@@ -27,7 +28,7 @@ from strategy.costs import calculate_long_option_costs
 from strategy.event_calendar import DEFAULT_EVENT_FILE, event_day_name
 from strategy.holidays import is_market_open
 from strategy.ledger import append_trade_ledger, observe_premium, record_exit_diagnostic
-from strategy.nifty_180_buyer.executor import ExecutionOutcome, Long180Executor, URGENT_EXIT_REASONS
+from strategy.nifty_180_buyer.executor import Long180Executor, URGENT_EXIT_REASONS
 from strategy.nifty_180_buyer.models import (
     Long180Position,
     Nifty180BuyerConfig,
@@ -35,7 +36,9 @@ from strategy.nifty_180_buyer.models import (
 )
 from strategy.nifty_180_buyer.signals import (
     _safe_float,
+    compute_effective_exit_time,
     evaluate_0930_trigger,
+    evaluate_breakeven_sl,
     evaluate_open_exit_reason,
     extract_leg_quote,
     select_0925_watch_candidates,
@@ -47,13 +50,33 @@ from strategy.nifty_180_buyer.specs import (
     DEFAULT_PAPER_STATE_FILE,
     DESK_NAME,
 )
-from strategy.option_chain import get_active_orb_symbols, get_active_strangle_symbols
+from strategy.option_chain import (
+    get_active_orb_symbols,
+    get_active_strangle_symbols,
+)
 from strategy.protocols import OrderExecutionPort, QuoteFeed, SessionRefresher
 from strategy.state_store import JsonStateStore
 
 logger = logging.getLogger("strategy.nifty_180_buyer.desk")
 _IST = ZoneInfo("Asia/Kolkata")
 _T = TypeVar("_T")
+
+
+def _call_optional_kite_method(kite: Any, method_name: str, *args: Any) -> Any:
+    """Invoke an optional Kite method (e.g., 'quote', 'ohlc', 'positions') cleanly."""
+    fn = getattr(kite, method_name, None)
+    if callable(fn):
+        return fn(*args)
+    return {}
+
+
+def _sanitize_ask(ask: float, ltp: float) -> float:
+    """Reject spoofed asks exceeding 2x LTP (when LTP is positive)."""
+    if ask <= 0.0:
+        return 0.0
+    if ltp > 0.0 and ask > 2.0 * ltp:
+        return 0.0
+    return ask
 
 
 @runtime_checkable
@@ -80,7 +103,7 @@ def _extract_last_price(mapping: Dict[str, Any], symbol: str) -> float:
 
 
 class Nifty180BuyerDesk:
-    """Orchestrates NIFTY 09:25 watchlist scan, 09:30 >180 entry, and 09:45 MIS exit."""
+    """Orchestrates NIFTY 09:25 watchlist scan, 09:30-09:35 >180 entry, and rolling 15m/09:50 MIS exit."""
 
     def __init__(
         self,
@@ -124,6 +147,7 @@ class Nifty180BuyerDesk:
             config=self.config,
             state_persist_fn=self._save_state,
             fill_timeout_sec=float(self.config.order_timeout_seconds),
+            now_fn=self.now_fn,
         )
 
         self._instruments_cache_date: Optional[date] = None
@@ -237,19 +261,18 @@ class Nifty180BuyerDesk:
         kite = self._require_kite()
         quotes_map: Dict[str, Any] = {}
         ltps_map: Dict[str, Any] = {}
-        quote_fn = getattr(kite, "quote", None)
         ltp_fn = getattr(kite, "ltp", None)
 
         for idx in range(0, len(clean), 100):
             batch = clean[idx : idx + 100]
 
             def _fetch_q(syms: List[str] = batch) -> Any:
-                return cast(Any, self._require_kite()).quote(syms)
+                return _call_optional_kite_method(self._require_kite(), "quote", syms)
 
             def _fetch_l(syms: List[str] = batch) -> Dict[str, Any]:
                 return self._require_kite().ltp(syms)
 
-            if callable(quote_fn):
+            if callable(getattr(kite, "quote", None)):
                 try:
                     raw_q = self._call_kite(f"quote({len(batch)})", _fetch_q)
                     if isinstance(raw_q, dict):
@@ -276,6 +299,43 @@ class Nifty180BuyerDesk:
                     return px
         quotes_map, _ = self._fetch_quotes_and_ltps([symbol])
         return _extract_last_price(quotes_map, symbol)
+
+    def _fetch_spot_ltp_and_open(self, cached_open: float = 0.0) -> Tuple[float, float]:
+        """Fetch live NIFTY spot LTP and today's 09:15 session open (from quote/ohlc)."""
+        sym = DEFAULT_180_SPECS.spot_symbol
+        spot_ltp = 0.0
+        spot_open = cached_open if cached_open > 0.0 else 0.0
+        kite = self._require_kite()
+
+        for op_desc, attr_name in (("spot quote", "quote"), ("spot ohlc", "ohlc")):
+            if attr_name == "ohlc" and spot_open > 0.0:
+                break
+            if not callable(getattr(kite, attr_name, None)):
+                continue
+
+            def _fetch_spot(method_name: str = attr_name) -> Any:
+                return _call_optional_kite_method(self._require_kite(), method_name, [sym])
+
+            try:
+                raw = self._call_kite(op_desc, _fetch_spot)
+            except Exception as exc:
+                if is_token_error(exc):
+                    raise
+                logger.debug("%s %s() fallback (%s)", self._log_prefix(), op_desc, exc)
+                continue
+            if isinstance(raw, dict):
+                payload = _lookup_symbol_payload(raw, sym)
+                if isinstance(payload, dict):
+                    spot_ltp = max(spot_ltp, _safe_float(payload.get("last_price"), 0.0))
+                    ohlc = payload.get("ohlc")
+                    if isinstance(ohlc, dict):
+                        op = _safe_float(ohlc.get("open"), 0.0)
+                        if op > 0.0:
+                            spot_open = op
+
+        if spot_ltp <= 0.0:
+            spot_ltp = self._fetch_symbol_ltp(sym, "spot ltp")
+        return spot_ltp, spot_open
 
     def _has_active_or_unresolved_position(self) -> bool:
         pos = self.state.position
@@ -330,6 +390,11 @@ class Nifty180BuyerDesk:
             self._notify(
                 format_nifty_180_partial(self.config.mode, "ENTRY", pos.symbol, pos.filled_qty, pos.target_qty)
             )
+        eff_date = self._now_ist().date()
+        if self.state.date:
+            with contextlib.suppress(ValueError):
+                eff_date = date.fromisoformat(self.state.date)
+        eff_exit_str = compute_effective_exit_time(pos.entry_time, eff_date, self.config).strftime("%H:%M")
         self._notify(
             format_nifty_180_entry(
                 mode=self.config.mode,
@@ -343,7 +408,7 @@ class Nifty180BuyerDesk:
                 sl_price=pos.sl_price,
                 tp_price=pos.tp_price,
                 expiry=pos.expiry,
-                exit_time_str=self.config.exit_time.strftime("%H:%M"),
+                exit_time_str=eff_exit_str,
             )
         )
 
@@ -440,6 +505,32 @@ class Nifty180BuyerDesk:
                 "gross_pnl": gross_pnl,
                 "costs": costs,
                 "net_pnl": net_pnl,
+                "entry_bid": _safe_float(pos.extra.get("entry_bid"), 0.0),
+                "entry_ask": _safe_float(pos.extra.get("entry_ask"), 0.0),
+                "entry_spread_pct": _safe_float(pos.extra.get("entry_spread_pct"), 0.0),
+                "entry_slippage": (
+                    round(
+                        pos.entry_price
+                        - (
+                            _sanitize_ask(
+                                _safe_float(pos.extra.get("entry_ask"), 0.0),
+                                _safe_float(pos.extra.get("entry_ltp"), 0.0),
+                            )
+                            or pos.trigger_price
+                        ),
+                        4,
+                    )
+                    if (pos.entry_price > 0.0 and pos.trigger_price > 0.0)
+                    else 0.0
+                ),
+                "exit_bid": _safe_float(pos.extra.get("exit_bid"), 0.0) or pos.last_bid,
+                "exit_ask": _safe_float(pos.extra.get("exit_ask"), 0.0),
+                "exit_spread_pct": _safe_float(pos.extra.get("exit_spread_pct"), 0.0),
+                "exit_slippage": (
+                    round((_safe_float(pos.extra.get("exit_bid"), 0.0) or pos.last_bid) - pos.exit_price, 4)
+                    if (pos.exit_price > 0.0 and (_safe_float(pos.extra.get("exit_bid"), 0.0) or pos.last_bid) > 0.0)
+                    else 0.0
+                ),
             },
         )
         self._notify(
@@ -559,7 +650,10 @@ class Nifty180BuyerDesk:
         if self.config.mode != "LIVE" or self.kite is None or not callable(getattr(self.kite, "positions", None)):
             return True, None
 
-        pos_book = self._call_kite("positions", lambda: cast(Any, self._require_kite()).positions())
+        def _fetch_positions() -> Any:
+            return _call_optional_kite_method(self._require_kite(), "positions")
+
+        pos_book = self._call_kite("positions", _fetch_positions)
         if not isinstance(pos_book, dict) or not isinstance(pos_book.get("net"), list):
             logger.warning("%s Reconciliation skipped: invalid positions() payload.", self._log_prefix())
             if (
@@ -632,7 +726,13 @@ class Nifty180BuyerDesk:
                 ):
                     pos.entry_price = round(broker_avg_px, 4)
                     if pos.sl_price <= 0.0 or prev_filled == 0 or pos.exit_filled_qty == 0:
-                        pos.sl_price = round(pos.entry_price - self.config.sl_points, 2)
+                        if pos.extra.get("be_locked"):
+                            pos.sl_price = round(
+                                max(pos.sl_price, pos.entry_price + self.config.be_offset_points),
+                                2,
+                            )
+                        else:
+                            pos.sl_price = round(pos.entry_price - self.config.sl_points, 2)
                         pos.tp_price = round(pos.entry_price + self.config.tp_points, 2)
             pos.lots = max(1, pos.filled_qty // max(1, pos.lot_size))
             self._save_state()
@@ -651,14 +751,19 @@ class Nifty180BuyerDesk:
     def _scan_0925_watchlist(self, now_ist: datetime) -> Dict[str, Any]:
         today = now_ist.date()
         instruments = self._get_nfo_instruments(today)
-        spot_ltp = self._fetch_symbol_ltp(DEFAULT_180_SPECS.spot_symbol, "spot ltp")
+        spot_ltp, spot_open = self._fetch_spot_ltp_and_open(cached_open=self.state.open_spot)
         if spot_ltp <= 0.0:
             self._log_skip_gate(today, "INVALID_SPOT", "NIFTY 50 spot LTP unavailable; retrying within watch window")
             return {"action": "SCAN_NO_CANDIDATES", "reason": "INVALID_SPOT", "status": self.state.status}
+        if spot_open > 0.0:
+            self.state.open_spot = spot_open
 
         state_dir = self.state_store.state_file.parent
         today_iso = today.isoformat()
-        excluded = get_active_orb_symbols(state_dir, today_iso) | get_active_strangle_symbols(state_dir, today_iso)
+        excluded = (
+            get_active_orb_symbols(state_dir, today_iso)
+            | get_active_strangle_symbols(state_dir, today_iso)
+        )
 
         watch_ce, watch_pe, msg = select_0925_watch_candidates(
             instruments=instruments,
@@ -722,15 +827,71 @@ class Nifty180BuyerDesk:
                 self._log_skip_gate(today, "SKIPPED_VIX", self.state.extra["skip_reason"])
                 return {"action": "SKIPPED_VIX", "vix": vix_val, "status": "COMPLETED"}
 
+        captured_quotes: Dict[str, Any] = {}
+        captured_ltps: Dict[str, Any] = {}
+
+        def _capture_quotes(syms: Sequence[str]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+            query_syms = (
+                list(dict.fromkeys([*syms, DEFAULT_180_SPECS.spot_symbol]))
+                if self.config.require_open_dir
+                else list(syms)
+            )
+            q_map, l_map = self._fetch_quotes_and_ltps(query_syms)
+            captured_quotes.update(q_map)
+            captured_ltps.update(l_map)
+            return q_map, l_map
+
+        initial_spot_open = self.state.open_spot
+        spot_open = initial_spot_open
         winner, trig_px, trig_reason = evaluate_0930_trigger(
             self.state.watch_ce,
             self.state.watch_pe,
-            self._fetch_quotes_and_ltps,
+            _capture_quotes,
             self.config,
+            spot_ltp=0.0,
+            spot_open=spot_open,
         )
+        spot_ltp = (
+            _extract_last_price(captured_quotes, DEFAULT_180_SPECS.spot_symbol)
+            or _extract_last_price(captured_ltps, DEFAULT_180_SPECS.spot_symbol)
+        )
+        if self.config.require_open_dir:
+            spot_payload = _lookup_symbol_payload(captured_quotes, DEFAULT_180_SPECS.spot_symbol)
+            resolved_open = 0.0
+            if isinstance(spot_payload, dict):
+                ohlc = spot_payload.get("ohlc")
+                if isinstance(ohlc, dict):
+                    resolved_open = _safe_float(ohlc.get("open"), 0.0)
+            used_fallback = False
+            if resolved_open <= 0.0 and initial_spot_open <= 0.0:
+                spot_ltp_fb, resolved_open = self._fetch_spot_ltp_and_open(cached_open=spot_open)
+                spot_ltp = spot_ltp or spot_ltp_fb
+                used_fallback = True
+            if resolved_open > 0.0:
+                spot_open = resolved_open
+            if used_fallback and spot_open > 0.0:
+                winner, trig_px, trig_reason = evaluate_0930_trigger(
+                    self.state.watch_ce,
+                    self.state.watch_pe,
+                    lambda _s: (captured_quotes, captured_ltps),
+                    self.config,
+                    spot_ltp=spot_ltp,
+                    spot_open=spot_open,
+                )
+            if spot_open > 0.0 and self.state.open_spot <= 0.0:
+                self.state.open_spot = spot_open
+                self._save_state()
         if winner is None:
             self._log_skip_gate(today, "NO_TRIGGER", trig_reason)
             return {"action": "NO_TRIGGER", "reason": trig_reason, "status": "WATCHING"}
+
+        t_bid, t_ask, t_ltp, _ = extract_leg_quote(
+            _lookup_symbol_payload(captured_quotes, winner.symbol),
+            _lookup_symbol_payload(captured_ltps, winner.symbol),
+        )
+        valid_ask = _sanitize_ask(t_ask, t_ltp)
+        t_mid = 0.5 * (t_bid + valid_ask) if (t_bid > 0.0 and valid_ask >= t_bid) else 0.0
+        t_spread = ((valid_ask - t_bid) / t_mid) if t_mid > 0.0 else 0.0
 
         pos = Long180Position(
             symbol=winner.symbol,
@@ -748,7 +909,16 @@ class Nifty180BuyerDesk:
             watch_price=winner.watch_price,
             trigger_price=trig_px,
             product=self.config.product,
-            last_ltp=trig_px,
+            last_bid=t_bid,
+            last_ltp=t_ltp or trig_px,
+            extra={
+                "entry_bid": t_bid,
+                "entry_ask": valid_ask,
+                "entry_ltp": t_ltp,
+                "entry_spread_pct": round(t_spread, 6),
+                "entry_spot": spot_ltp,
+                "open_spot": spot_open,
+            },
         )
         self.state.triggered_date = today_iso
         outcome = self._call_kite(
@@ -892,13 +1062,22 @@ class Nifty180BuyerDesk:
 
         q_payload = _lookup_symbol_payload(quotes_map, pos.symbol)
         l_payload = _lookup_symbol_payload(ltps_map, pos.symbol)
-        bid, _, ltp, _ = extract_leg_quote(q_payload, l_payload)
+        bid, ask, ltp, _ = extract_leg_quote(q_payload, l_payload)
         exit_bid = select_exit_bid_price(bid, ltp)
 
+        valid_exit_ask = _sanitize_ask(ask, ltp)
         if bid > 0.0:
             pos.last_bid = bid
+            pos.extra["exit_bid"] = bid
+        pos.extra["exit_ask"] = valid_exit_ask
         if ltp > 0.0:
             pos.last_ltp = ltp
+            pos.extra["exit_ltp"] = ltp
+        if bid > 0.0 and valid_exit_ask >= bid:
+            mid = 0.5 * (bid + valid_exit_ask)
+            pos.extra["exit_spread_pct"] = round((valid_exit_ask - bid) / mid, 6) if mid > 0.0 else 0.0
+        else:
+            pos.extra["exit_spread_pct"] = 0.0
         if exit_bid > 0.0:
             obs_dict: Dict[str, Any] = {
                 "entry_price": pos.entry_price,
@@ -930,6 +1109,20 @@ class Nifty180BuyerDesk:
                 exit_reason = evaluate_open_exit_reason(pos, exit_bid, now_ist, self.config)
 
         if not exit_reason:
+            new_sl = evaluate_breakeven_sl(pos, exit_bid, self.config)
+            if new_sl is not None:
+                logger.info(
+                    "%s Breakeven SL lock for %s: SL %.2f -> %.2f (bid=%.2f, entry=%.2f, +%.2f pts)",
+                    self._log_prefix(),
+                    pos.symbol,
+                    pos.sl_price,
+                    new_sl,
+                    exit_bid,
+                    pos.entry_price,
+                    exit_bid - pos.entry_price,
+                )
+                pos.sl_price = new_sl
+                pos.extra["be_locked"] = True
             self._save_state()
             return {
                 "action": "HOLD",

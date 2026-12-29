@@ -83,7 +83,7 @@ def load_exchange_holidays(
         nse.update(_parse_holiday_map(data.get("nse_holidays")))
         mcx_full.update(_parse_holiday_map(data.get("mcx_full_holidays")))
         mcx_evening.update(_parse_holiday_map(data.get("mcx_evening_only_holidays")))
-    except Exception as exc:
+    except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
         logger.warning("Ignoring unreadable exchange holiday file %s: %s", target, exc)
     return nse, mcx_full, mcx_evening
 
@@ -91,7 +91,7 @@ def load_exchange_holidays(
 def is_trading_holiday(check_date: Optional[date] = None) -> Tuple[bool, Optional[str]]:
     """
     Checks if a given date is a non-trading day on NSE (weekend or official exchange holiday).
-    
+
     Returns:
         (is_holiday: bool, reason: Optional[str])
     """

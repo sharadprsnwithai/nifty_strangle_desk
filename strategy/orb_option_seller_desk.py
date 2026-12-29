@@ -7,7 +7,7 @@ import time as py_time
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -25,7 +25,12 @@ from notifications.formatters import (
     format_state_fallback_warning,
 )
 from notifications.telegram import TelegramNotifier
-from strategy.broker_utils import get_broker_net_short, reconcile_pre_exit_short
+from strategy.broker_utils import (
+    cancel_unconfirmed_working_orders,
+    get_broker_net_short,
+    reconcile_pre_exit_short,
+    strip_exchange_prefix,
+)
 from strategy.indicators import NIFTY_INDEX_TOKEN, compute_adx14, compute_mtf_rsi
 from strategy.event_calendar import DEFAULT_EVENT_FILE, event_day_name
 from strategy.holidays import is_market_open
@@ -323,6 +328,33 @@ class OrbOptionSellerDesk:
         self._get_store().save(self.state)
         self._last_state_save_ts = py_time.time()
 
+    def _prod_filter(self) -> str:
+        raw_prod = self.state.get("product") or getattr(self.order_manager, "product", "")
+        return raw_prod.upper().strip() if isinstance(raw_prod, str) else ""
+
+    def _sync_active_kite(self, kite: Any) -> Any:
+        om_kite = getattr(self.order_manager, "kite", None)
+        if getattr(self, "session_refresher", None) is not None and self.mode == "LIVE" and om_kite is not None:
+            return om_kite
+        return kite
+
+    def _refresh_kite_session(self, kite: Any) -> Any:
+        refresher = getattr(self, "session_refresher", None) or ensure_kite_session
+        refreshed = refresher(kite)
+        if hasattr(self.order_manager, "kite") and self.mode == "LIVE":
+            self.order_manager.kite = refreshed
+        return refreshed
+
+    def _call_with_token_refresh(self, kite: Any, fn: Callable[[Any], Any]) -> Tuple[Any, Any]:
+        """Execute `fn(kite)`, refreshing and retrying once if `session_refresher` is configured."""
+        try:
+            return kite, fn(kite)
+        except Exception as exc:
+            if not is_token_error(exc) or getattr(self, "session_refresher", None) is None:
+                raise
+            refreshed = self._refresh_kite_session(kite)
+            return refreshed, fn(refreshed)
+
     def _notify(self, msg: str) -> None:
         if self.notifier:
             try:
@@ -600,7 +632,7 @@ class OrbOptionSellerDesk:
         if self.mode != "LIVE" or not symbol:
             return 0
         try:
-            short_qty, avg_px = get_broker_net_short(kite, symbol)
+            short_qty, avg_px = get_broker_net_short(kite, symbol, product=self._prod_filter() or None)
         except Exception as exc:
             if is_token_error(exc):
                 raise
@@ -621,13 +653,33 @@ class OrbOptionSellerDesk:
         self._last_reconcile_ts = now_ts
 
         symbol = str(self.state.get("symbol") or "")
-        tsym = symbol.split(":")[-1]
+        tsym = strip_exchange_prefix(symbol).upper()
+        if not tsym:
+            return True
+        expected_exch = symbol.split(":", 1)[0].strip().upper() if ":" in symbol else "NFO"
+        prod_filter = self._prod_filter()
         try:
-            net_positions = kite.positions().get("net", [])
+            kite, raw_positions = self._call_with_token_refresh(
+                kite,
+                lambda k: k.positions(),
+            )
+            net_positions = (raw_positions.get("net") if isinstance(raw_positions, dict) else None) or []
             if not net_positions:
                 logger.warning("[%s] Reconciliation: Kite returned an empty net-position list. Skipping closed-leg inference this cycle.", self.mode)
                 return True
-            matching_rows = [p for p in net_positions if p.get("tradingsymbol") == tsym]
+            matching_rows: List[Dict[str, Any]] = []
+            for p in net_positions:
+                if not isinstance(p, dict):
+                    continue
+                if strip_exchange_prefix(str(p.get("tradingsymbol") or "")).upper() != tsym:
+                    continue
+                row_exch = str(p.get("exchange") or "").upper().strip()
+                if row_exch and row_exch != expected_exch:
+                    continue
+                row_prod = str(p.get("product") or "").upper().strip()
+                if prod_filter and row_prod and row_prod != prod_filter:
+                    continue
+                matching_rows.append(p)
             broker_qty = sum(int(p.get("quantity") or 0) for p in matching_rows)
             if broker_qty >= 0:
                 ref_dt = _to_ist_naive(now_dt) if now_dt else datetime.now()
@@ -760,14 +812,34 @@ class OrbOptionSellerDesk:
             ok, filled_qty, fill_px, fill_msg = False, 0, ltp, f"ORDER_ERROR: {exc}"
 
         if not ok or filled_qty <= 0:
-            adopted = self._adopt_broker_short(kite, symbol)
+            clean_ok = True
+            if self.mode == "LIVE":
+                kite, (clean_ok, clean_err) = self._call_with_token_refresh(
+                    kite,
+                    lambda k: cancel_unconfirmed_working_orders(
+                        self.order_manager,
+                        symbol,
+                        "SELL",
+                        self._prod_filter() or "MIS",
+                        k,
+                        f"RBR-{self.mode} entry",
+                        log_prefix=f"[RBR-{self.mode}]",
+                    ),
+                )
+                if not clean_ok and clean_err and not fill_msg:
+                    fill_msg = clean_err
+            kite, adopted = self._call_with_token_refresh(
+                kite,
+                lambda k: self._adopt_broker_short(k, symbol),
+            )
             if adopted > 0:
                 filled_qty = adopted
                 fill_px = float(self.state.get("entry_price") or ltp)
             else:
-                if adopted < 0 or fill_msg == "NON_TERMINAL_CANCEL":
+                if adopted < 0 or not clean_ok or fill_msg == "NON_TERMINAL_CANCEL":
                     self._notify(format_orb_entry_unresolved(self.mode, symbol, fill_msg))
                     return False
+                clear_order_slices(self.order_manager, self.state.get("entry_order_id"))
                 self.state.update({
                     "status": failure_status,
                     "trades_today": failure_trades,
@@ -783,7 +855,10 @@ class OrbOptionSellerDesk:
                 return False
         elif fill_msg == "TIMEOUT_PARTIAL" and self.mode == "LIVE":
             try:
-                short_qty, avg_px = get_broker_net_short(kite, symbol)
+                kite, (short_qty, avg_px) = self._call_with_token_refresh(
+                    kite,
+                    lambda k: get_broker_net_short(k, symbol, product=self._prod_filter() or None),
+                )
                 if short_qty > filled_qty:
                     filled_qty = short_qty
                     if avg_px > 0:
@@ -848,7 +923,10 @@ class OrbOptionSellerDesk:
                 filled_qty += q
         if self.mode == "LIVE":
             try:
-                remaining_short, _ = get_broker_net_short(kite, symbol)
+                kite, (remaining_short, _) = self._call_with_token_refresh(
+                    kite,
+                    lambda k: get_broker_net_short(k, symbol, product=self._prod_filter() or None),
+                )
             except Exception as exc:
                 if is_token_error(exc):
                     raise
@@ -881,15 +959,20 @@ class OrbOptionSellerDesk:
             prev_exit_oid = str(self.state.get("exit_order_id") or "")
             if prev_exit_oid:
                 register_order_slices(self.order_manager, prev_exit_oid, self.state.get("exit_order_ids") or [])
-                prev_st = self.order_manager.get_order_status(prev_exit_oid)
-                if str(prev_st.get("status") or "").upper() not in ("COMPLETE", "REJECTED", "CANCELLED"):
-                    self.order_manager.cancel_order(prev_exit_oid)
-                    cancel_deadline = py_time.time() + 3
-                    while str(prev_st.get("status") or "").upper() not in ("COMPLETE", "REJECTED", "CANCELLED"):
-                        if py_time.time() >= cancel_deadline:
-                            break
-                        py_time.sleep(1)
-                        prev_st = self.order_manager.get_order_status(prev_exit_oid)
+
+                def _check_and_cancel_prev_exit(_k: Any) -> Dict[str, Any]:
+                    st = self.order_manager.get_order_status(prev_exit_oid)
+                    if str(st.get("status") or "").upper() not in ("COMPLETE", "REJECTED", "CANCELLED"):
+                        self.order_manager.cancel_order(prev_exit_oid)
+                        cancel_deadline = py_time.time() + 3
+                        while str(st.get("status") or "").upper() not in ("COMPLETE", "REJECTED", "CANCELLED"):
+                            if py_time.time() >= cancel_deadline:
+                                break
+                            py_time.sleep(1)
+                            st = self.order_manager.get_order_status(prev_exit_oid)
+                    return st
+
+                kite, prev_st = self._call_with_token_refresh(kite, _check_and_cancel_prev_exit)
                 if str(prev_st.get("status") or "").upper() not in ("COMPLETE", "REJECTED", "CANCELLED"):
                     logger.warning("[RBR-LIVE] Prior exit order %s still non-terminal (%s); deferring retry.", prev_exit_oid, prev_st.get("status"))
                     return False
@@ -897,12 +980,15 @@ class OrbOptionSellerDesk:
                 self.state["exit_order_ids"] = None
                 self.save_state()
 
-        already_flat, effective_qty = reconcile_pre_exit_short(
-            kite if self.mode == "LIVE" else None,
-            symbol,
-            qty,
-            label=f"RBR-{self.mode}",
-        )
+        if self.mode == "LIVE":
+            kite, (already_flat, effective_qty) = self._call_with_token_refresh(
+                kite,
+                lambda k: reconcile_pre_exit_short(
+                    k, symbol, qty, label=f"RBR-{self.mode}", product=self._prod_filter() or None
+                ),
+            )
+        else:
+            already_flat, effective_qty = False, qty
         if already_flat:
             clear_order_slices(self.order_manager, self.state.get("entry_order_id"), self.state.get("exit_order_id"))
             flat_px = float(self.state.get("current_ltp") or entry_px)
@@ -924,7 +1010,7 @@ class OrbOptionSellerDesk:
 
         qty = effective_qty
         self.state["quantity"] = qty
-        ltp = self._fetch_ltp(kite, symbol)
+        kite, ltp = self._call_with_token_refresh(kite, lambda k: self._fetch_ltp(k, symbol))
         exit_ref_px = ltp if ltp > 0 else float(self.state.get("current_ltp") or entry_px)
 
         total_filled = 0
@@ -1111,18 +1197,44 @@ class OrbOptionSellerDesk:
         if status == "ENTRY_PENDING":
             entry_oid = str(self.state.get("entry_order_id") or "")
             if self.mode == "LIVE" and entry_oid:
-                est = self.order_manager.get_order_status(entry_oid)
+                register_order_slices(self.order_manager, entry_oid, self.state.get("entry_order_ids") or [])
+
+                def _check_and_cancel_entry(_k: Any) -> Dict[str, Any]:
+                    st = self.order_manager.get_order_status(entry_oid)
+                    if str(st.get("status") or "").upper() not in ("COMPLETE", "REJECTED", "CANCELLED"):
+                        self.order_manager.cancel_order(entry_oid)
+                        st = self.order_manager.get_order_status(entry_oid)
+                    return st
+
+                kite, est = self._call_with_token_refresh(kite, _check_and_cancel_entry)
                 if str(est.get("status") or "").upper() not in ("COMPLETE", "REJECTED", "CANCELLED"):
-                    self.order_manager.cancel_order(entry_oid)
-                    est = self.order_manager.get_order_status(entry_oid)
-                    if str(est.get("status") or "").upper() not in ("COMPLETE", "REJECTED", "CANCELLED"):
-                        return "ENTRY_PENDING"
-            adopted = self._adopt_broker_short(kite, self.state.get("symbol"))
+                    return "ENTRY_PENDING"
+            elif self.mode == "LIVE" and self.state.get("symbol"):
+                kite, (clean_ok, _) = self._call_with_token_refresh(
+                    kite,
+                    lambda k: cancel_unconfirmed_working_orders(
+                        self.order_manager,
+                        str(self.state["symbol"]),
+                        "SELL",
+                        self._prod_filter() or "MIS",
+                        k,
+                        f"RBR-{self.mode} entry-pending recovery",
+                        log_prefix=f"[RBR-{self.mode}]",
+                    ),
+                )
+                if not clean_ok:
+                    return "ENTRY_PENDING"
+            kite, adopted = self._call_with_token_refresh(
+                kite,
+                lambda k: self._adopt_broker_short(k, self.state.get("symbol")),
+            )
             if adopted < 0:
                 return "ENTRY_PENDING"
+            clear_order_slices(self.order_manager, entry_oid)
             if adopted > 0:
                 self.state["status"] = "OPEN"
                 self.state["entry_order_id"] = None
+                self.state["entry_order_ids"] = None
                 self.state["quantity"] = adopted
                 if self.state.get("peak_premium") is None:
                     self.state["peak_premium"] = float(self.state.get("entry_price") or 0.0)
@@ -1137,6 +1249,7 @@ class OrbOptionSellerDesk:
                     "trades_today": 1 if was_reversal else 0,
                     "symbol": None,
                     "entry_order_id": None,
+                    "entry_order_ids": None,
                     "quantity": 0,
                     "reversal_pending": False,
                     "trail_armed": False,
@@ -1262,11 +1375,12 @@ class OrbOptionSellerDesk:
 
         if not self.reconcile_positions(kite, now_dt=naive_now):
             return "CLOSED"
+        kite = self._sync_active_kite(kite)
 
         symbol = str(self.state["symbol"])
         entry_px = float(self.state["entry_price"])
         qty = int(self.state["quantity"])
-        cur_ltp = self._fetch_ltp(kite, symbol)
+        kite, cur_ltp = self._call_with_token_refresh(kite, lambda k: self._fetch_ltp(k, symbol))
         quote_ok = cur_ltp > 0
         if not quote_ok:
             cur_ltp = float(self.state.get("current_ltp") or entry_px)
@@ -1292,7 +1406,7 @@ class OrbOptionSellerDesk:
             if not prev_armed and updated_armed:
                 self.save_state()
 
-        spot_ltp = self._fetch_ltp(kite, "NSE:NIFTY 50")
+        kite, spot_ltp = self._call_with_token_refresh(kite, lambda k: self._fetch_ltp(k, "NSE:NIFTY 50"))
         if spot_ltp > 0:
             self.state["spot_ltp"] = spot_ltp
         else:
@@ -1422,10 +1536,7 @@ class OrbOptionSellerDesk:
                         active_instruments = kite.instruments("NFO")
                     except Exception as exc:
                         if is_token_error(exc):
-                            refresher = getattr(self, "session_refresher", None) or ensure_kite_session
-                            kite = refresher(kite)
-                            if hasattr(self.order_manager, "kite") and self.mode == "LIVE":
-                                self.order_manager.kite = kite
+                            kite = self._refresh_kite_session(kite)
                             active_instruments = kite.instruments("NFO")
                         else:
                             logger.error("Failed to fetch NFO instruments: %s", exc)
@@ -1442,11 +1553,8 @@ class OrbOptionSellerDesk:
                 break
             except Exception as exc:
                 if is_token_error(exc):
-                    refresher = getattr(self, "session_refresher", None) or ensure_kite_session
                     try:
-                        kite = refresher(kite)
-                        if hasattr(self.order_manager, "kite") and self.mode == "LIVE":
-                            self.order_manager.kite = kite
+                        kite = self._refresh_kite_session(kite)
                         logger.info("Refreshed Kite session after token error; continuing.")
                     except Exception as refresh_err:
                         logger.error("Kite session refresh failed: %s", refresh_err)

@@ -15,13 +15,13 @@ def calculate_trade_costs(
     - Stamp duty: 0.003% on BUY turnover (exit side for short options)
     - GST: 18% on (Brokerage + Exchange Fees + SEBI Fees)
     - Slippage: Applied symmetrically to entry and exit executions
-    
+
     Parameters:
         entry_price: Short option execution price
         exit_price: Buy-to-cover execution price
         quantity: Traded quantity (absolute number of shares/units; signed values are safely normalized via abs())
         slippage_per_share: Friction per share applied to each leg (default 0.50)
-        
+
     Returns:
         Dict containing gross_pnl, net_pnl, brokerage, stt, exchange_turnover_fee,
         sebi_fee, stamp_duty, gst, statutory_taxes, total_slippage, total_costs.

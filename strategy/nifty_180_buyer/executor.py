@@ -11,10 +11,12 @@ from zoneinfo import ZoneInfo
 
 from kite.client import is_token_error
 from strategy.broker_utils import (
+    TERMINAL_ORDER_STATUSES,
     apply_cumulative_fill,
+    cancel_unconfirmed_working_orders,
     compute_net_position_from_rows,
+    fetch_unconfirmed_net_positions,
     reconcile_pre_exit_long,
-    strip_exchange_prefix,
 )
 from strategy.nifty_180_buyer.models import Long180Position, Nifty180BuyerConfig, Nifty180BuyerState
 from strategy.protocols import (
@@ -27,7 +29,6 @@ from strategy.protocols import (
 logger = logging.getLogger("strategy.nifty_180_buyer.executor")
 _IST = ZoneInfo("Asia/Kolkata")
 
-TERMINAL_ORDER_STATUSES: FrozenSet[str] = frozenset({"COMPLETE", "CANCELLED", "REJECTED"})
 TRANSIENT_STATUSES: FrozenSet[str] = frozenset({"ERROR", "UNKNOWN"})
 URGENT_EXIT_REASONS: FrozenSet[str] = frozenset({"SL_HIT", "TIME_EXIT", "RECOVER_EXIT"})
 
@@ -151,72 +152,15 @@ def _cancel_unconfirmed_working_orders(
     kite: Any,
     label: str,
 ) -> Tuple[bool, str]:
-    """Inspect and cancel resting exchange orders matching an unconfirmed sentinel before positions()."""
-    orders_fn = getattr(kite, "orders", None)
-    if not callable(orders_fn):
-        return True, ""
-
-    try:
-        order_rows = orders_fn()
-    except Exception as exc:
-        if is_token_error(exc):
-            raise
-        logger.warning("[N180-EXEC] Cannot inspect orders() for %s (%s): %s", symbol, expected_tx, exc)
-        return False, f"deferring {label} ({expected_tx}): orders() error: {exc}"
-
-    tx_norm = expected_tx.upper()
-    if not isinstance(order_rows, list):
-        return False, f"deferring {label} ({tx_norm}): invalid orders() payload"
-
-    bare = strip_exchange_prefix(symbol).upper()
-    prod_norm = product.upper().strip()
-
-    def _matching_open_oids(rows: Any) -> List[str]:
-        found: List[str] = []
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            oid = str(row.get("order_id") or "")
-            if not oid:
-                continue
-            if strip_exchange_prefix(str(row.get("tradingsymbol") or "")).upper() != bare:
-                continue
-            tx = str(row.get("transaction_type") or "").upper()
-            if tx and tx != tx_norm:
-                continue
-            prod = str(row.get("product") or "").upper().strip()
-            if prod_norm and prod and prod != prod_norm:
-                continue
-            st = str(row.get("status") or "").upper()
-            if st not in TERMINAL_ORDER_STATUSES:
-                found.append(oid)
-        return found
-
-    open_oids = _matching_open_oids(order_rows)
-    if not open_oids:
-        return True, ""
-
-    for oid in open_oids:
-        try:
-            order_manager.cancel_order(oid)
-        except Exception as exc:
-            if is_token_error(exc):
-                raise
-            logger.warning("[N180-EXEC] Failed cancelling open %s order %s (%s): %s", tx_norm, oid, symbol, exc)
-
-    try:
-        refreshed_rows = orders_fn()
-    except Exception as exc:
-        if is_token_error(exc):
-            raise
-        return False, f"deferring {label} ({tx_norm}): cancel confirmation failed: {exc}"
-
-    if not isinstance(refreshed_rows, list):
-        return False, f"deferring {label} ({tx_norm}): invalid orders() payload"
-    still_open = _matching_open_oids(refreshed_rows)
-    if still_open:
-        return False, f"deferring {label} ({tx_norm}): working orders {still_open} still open"
-    return True, ""
+    return cancel_unconfirmed_working_orders(
+        order_manager,
+        symbol,
+        expected_tx,
+        product,
+        kite,
+        label,
+        log_prefix="[N180-EXEC]",
+    )
 
 
 def _fetch_unconfirmed_net_positions(
@@ -225,29 +169,13 @@ def _fetch_unconfirmed_net_positions(
     empty_key: str,
     label: str,
 ) -> Tuple[bool, str, Optional[List[Any]]]:
-    """Validate and return a single broker net-positions snapshot with 2-poll empty-net deferral."""
-    pos_fn = getattr(kite, "positions", None)
-    if kite is None or not callable(pos_fn):
-        return False, f"cannot reconcile {label} without broker PositionBook", None
-
-    try:
-        pos_book = pos_fn()
-    except Exception as exc:
-        if is_token_error(exc):
-            raise
-        logger.warning("[N180-EXEC] Cannot inspect positions() for %s: %s", label, exc)
-        return False, f"deferring {label}: positions() error: {exc}", None
-
-    raw_net = pos_book.get("net") if isinstance(pos_book, dict) else None
-    if not isinstance(raw_net, list):
-        return False, f"cannot reconcile {label}: missing net positions list", None
-    if not raw_net:
-        cnt = empty_polls_map.get(empty_key, 0) + 1
-        empty_polls_map[empty_key] = cnt
-        if cnt < 2:
-            return False, f"deferring {label}: empty broker net ({cnt}/2)", None
-    empty_polls_map.pop(empty_key, None)
-    return True, "", list(raw_net)
+    return fetch_unconfirmed_net_positions(
+        kite,
+        empty_polls_map,
+        empty_key,
+        label,
+        log_prefix="[N180-EXEC]",
+    )
 
 
 class Long180Executor:
@@ -260,12 +188,14 @@ class Long180Executor:
         state_persist_fn: Optional[Callable[[], Any]] = None,
         fill_timeout_sec: float = 20.0,
         poll_sleep_sec: float = 0.5,
+        now_fn: Optional[Callable[[], datetime]] = None,
     ) -> None:
         self.order_manager = order_manager
         self.config = config
         self.state_persist_fn = state_persist_fn
         self.fill_timeout_sec = max(0.0, float(fill_timeout_sec))
         self.poll_sleep_sec = max(0.0, float(poll_sleep_sec))
+        self.now_fn = now_fn or (lambda: datetime.now(_IST))
         self._unconfirmed_empty_polls: Dict[str, int] = {}
 
     def _persist(self) -> None:
@@ -283,9 +213,8 @@ class Long180Executor:
     def _resolve_kite(self, kite: Any = None) -> Any:
         return kite if kite is not None else getattr(self.order_manager, "kite", None)
 
-    @staticmethod
-    def _now_iso() -> str:
-        return datetime.now(_IST).isoformat()
+    def _now_iso(self) -> str:
+        return self.now_fn().isoformat()
 
     def _mark_unresolved(
         self,

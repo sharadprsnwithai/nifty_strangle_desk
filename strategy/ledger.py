@@ -50,7 +50,7 @@ def append_trade_ledger(
             normalized["exit_reason"],
             normalized["realized_pnl"],
         )
-    except Exception as e:
+    except (OSError, csv.Error, TypeError, ValueError) as e:
         logger.warning("Failed to write trade ledger entry to %s: %s", path, e)
     return path
 

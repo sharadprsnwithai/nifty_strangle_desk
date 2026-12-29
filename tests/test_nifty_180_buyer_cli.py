@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, time
 from pathlib import Path
-from typing import Any, List
+from typing import List
 from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
@@ -38,7 +38,12 @@ def test_cli_defaults_match_spec() -> None:
     assert ns.tp_points == 40.0
     assert ns.watch_time == "09:25"
     assert ns.entry_time == "09:30"
-    assert ns.exit_time == "09:45"
+    assert ns.entry_grace_seconds == 300
+    assert ns.exit_time == "09:50"
+    assert ns.hold_minutes == 15
+    assert ns.require_open_dir is True
+    assert ns.be_trigger_points == 15.0
+    assert ns.be_offset_points == 1.0
     assert ns.poll == 5
     assert ns.skip_dte0 is False
     assert ns.vix_max == 0.0
@@ -55,12 +60,38 @@ def test_cli_defaults_match_spec() -> None:
     assert cfg.tp_points == 40.0
     assert cfg.watch_time == time(9, 25)
     assert cfg.entry_time == time(9, 30)
-    assert cfg.exit_time == time(9, 45)
+    assert cfg.entry_grace_seconds == 300
+    assert cfg.exit_time == time(9, 50)
+    assert cfg.hold_minutes == 15
+    assert cfg.require_open_dir is True
+    assert cfg.be_trigger_points == 15.0
+    assert cfg.be_offset_points == 1.0
     assert cfg.poll_seconds == 5
     assert cfg.skip_dte0 is False
     assert cfg.vix_max_level == 0.0
     assert cfg.skip_event_days is False
     assert cfg.telegram_enabled is True
+
+    cfg_legacy = config_from_args(
+        build_parser().parse_args(
+            [
+                "--entry-grace-seconds",
+                "60",
+                "--exit-time",
+                "09:45",
+                "--hold-minutes",
+                "0",
+                "--no-require-open-dir",
+                "--be-trigger-points",
+                "0",
+            ]
+        )
+    )
+    assert cfg_legacy.entry_grace_seconds == 60
+    assert cfg_legacy.exit_time == time(9, 45)
+    assert cfg_legacy.hold_minutes == 0
+    assert cfg_legacy.require_open_dir is False
+    assert cfg_legacy.be_trigger_points == 0.0
 
 
 @pytest.mark.parametrize(
@@ -77,6 +108,8 @@ def test_cli_defaults_match_spec() -> None:
         ["--watch-time", "09:30", "--entry-time", "09:30"],
         ["--poll", "0"],
         ["--entry-grace-seconds", "4"],
+        ["--hold-minutes", "-1"],
+        ["--be-trigger-points", "-1"],
         ["--vix-max", "-1"],
         ["--live", "--paper"],
     ],

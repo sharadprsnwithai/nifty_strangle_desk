@@ -61,7 +61,7 @@ def compute_mcx_spread_leg_charges(
     side_u = side.upper()
     if side_u not in ("BUY", "SELL"):
         raise ValueError(f"side must be BUY or SELL, got {side}")
-    if fill_price < 0 or multiplier <= 0 or lots <= 0:
+    if fill_price <= 0 or multiplier <= 0 or lots <= 0:
         return {
             "turnover": 0.0,
             "brokerage": 0.0,

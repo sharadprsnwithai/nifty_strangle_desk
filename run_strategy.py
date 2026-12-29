@@ -1,28 +1,26 @@
+import argparse
+import contextlib
+import logging
 import os
 import sys
-import argparse
 from pathlib import Path
-import logging
 from typing import Any, Dict
+
 from config import load_config
 from kite import get_kite_client
-from strategy.option_chain import find_strangle_strikes
+from notifications.formatters import format_strangle_error
+from notifications.telegram import TelegramNotifier
+from strategy.logger import setup_logging
 from strategy.order_manager import OrderManager
 from strategy.strangle_desk import StrangleDesk
-from strategy.logger import setup_logging
-from notifications.telegram import TelegramNotifier
 
 # Ensure stdout and stderr handle UTF-8 characters gracefully across OS platforms
 if hasattr(sys.stdout, "reconfigure"):
-    try:
+    with contextlib.suppress(Exception):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
 if hasattr(sys.stderr, "reconfigure"):
-    try:
+    with contextlib.suppress(Exception):
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
 logger = logging.getLogger("strategy.run")
@@ -240,26 +238,22 @@ def run_strategy_cli(args=None) -> int:
                 dry_run=parsed.dry_run,
                 execute_once=parsed.once,
                 **extra_time_kwargs,
-                **session_kwargs
+                **session_kwargs,
             )
             return 0
-        else:
-            desk.run_scheduler(
-                entry_time_str=parsed.entry_time,
-                **extra_time_kwargs,
-                **session_kwargs
-            )
-            return 0
+        desk.run_scheduler(
+            entry_time_str=parsed.entry_time,
+            **extra_time_kwargs,
+            **session_kwargs,
+        )
+        return 0
     except Exception as e:
         logger.error("Strategy session failed: %s", e, exc_info=True)
-        if 'notifier' in locals() and notifier:
-            try:
-                import html
+        if "notifier" in locals() and notifier:
+            with contextlib.suppress(Exception):
                 notifier.send_message(
-                    f"🚨 <b>STRANGLE DESK FATAL ERROR</b>: {html.escape(str(e))}\nCheck container logs for full traceback."
+                    format_strangle_error(f"{e} (check container logs for full traceback)")
                 )
-            except Exception:
-                pass
         return 1
 
 

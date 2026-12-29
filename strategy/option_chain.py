@@ -1,26 +1,20 @@
-import json
 import logging
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Callable, List, Dict, Any, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
-from kiteconnect import KiteConnect
 
+from kite.client import is_token_error
+from strategy.broker_utils import strip_exchange_prefix
+from strategy.protocols import QuoteFeed
+from strategy.specs import UNDERLYING_SPECS, get_underlying_spec
 from strategy.state_store import JsonStateStore
 
 logger = logging.getLogger("strategy.chain")
 _IST = ZoneInfo("Asia/Kolkata")
 
-NIFTY_INDEX_TOKEN = 256265  # NSE:NIFTY 50 instrument token
+NIFTY_INDEX_TOKEN: int = UNDERLYING_SPECS["NIFTY"].index_token or 256265
 DEFAULT_MIN_LEG_PREMIUM = 20.0
-_INDEX_META: Dict[str, Tuple[str, Optional[int], float]] = {
-    "NIFTY": ("NSE:NIFTY 50", NIFTY_INDEX_TOKEN, 50.0),
-    "BANKNIFTY": ("NSE:NIFTY BANK", 260105, 100.0),
-}
-
-
-def _strip_exchange_prefix(sym: str) -> str:
-    return str(sym).split(":")[-1].strip()
 
 
 def _collect_peer_symbols(
@@ -53,7 +47,7 @@ def get_active_orb_symbols(
         if data.get("status") not in ("OPEN", "ENTRY_PENDING"):
             return set()
         sym = data.get("symbol")
-        return {_strip_exchange_prefix(sym)} if sym else set()
+        return {strip_exchange_prefix(sym)} if sym else set()
 
     return _collect_peer_symbols(
         state_dir,
@@ -75,9 +69,12 @@ def get_active_strangle_symbols(
         syms: Set[str] = set()
         for leg_key in ("ce", "pe"):
             leg = data.get(leg_key)
-            if isinstance(leg, dict) and leg.get("symbol"):
-                if str(leg.get("status") or "OPEN").upper() != "CLOSED":
-                    syms.add(_strip_exchange_prefix(leg["symbol"]))
+            if (
+                isinstance(leg, dict)
+                and leg.get("symbol")
+                and str(leg.get("status") or "OPEN").upper() != "CLOSED"
+            ):
+                syms.add(strip_exchange_prefix(leg["symbol"]))
         return syms
 
     return _collect_peer_symbols(
@@ -99,7 +96,7 @@ def get_active_nifty_180_buyer_symbols(
             return set()
         pos = data.get("position")
         if isinstance(pos, dict) and pos.get("symbol"):
-            return {_strip_exchange_prefix(pos["symbol"])}
+            return {strip_exchange_prefix(pos["symbol"])}
         return set()
 
     return _collect_peer_symbols(
@@ -111,7 +108,7 @@ def get_active_nifty_180_buyer_symbols(
 
 
 def fetch_daily_atr(
-    kite: KiteConnect,
+    kite: QuoteFeed,
     instrument_token: int = NIFTY_INDEX_TOKEN,
     period: int = 14,
     default_atr: float = 150.0
@@ -158,7 +155,6 @@ def fetch_daily_atr(
         logger.info("Calculated %d-day Daily ATR: %.2f pts (sample size: %d days)", period, calculated_atr, len(sample))
         return calculated_atr
     except Exception as e:
-        from kite.client import is_token_error
         if is_token_error(e):
             raise
         logger.warning("Failed to fetch daily ATR (%s). Falling back to default ATR %.1f pts.", e, default_atr)
@@ -166,7 +162,7 @@ def fetch_daily_atr(
 
 
 def fetch_daily_adr(
-    kite: KiteConnect,
+    kite: QuoteFeed,
     instrument_token: int = NIFTY_INDEX_TOKEN,
     period: int = 14,
     default_adr: float = 150.0,
@@ -201,7 +197,6 @@ def fetch_daily_adr(
         logger.info("Calculated %d-day prior Daily ADR: %.2f pts (sample size: %d days)", period, calculated_adr, len(ranges))
         return calculated_adr
     except Exception as e:
-        from kite.client import is_token_error
         if is_token_error(e):
             raise
         logger.warning("Failed to fetch daily ADR (%s). Falling back to default ADR %.1f pts.", e, default_adr)
@@ -280,18 +275,16 @@ def _contracts_for_expiry(
     pe_contracts = [i for i in matching if i.get("instrument_type") == "PE"]
 
     if excluded:
-        ce_contracts = [c for c in ce_contracts if _strip_exchange_prefix(c.get("tradingsymbol", "")) not in excluded]
-        pe_contracts = [p for p in pe_contracts if _strip_exchange_prefix(p.get("tradingsymbol", "")) not in excluded]
+        ce_contracts = [c for c in ce_contracts if strip_exchange_prefix(c.get("tradingsymbol", "")) not in excluded]
+        pe_contracts = [p for p in pe_contracts if strip_exchange_prefix(p.get("tradingsymbol", "")) not in excluded]
 
     if not ce_contracts or not pe_contracts:
         raise ValueError(f"No CE/PE option contracts found for {underlying} on {target_expiry}")
     return ce_contracts, pe_contracts
 
 
-def _batch_ltp_quotes(kite: KiteConnect, symbols_to_query: List[str]) -> Dict[str, Any]:
+def _batch_ltp_quotes(kite: QuoteFeed, symbols_to_query: List[str]) -> Dict[str, Any]:
     """Query Kite LTP in chunks of 100, retrying once on transient failure and propagating errors."""
-    from kite.client import is_token_error
-
     quotes: Dict[str, Any] = {}
     for i in range(0, len(symbols_to_query), 100):
         batch = symbols_to_query[i:i + 100]
@@ -468,7 +461,7 @@ def _select_plan_for_expiry(
 
 
 def find_strangle_strikes(
-    kite: KiteConnect,
+    kite: QuoteFeed,
     underlying: str = "NIFTY",
     target_price: float = 30.0,
     strike_mode: str = "ATR",
@@ -486,20 +479,23 @@ def find_strangle_strikes(
     - Next-week switch: if min_leg_premium > 0 and either selected leg's LTP is
       below min_leg_premium, moves both sides to the next weekly expiry.
     """
-    from kite.client import is_token_error
-
     try:
         instruments = kite.instruments("NFO")
     except Exception as e:
+        if is_token_error(e):
+            raise
         logger.error("Failed to fetch NFO instruments from Kite: %s", e)
         raise RuntimeError(f"Failed to fetch NFO instruments from Kite: {e}") from e
 
     initial_expiry = resolve_target_expiry(instruments, today_date=target_date, underlying=underlying)
     upcoming = resolve_upcoming_expiries(instruments, today_date=target_date, underlying=underlying)
-    excluded = {_strip_exchange_prefix(s) for s in (exclude_symbols or set())}
+    excluded = {strip_exchange_prefix(s) for s in (exclude_symbols or set())}
     ce_contracts, pe_contracts = _contracts_for_expiry(instruments, underlying, initial_expiry, excluded)
 
-    spot_sym, index_token, strike_step = _INDEX_META.get(underlying, (f"NSE:{underlying}", None, 50.0))
+    spec = get_underlying_spec(underlying)
+    spot_sym = spec.spot_symbol if spec else f"NSE:{underlying}"
+    index_token = spec.index_token if spec else None
+    strike_step = spec.strike_step if spec else 50.0
     symbols_to_query = [spot_sym] + [f"NFO:{c['tradingsymbol']}" for c in ce_contracts + pe_contracts]
     quotes = _batch_ltp_quotes(kite, symbols_to_query)
     spot = float(quotes.get(spot_sym, {}).get("last_price") or 0.0)

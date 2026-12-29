@@ -26,7 +26,7 @@ def test_get_kite_client_cached_token_valid(mock_config):
         mock_instance = MagicMock()
         mock_instance.profile.return_value = {"user_id": "mock_user"}
         MockKite.return_value = mock_instance
-        
+
         client = get_kite_client(config=mock_config, force_login=False)
         assert client == mock_instance
         mock_instance.set_access_token.assert_called_with("valid_cached_token")
@@ -35,13 +35,13 @@ def test_get_kite_client_cached_token_valid(mock_config):
 def test_get_kite_client_cached_token_expired_triggers_login(mock_config):
     with patch("kite.client.KiteConnect") as MockKite, \
          patch("kite.client.login_with_totp") as mock_login:
-        
+
         mock_instance = MagicMock()
         # First call to profile raises TokenException, second call after login succeeds
         mock_instance.profile.side_effect = [TokenException("Token is invalid"), {"user_id": "mock_user"}]
         MockKite.return_value = mock_instance
         mock_login.return_value = "newly_generated_token"
-        
+
         client = get_kite_client(config=mock_config, force_login=False)
         assert client == mock_instance
         mock_login.assert_called_once()
@@ -50,12 +50,12 @@ def test_get_kite_client_cached_token_expired_triggers_login(mock_config):
 def test_get_kite_client_force_login(mock_config):
     with patch("kite.client.KiteConnect") as MockKite, \
          patch("kite.client.login_with_totp") as mock_login:
-        
+
         mock_instance = MagicMock()
         mock_instance.profile.return_value = {"user_id": "mock_user"}
         MockKite.return_value = mock_instance
         mock_login.return_value = "forced_token_123"
-        
+
         client = get_kite_client(config=mock_config, force_login=True)
         assert client == mock_instance
         mock_login.assert_called_once()
@@ -76,7 +76,7 @@ def test_get_kite_client_no_cached_token_triggers_login():
         mock_instance.profile.return_value = {"user_id": "mock_user"}
         MockKite.return_value = mock_instance
         mock_login.return_value = "fresh_token_456"
-        
+
         client = get_kite_client(config=config_no_token)
         assert client == mock_instance
         mock_login.assert_called_once_with(config_no_token)
@@ -89,7 +89,7 @@ def test_get_kite_client_login_failure_raises_runtime_error(mock_config):
         mock_instance.profile.side_effect = TokenException("Token expired")
         MockKite.return_value = mock_instance
         mock_login.return_value = None
-        
+
         with pytest.raises(RuntimeError, match="Failed to authenticate with Zerodha Kite using TOTP"):
             get_kite_client(config=mock_config, force_login=False)
 
@@ -99,7 +99,7 @@ def test_get_kite_client_default_config_loads_from_load_config(mock_config):
         mock_instance = MagicMock()
         mock_instance.profile.return_value = {"user_id": "mock_user"}
         MockKite.return_value = mock_instance
-        
+
         client = get_kite_client()
         mock_load_config.assert_called_once()
         assert client == mock_instance
@@ -127,7 +127,7 @@ def test_ensure_kite_session_reuses_env_token_from_peer_strategy():
          patch("kite.client._validate_token", return_value=valid_peer_client), \
          patch("kite.client.get_kite_client") as mock_get_client:
 
-        result_client = ensure_kite_session(kite=old_kite, force_login=False)
+        ensure_kite_session(kite=old_kite, force_login=False)
         assert old_kite.set_access_token.called
         old_kite.set_access_token.assert_called_with("new_valid_token_from_other_strategy")
         mock_get_client.assert_not_called()
@@ -231,9 +231,9 @@ def test_managed_client_simultaneous_failure_3_strategies_logs_in_once(mock_conf
     ]
 
     with patch("kite.client.login_with_totp", return_value="brand_new_token") as mock_login, \
-         patch("kite.client._validate_token", side_effect=lambda api_key, tok: MagicMock() if tok == "brand_new_token" else None):
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            results = list(pool.map(lambda c: c.historical_data(256265, None, None, "5minute"), clients))
+         patch("kite.client._validate_token", side_effect=lambda api_key, tok: MagicMock() if tok == "brand_new_token" else None), \
+         ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(lambda c: c.historical_data(256265, None, None, "5minute"), clients))
 
     assert all(r == [{"close": 24100.0}] for r in results)
     assert mock_login.call_count == 1
@@ -315,9 +315,10 @@ def test_interprocess_auth_lock_raises_timeout_instead_of_proceeding_unlocked(tm
 
     lock_path = tmp_path / ".kite_auth.lock"
     lock_path.write_text("pid=99999\n", encoding="utf-8")
-    with pytest.raises(TimeoutError, match="Timed out waiting"):
-        with interprocess_auth_lock(lock_path=lock_path, timeout_seconds=0.05, poll_seconds=0.01, stale_seconds=90.0):
-            pass
+    with pytest.raises(TimeoutError, match="Timed out waiting"), interprocess_auth_lock(
+        lock_path=lock_path, timeout_seconds=0.05, poll_seconds=0.01, stale_seconds=90.0
+    ):
+        pass
 
 
 

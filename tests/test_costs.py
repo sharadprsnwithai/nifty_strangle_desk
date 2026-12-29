@@ -9,7 +9,7 @@ def test_calculate_trade_costs_structure():
         quantity=750,
         slippage_per_share=0.50
     )
-    
+
     assert "gross_pnl" in res
     assert "net_pnl" in res
     assert "brokerage" in res
@@ -24,11 +24,11 @@ def test_calculate_trade_costs_structure():
 
     # Brokerage: 20 per order * 2 = 40.0
     assert res["brokerage"] == 40.0
-    
+
     # STT: 0.1% on SELL turnover (only entry side for option sellers)
     # 0.001 * 32.0 * 750 = 24.0
     assert pytest.approx(res["stt"], 0.01) == 24.0
-    
+
     # Slippage: 0.50 entry + 0.50 exit = 1.0 * 750 = 750.0
     assert res["total_slippage"] == 750.0
 
@@ -44,7 +44,7 @@ def test_calculate_trade_costs_loss_trade():
         quantity=750,
         slippage_per_share=0.50
     )
-    
+
     # Gross loss: (30 - 45) * 750 = -11250
     assert res["gross_pnl"] == -11250.0
     # Net loss must be even more negative due to costs

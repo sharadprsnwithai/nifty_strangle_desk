@@ -238,9 +238,14 @@ class McxGoldmSpreadDesk:
             return False
 
         self._empty_reconcile_count = 0
+        prod_filter = self.config.product.upper().strip()
+        exch_filter = self.spec.exchange.upper().strip()
         live_qty: Dict[str, int] = {}
         for row in net_rows:
-            if str(row.get("exchange", "")).upper() != "MCX":
+            if str(row.get("exchange", "")).upper() != exch_filter:
+                continue
+            row_prod = str(row.get("product") or "").upper().strip()
+            if prod_filter and row_prod and row_prod != prod_filter:
                 continue
             tsym = str(row.get("tradingsymbol", "")).upper()
             live_qty[tsym] = live_qty.get(tsym, 0) + int(row.get("quantity", 0) or 0)
@@ -381,10 +386,57 @@ class McxGoldmSpreadDesk:
 
     def _manage_active_position(self, now_ist: datetime) -> Dict[str, Any]:
         # Reconcile unresolved order or partial exit before evaluating normal exits
-        resolved, err = self.executor._reconcile_unresolved_order(self.state)
+        prev_status = self.state.status
+        resolved, err = self._call_kite(
+            "reconcile unresolved",
+            lambda: self.executor._reconcile_unresolved_order(self.state),
+        )
         if not resolved:
             logger.debug("%s Waiting on unresolved order: %s", self._log_prefix(), err)
             return {"action": "WAITING_ORDER", "error": err}
+
+        if prev_status == "ENTERING_SHORT" and self.state.status == "OPEN" and not self.state.extra.get("entry_alert_sent"):
+            self.state.extra["entry_alert_sent"] = True
+            self.save_state()
+            dte_hint = int(self.state.extra.get("pending_dte_cal") or 0)
+            ema_hint = float(self.state.extra.get("pending_ema20") or 0.0)
+            logger.info(
+                "%s Spread ENTERED (%s): %s / %s | lots=%d | credit=%.2f | dte=%d.",
+                self._log_prefix(),
+                self.state.direction,
+                self.state.short_tsym,
+                self.state.long_tsym,
+                self.state.lots,
+                self.state.entry_credit,
+                dte_hint,
+            )
+            self._notify(
+                format_mcx_spread_entry(
+                    self.config.mode,
+                    self.spec.name,
+                    self.state.direction,
+                    self.state.short_tsym,
+                    self.state.long_tsym,
+                    self.state.lots,
+                    self.state.entry_credit,
+                    self.state.last_spot,
+                    ema_hint,
+                    dte_hint,
+                )
+            )
+
+        if (
+            self.state.status in ("EXITING_SHORT", "EXITING_LONG")
+            and self.state.short_filled_qty == 0
+            and self.state.long_filled_qty == 0
+            and (self.state.short_exit_filled_qty > 0 or self.state.long_exit_filled_qty > 0)
+        ):
+            return self._execute_exit(
+                now_ist,
+                float(self.state.extra.get("last_exit_short_ref") or self.state.short_exit_price or 0.0),
+                float(self.state.extra.get("last_exit_long_ref") or self.state.long_exit_price or 0.0),
+                self.state.pending_exit_reason or "EXIT_RETRY",
+            )
 
         if not self._reconcile_live_positions():
             return {"action": "RECONCILED_FLAT"}
@@ -508,14 +560,17 @@ class McxGoldmSpreadDesk:
         snap_long = self.state.long_tsym
         snap_dir = self.state.direction
         snap_type = self.state.opt_type
-        snap_lots = self.state.short_filled_qty or self.state.long_filled_qty or self.state.lots or self.config.lots
+        snap_lots = self.state.lots or max(self.state.short_filled_qty, self.state.long_filled_qty) or self.config.lots
         snap_short_ent = self.state.short_entry_price
         snap_long_ent = self.state.long_entry_price
         snap_credit = self.state.entry_credit
         snap_entry_time = self.state.entry_time
         snap_opt_expiry = self.state.opt_expiry
 
-        ext = self.executor.exit_spread(self.state, short_ask=short_ask, long_bid=long_bid, reason=reason)
+        ext = self._call_kite(
+            "exit spread",
+            lambda: self.executor.exit_spread(self.state, short_ask=short_ask, long_bid=long_bid, reason=reason),
+        )
         if not ext.ok:
             logger.warning("%s Exit (%s) pending/incomplete: %s", self._log_prefix(), reason, ext.error)
             return {"action": "EXIT_PENDING", "reason": reason, "error": ext.error}
@@ -527,14 +582,28 @@ class McxGoldmSpreadDesk:
             self.state.blocked_expiry = snap_opt_expiry
             self.save_state()
 
-        if ext.short_fill <= 0 and ext.long_fill <= 0:
+        missing_leg_fill = (snap_short_ent > 0 and ext.short_fill <= 0) or (snap_long_ent > 0 and ext.long_fill <= 0)
+        if (ext.short_fill <= 0 and ext.long_fill <= 0) or missing_leg_fill:
             self._last_skip_log_key = None
-            logger.info("%s Spread EXITED (%s) with zero fills; skipped PnL/ledger recording.", self._log_prefix(), reason)
+            logger.warning(
+                "%s Spread EXITED (%s) without complete exit fill prices (short_fill=%.2f, long_fill=%.2f); skipped PnL/ledger recording.",
+                self._log_prefix(),
+                reason,
+                ext.short_fill,
+                ext.long_fill,
+            )
+            if missing_leg_fill:
+                self._notify(
+                    format_mcx_spread_error(
+                        f"Spread {snap_short}/{snap_long} exited ({reason}) to IDLE with incomplete broker fill prices "
+                        f"(short={ext.short_fill:.2f}, long={ext.long_fill:.2f}); verify manual/external leg fill."
+                    )
+                )
             return {
                 "action": "EXITED",
                 "reason": reason,
-                "short_fill": 0.0,
-                "long_fill": 0.0,
+                "short_fill": ext.short_fill,
+                "long_fill": ext.long_fill,
                 "net_pnl": 0.0,
             }
 
@@ -705,7 +774,10 @@ class McxGoldmSpreadDesk:
             expected_credit,
             self.config.lots,
         )
-        ent = self.executor.enter_spread(self.state, candidate, lots=self.config.lots)
+        ent = self._call_kite(
+            "enter spread",
+            lambda: self.executor.enter_spread(self.state, candidate, lots=self.config.lots),
+        )
         if not ent.ok:
             self._last_entry_fail_at = now_ist
             logger.warning(
@@ -720,6 +792,9 @@ class McxGoldmSpreadDesk:
             return {"action": "ENTRY_FAILED", "error": ent.error}
 
         self._last_entry_fail_at = None
+        if not self.state.extra.get("entry_alert_sent"):
+            self.state.extra["entry_alert_sent"] = True
+            self.save_state()
 
         self._last_skip_log_key = None
         logger.info(

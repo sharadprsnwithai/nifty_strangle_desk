@@ -5,8 +5,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Union
 from zoneinfo import ZoneInfo
-from kiteconnect import KiteConnect
 
+from kite.client import is_token_error
+from strategy.broker_utils import strip_exchange_prefix
 from strategy.state_store import JsonStateStore
 
 logger = logging.getLogger("strategy.order")
@@ -28,20 +29,26 @@ def _round_to_nse_tick(price: float, tick: float = 0.05) -> float:
     return round(round(price / tick) * tick, 2)
 
 
+def _tag_exception(exc: BaseException, **attrs: Any) -> None:
+    """Attach recovery metadata attributes to a raised broker exception."""
+    for key, val in attrs.items():
+        setattr(exc, key, val)
+
+
 class OrderManager:
     """Manages order execution for both PAPER simulation and LIVE trading."""
 
     def __init__(
         self,
         mode: str = "PAPER",
-        kite: Optional[KiteConnect] = None,
+        kite: Optional[Any] = None,
         product: str = "MIS",
         slice_state_file: Optional[Union[str, Path]] = None,
     ):
         self.mode = mode.upper()
         if self.mode not in ("PAPER", "LIVE"):
             raise ValueError(f"Invalid mode: {self.mode}")
-        self.kite: Optional[KiteConnect] = kite
+        self.kite: Optional[Any] = kite
         if self.mode == "LIVE" and not self.kite:
             raise ValueError("KiteConnect instance required for LIVE mode.")
         self.product = product.upper()
@@ -99,7 +106,7 @@ class OrderManager:
     @staticmethod
     def _strip_exchange_prefix(symbol: str) -> str:
         """Strips an optional 'EXCH:' prefix (e.g. 'NFO:NIFTY...') and returns bare tradingsymbol."""
-        return str(symbol).split(":", 1)[-1].strip()
+        return strip_exchange_prefix(symbol)
 
     def _require_kite(self) -> Any:
         if self.kite is None:
@@ -215,7 +222,9 @@ class OrderManager:
             return None
         try:
             orders = kite.orders()
-        except Exception:
+        except Exception as exc:
+            if is_token_error(exc):
+                raise
             return None
         if not isinstance(orders, list):
             return None
@@ -261,8 +270,6 @@ class OrderManager:
         known_ids: list,
     ) -> str:
         """Submit one live slice via Kite, recovering a uniquely matched unacked order if needed."""
-        from kite.client import is_token_error
-
         submit_started_at = datetime.now(_IST).replace(tzinfo=None)
         try:
             return str(
@@ -282,7 +289,7 @@ class OrderManager:
                         exc,
                     )
                     return recovered_oid
-                setattr(exc, "unconfirmed_submit", True)
+                _tag_exception(exc, unconfirmed_submit=True)
             raise
 
     def _handle_slice_error(
@@ -303,8 +310,8 @@ class OrderManager:
                 "[LIVE] Partial freeze-slice failure on SELL %s (%d/%d slices placed). Rolling back %s...",
                 symbol, len(order_ids), total_slices, order_ids,
             )
-            unrolled_ids = []
-            for placed_oid in order_ids:
+            unrolled_ids: list[str] = []
+            for idx, placed_oid in enumerate(order_ids):
                 rolled_back = False
                 try:
                     self.cancel_order(placed_oid)
@@ -321,10 +328,13 @@ class OrderManager:
                     elif str(st.get("status") or "").upper() in _TERMINAL_ORDER_STATES:
                         rolled_back = True
                 except Exception as rb_err:
+                    if is_token_error(rb_err):
+                        _tag_exception(rb_err, placed_order_ids=unrolled_ids + list(order_ids[idx:]))
+                        raise
                     logger.error("[LIVE] Rollback failed for slice %s: %s", placed_oid, rb_err)
                 if not rolled_back:
                     unrolled_ids.append(placed_oid)
-            setattr(exc, "placed_order_ids", unrolled_ids)
+            _tag_exception(exc, placed_order_ids=unrolled_ids)
             return
 
         label = "exit SELL" if side == "SELL" else "BUY-TO-COVER"
@@ -344,11 +354,23 @@ class OrderManager:
                         total_filled += fq
                         weighted_val += fq * (float(st.get("average_price") or 0.0) or price)
             except Exception as c_err:
+                if is_token_error(c_err):
+                    _tag_exception(c_err, placed_order_ids=list(order_ids))
+                    if side == "BUY":
+                        _tag_exception(
+                            c_err,
+                            filled_quantity=total_filled,
+                            average_price=round(weighted_val / total_filled, 2) if total_filled > 0 else 0.0,
+                        )
+                    raise
                 logger.warning("[LIVE] Failed to cancel slice order %s during %s rollback: %s", placed_oid, label, c_err)
-        setattr(exc, "placed_order_ids", list(order_ids))
+        _tag_exception(exc, placed_order_ids=list(order_ids))
         if side == "BUY":
-            setattr(exc, "filled_quantity", total_filled)
-            setattr(exc, "average_price", round(weighted_val / total_filled, 2) if total_filled > 0 else 0.0)
+            _tag_exception(
+                exc,
+                filled_quantity=total_filled,
+                average_price=round(weighted_val / total_filled, 2) if total_filled > 0 else 0.0,
+            )
 
     def _execute_sliced_order(
         self,

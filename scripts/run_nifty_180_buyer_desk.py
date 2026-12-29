@@ -1,7 +1,8 @@
-"""CLI runner for the NIFTY 09:25-09:45 180 breakout option-buying desk."""
+"""CLI runner for the NIFTY 09:25-09:50 180 breakout option-buying desk."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 from datetime import date, datetime, time
 import logging
 import os
@@ -28,10 +29,8 @@ from strategy.nifty_180_buyer.specs import DEFAULT_180_SPECS
 from strategy.order_manager import OrderManager
 
 if hasattr(sys.stdout, "reconfigure"):
-    try:
+    with contextlib.suppress(Exception):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
 
 logger = logging.getLogger("strategy.nifty_180_buyer.cli")
 _IST = ZoneInfo("Asia/Kolkata")
@@ -79,7 +78,7 @@ def _parse_hhmm(raw: str) -> time:
 def build_parser() -> argparse.ArgumentParser:
     """Construct the CLI argument parser for the NIFTY 180 Buyer Desk."""
     parser = argparse.ArgumentParser(
-        description="NIFTY 09:25-09:45 180 Breakout Option-Buying Desk"
+        description="NIFTY 09:25-09:50 180 Breakout Option-Buying Desk"
     )
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--live", action="store_true", help="Execute real LIVE orders via Kite Connect")
@@ -107,9 +106,45 @@ def build_parser() -> argparse.ArgumentParser:
         "--entry-grace-seconds",
         type=int,
         default=DEFAULT_180_SPECS.entry_grace_seconds,
-        help="Entry grace window seconds from entry-time (default: 60)",
+        help=f"Entry grace window seconds from entry-time (default: {DEFAULT_180_SPECS.entry_grace_seconds})",
     )
-    parser.add_argument("--exit-time", type=str, default=DEFAULT_180_SPECS.exit_hhmm, help="Mandatory time exit IST HH:MM (default: 09:45)")
+    parser.add_argument(
+        "--exit-time",
+        type=str,
+        default=DEFAULT_180_SPECS.exit_hhmm,
+        help=f"Hard session time-exit ceiling IST HH:MM (default: {DEFAULT_180_SPECS.exit_hhmm})",
+    )
+    parser.add_argument(
+        "--hold-minutes",
+        type=int,
+        default=DEFAULT_180_SPECS.hold_minutes,
+        help=f"Rolling max hold minutes from fill (0 = fixed exit-time only, default: {DEFAULT_180_SPECS.hold_minutes})",
+    )
+    parser.add_argument(
+        "--require-open-dir",
+        dest="require_open_dir",
+        action="store_true",
+        default=DEFAULT_180_SPECS.require_open_dir,
+        help="Require trigger spot to match 09:15 open direction (CE>open, PE<open) (default: True)",
+    )
+    parser.add_argument(
+        "--no-require-open-dir",
+        dest="require_open_dir",
+        action="store_false",
+        help="Disable 09:15 open direction confirmation filter",
+    )
+    parser.add_argument(
+        "--be-trigger-points",
+        type=float,
+        default=DEFAULT_180_SPECS.be_trigger_points,
+        help=f"Points in profit required to lock breakeven SL (0 = disabled, default: {DEFAULT_180_SPECS.be_trigger_points})",
+    )
+    parser.add_argument(
+        "--be-offset-points",
+        type=float,
+        default=DEFAULT_180_SPECS.be_offset_points,
+        help=f"Breakeven SL offset above entry_price once triggered (default: {DEFAULT_180_SPECS.be_offset_points})",
+    )
     parser.add_argument("--poll", type=int, default=5, help="Monitoring poll interval seconds (default: 5)")
     parser.add_argument("--order-type", choices=["LIMIT", "MARKET"], default="LIMIT", help="Entry/exit order type (default: LIMIT)")
     parser.add_argument("--limit-buffer-pct", type=float, default=0.05, help="Marketable limit buffer fraction (default: 0.05)")
@@ -171,6 +206,10 @@ def config_from_args(parsed: argparse.Namespace) -> Nifty180BuyerConfig:
         entry_time=entry_t,
         entry_grace_seconds=parsed.entry_grace_seconds,
         exit_time=exit_t,
+        hold_minutes=parsed.hold_minutes,
+        require_open_dir=bool(parsed.require_open_dir),
+        be_trigger_points=parsed.be_trigger_points,
+        be_offset_points=parsed.be_offset_points,
         poll_seconds=parsed.poll,
         order_type=str(parsed.order_type).upper(),
         limit_buffer_pct=parsed.limit_buffer_pct,

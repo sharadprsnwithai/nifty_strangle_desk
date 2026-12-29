@@ -25,20 +25,29 @@ def test_config_and_state_lossless_roundtrip_and_validation() -> None:
     assert DEFAULT_180_SPECS.strike_step == 50.0
     assert DEFAULT_180_SPECS.watch_hhmm == "09:25"
     assert DEFAULT_180_SPECS.entry_hhmm == "09:30"
-    assert DEFAULT_180_SPECS.exit_hhmm == "09:45"
-    assert DEFAULT_180_SPECS.entry_grace_seconds == 60
+    assert DEFAULT_180_SPECS.exit_hhmm == "09:50"
+    assert DEFAULT_180_SPECS.entry_grace_seconds == 300
+    assert DEFAULT_180_SPECS.hold_minutes == 15
+    assert DEFAULT_180_SPECS.require_open_dir is True
+    assert DEFAULT_180_SPECS.be_trigger_points == 15.0
+    assert DEFAULT_180_SPECS.be_offset_points == 1.0
 
     cfg = Nifty180BuyerConfig.from_dict(
         {
             "lots": 10,
             "watch_time": "09:25",
             "entry_time": "09:30",
-            "exit_time": "09:45",
+            "exit_time": "09:50",
             "custom_meta": "keep_me",
         }
     )
     assert cfg.lots == 10 and cfg.product == "MIS"
-    assert cfg.watch_time == time(9, 25) and cfg.exit_time == time(9, 45)
+    assert cfg.watch_time == time(9, 25) and cfg.exit_time == time(9, 50)
+    assert cfg.entry_grace_seconds == 300
+    assert cfg.hold_minutes == 15
+    assert cfg.require_open_dir is True
+    assert cfg.be_trigger_points == 15.0
+    assert cfg.be_offset_points == 1.0
     assert cfg.skip_dte0 is False
     assert cfg.vix_max_level == 0.0
     assert cfg.skip_event_days is False
@@ -79,12 +88,14 @@ def test_config_and_state_lossless_roundtrip_and_validation() -> None:
         mode="PAPER",
         status="OPEN",
         watch_ce=watch_ce,
+        open_spot=24450.5,
         position=pos,
         extra={"v": 99},
     )
     raw_json = json.dumps(state.to_dict())
     restored = Nifty180BuyerState.from_dict(json.loads(raw_json))
     assert restored.watch_ce is not None and restored.watch_ce.extra["oi"] == 1000
+    assert restored.open_spot == pytest.approx(24450.5)
     assert restored.position is not None and restored.position.extra["tag"] == "x"
     assert restored.extra["v"] == 99
 
@@ -112,15 +123,18 @@ def test_config_json_roundtrip_and_additional_bounds() -> None:
     restored = Nifty180BuyerConfig.from_dict(payload)
     assert restored.watch_time == time(9, 25, 15)
     assert restored.entry_time == time(9, 30)
-    assert restored.exit_time == time(9, 45)
+    assert restored.exit_time == time(9, 50)
     assert restored.extra["nested"] == {"a": 1}
 
     for kwargs in [
         {"lots": 0},
         {"entry_threshold": 0.0},
         {"tp_points": -1.0},
-        {"entry_time": time(9, 45), "exit_time": time(9, 45)},
+        {"entry_time": time(9, 50), "exit_time": time(9, 50)},
         {"entry_grace_seconds": 4},
+        {"hold_minutes": -1},
+        {"be_trigger_points": -1.0},
+        {"be_trigger_points": 10.0, "be_offset_points": 12.0},
         {"poll_seconds": 0},
         {"vix_max_level": -0.5},
         {"mode": "SANDBOX"},

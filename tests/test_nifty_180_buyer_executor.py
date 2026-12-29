@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 from unittest.mock import MagicMock
 
 import pytest
@@ -371,10 +371,13 @@ def test_slice_exception_never_double_counts_and_unpersisted_exit_cancels_open_s
     # Slice exception WITH unconfirmed_submit=False -> continues to _await_terminal on placed_order_ids[0]
     om = StubOrderPort("LIVE")
     exc_slice = RuntimeError("slice 2 transport fail")
-    setattr(exc_slice, "placed_order_ids", ["ORD_SL1", "ORD_SL2"])
-    setattr(exc_slice, "unconfirmed_submit", False)
-    setattr(exc_slice, "filled_quantity", 325)
-    setattr(exc_slice, "average_price", 224.0)
+    for k, v in (
+        ("placed_order_ids", ["ORD_SL1", "ORD_SL2"]),
+        ("unconfirmed_submit", False),
+        ("filled_quantity", 325),
+        ("average_price", 224.0),
+    ):
+        setattr(exc_slice, k, v)
     om.next_sell_behaviors.append(exc_slice)
     om.status_map["ORD_SL1"] = [
         {"order_id": "ORD_SL1", "status": "COMPLETE", "filled_quantity": 325, "average_price": 224.0}
@@ -496,10 +499,13 @@ def test_entry_slice_exception_never_double_counts_across_await() -> None:
     cfg = Nifty180BuyerConfig(mode="LIVE", product="MIS")
     om = StubOrderPort("LIVE")
     exc_ent = RuntimeError("entry slice 2 fail")
-    setattr(exc_ent, "placed_order_ids", ["ORD_ES1", "ORD_ES2"])
-    setattr(exc_ent, "unconfirmed_submit", False)
-    setattr(exc_ent, "filled_quantity", 325)
-    setattr(exc_ent, "average_price", 184.0)
+    for k, v in (
+        ("placed_order_ids", ["ORD_ES1", "ORD_ES2"]),
+        ("unconfirmed_submit", False),
+        ("filled_quantity", 325),
+        ("average_price", 184.0),
+    ):
+        setattr(exc_ent, k, v)
     om.next_buy_behaviors.append(exc_ent)
     om.status_map["ORD_ES1"] = [
         {"order_id": "ORD_ES1", "status": "COMPLETE", "filled_quantity": 325, "average_price": 184.0}

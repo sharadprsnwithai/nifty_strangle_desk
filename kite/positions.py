@@ -1,14 +1,15 @@
 """Positions fetching, summarization, and formatting engine for Kite Connect."""
 
-from typing import Dict, List, Any
+from typing import Dict, Any
 from tabulate import tabulate
-from kiteconnect import KiteConnect
 
-def fetch_positions(kite: KiteConnect) -> Dict[str, List[Dict[str, Any]]]:
+from strategy.protocols import PositionBook
+
+def fetch_positions(kite: PositionBook) -> Dict[str, Any]:
     """Retrieves raw positions payload from Kite Connect."""
     return kite.positions()
 
-def summarize_positions(raw_positions: Dict[str, List[Dict[str, Any]]]) -> Dict[str, Any]:
+def summarize_positions(raw_positions: Dict[str, Any]) -> Dict[str, Any]:
     """
     Parses raw positions and calculates portfolio metrics:
     total realised, total unrealised, total P&L, open count, closed count.
@@ -100,7 +101,7 @@ def format_positions_table(summary: Dict[str, Any], view: str = "net", open_only
             qty_str = f"{p['quantity']:+d}" if p['quantity'] != 0 else "0 (CLOSED)"
             pnl_val = p["pnl"]
             pnl_str = f"{pnl_val:+.2f}"
-            
+
             table_rows.append([
                 p["symbol"],
                 p["exchange"],

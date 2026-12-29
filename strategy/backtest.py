@@ -48,17 +48,15 @@ def select_strike_above_target(
             return fallback_strike, black_76_price(spot, fallback_strike, dte_days, iv, r, "CE")
         valid_strikes.sort(key=lambda x: x[0])
         return valid_strikes[0][1], valid_strikes[0][0]
-    else:
-        # Search downward OTM strikes
-        for s in range(int(atm_strike), int(atm_strike - 2500), -50):
-            p = black_76_price(spot, float(s), dte_days, iv, r, "PE")
-            if p >= target_price:
-                valid_strikes.append((p, float(s)))
-        if not valid_strikes:
-            fallback_strike = atm_strike - 50.0
-            return fallback_strike, black_76_price(spot, fallback_strike, dte_days, iv, r, "PE")
-        valid_strikes.sort(key=lambda x: x[0])
-        return valid_strikes[0][1], valid_strikes[0][0]
+    for s in range(int(atm_strike), int(atm_strike - 2500), -50):
+        p = black_76_price(spot, float(s), dte_days, iv, r, "PE")
+        if p >= target_price:
+            valid_strikes.append((p, float(s)))
+    if not valid_strikes:
+        fallback_strike = atm_strike - 50.0
+        return fallback_strike, black_76_price(spot, fallback_strike, dte_days, iv, r, "PE")
+    valid_strikes.sort(key=lambda x: x[0])
+    return valid_strikes[0][1], valid_strikes[0][0]
 
 
 def calculate_daily_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
@@ -85,8 +83,7 @@ def calculate_daily_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
     tr3 = (daily["low"] - prev_close).abs()
     tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
     # Shift by 1 day so 10:00 AM entry uses only prior completed days' ATR (no lookahead bias)
-    atr = tr.rolling(period, min_periods=1).mean().shift(1)
-    return atr
+    return tr.rolling(period, min_periods=1).mean().shift(1)
 
 
 def run_backtest_simulation(
@@ -202,20 +199,26 @@ def run_backtest_simulation(
 
         target_expiry, is_0dte = get_weekly_expiry_for_date(t_date, expiry_weekday=expiry_weekday)
 
-        def _pick_strikes_for_expiry(exp_date: date) -> Tuple[float, float, float, float, float]:
-            dte_val = compute_fractional_dte(exp_date, entry_dt)
+        def _pick_strikes_for_expiry(
+            exp_date: date,
+            cur_date: date = t_date,
+            cur_dt: datetime = entry_dt,
+            cur_spot: float = spot_10am,
+            cur_iv: float = iv,
+        ) -> Tuple[float, float, float, float, float]:
+            dte_val = compute_fractional_dte(exp_date, cur_dt)
             if use_atr_strikes:
-                current_atr = daily_atr.get(t_date, 150.0) if daily_atr is not None else 150.0
+                current_atr = daily_atr.get(cur_date, 150.0) if daily_atr is not None else 150.0
                 if pd.isna(current_atr) or current_atr <= 0:
                     current_atr = 150.0
                 strike_offset = max(current_atr * atr_multiplier, 150.0)
-                c_strike = round((spot_10am + strike_offset) / 50.0) * 50.0
-                p_strike = round((spot_10am - strike_offset) / 50.0) * 50.0
-                c_ent = black_76_price(spot_10am, c_strike, dte_val, iv, r, "CE")
-                p_ent = black_76_price(spot_10am, p_strike, dte_val, iv, r, "PE")
+                c_strike = round((cur_spot + strike_offset) / 50.0) * 50.0
+                p_strike = round((cur_spot - strike_offset) / 50.0) * 50.0
+                c_ent = black_76_price(cur_spot, c_strike, dte_val, cur_iv, r, "CE")
+                p_ent = black_76_price(cur_spot, p_strike, dte_val, cur_iv, r, "PE")
                 return dte_val, c_strike, c_ent, p_strike, p_ent
-            c_strike, c_ent = select_strike_above_target(spot_10am, dte_val, iv, "CE", target_price, r)
-            p_strike, p_ent = select_strike_above_target(spot_10am, dte_val, iv, "PE", target_price, r)
+            c_strike, c_ent = select_strike_above_target(cur_spot, dte_val, cur_iv, "CE", target_price, r)
+            p_strike, p_ent = select_strike_above_target(cur_spot, dte_val, cur_iv, "PE", target_price, r)
             return dte_val, c_strike, c_ent, p_strike, p_ent
 
         entry_dte, ce_strike, ce_entry, pe_strike, pe_entry = _pick_strikes_for_expiry(target_expiry)
@@ -239,8 +242,6 @@ def run_backtest_simulation(
         pe_exit_price = pe_entry
         ce_exit_reason = "TIME_EXIT"
         pe_exit_reason = "TIME_EXIT"
-        ce_exit_time = entry_dt
-        pe_exit_time = entry_dt
         rolled_today = False
         roll_gross_pnl = 0.0
         roll_taxes = 0.0
@@ -275,7 +276,6 @@ def run_backtest_simulation(
                                 ce_active = False
                                 ce_exit_price = round(ce_5m_price, 2)
                                 ce_exit_reason = "SINGLE_LEG_10K_EXIT"
-                                ce_exit_time = curr_dt
                                 single_leg_exited_this_bar = True
                                 if trail_opposite_to_cost and pe_active:
                                     pe_cost_trail_pending = True
@@ -285,7 +285,6 @@ def run_backtest_simulation(
                                 pe_active = False
                                 pe_exit_price = round(pe_5m_price, 2)
                                 pe_exit_reason = "SINGLE_LEG_10K_EXIT"
-                                pe_exit_time = curr_dt
                                 single_leg_exited_this_bar = True
                                 if trail_opposite_to_cost and ce_active:
                                     ce_cost_trail_pending = True
@@ -295,37 +294,41 @@ def run_backtest_simulation(
                             ce_active = False
                             ce_exit_price = round(ce_5m_price, 2)
                             ce_exit_reason = "STRATEGY_MAX_LOSS_10K"
-                            ce_exit_time = curr_dt
                             break
                         elif pe_active:
                             pe_active = False
                             pe_exit_price = round(pe_5m_price, 2)
                             pe_exit_reason = "STRATEGY_MAX_LOSS_10K"
-                            pe_exit_time = curr_dt
                             break
                     else:
                         if ce_active:
                             ce_active = False
                             ce_exit_price = round(ce_5m_price, 2)
                             ce_exit_reason = "STRATEGY_MAX_LOSS_10K"
-                            ce_exit_time = curr_dt
                         if pe_active:
                             pe_active = False
                             pe_exit_price = round(pe_5m_price, 2)
                             pe_exit_reason = "STRATEGY_MAX_LOSS_10K"
-                            pe_exit_time = curr_dt
                         break
 
             # Skip individual leg SL/target on same bar after SINGLE_LEG_10K_EXIT (matches live anti-cascade)
             if not single_leg_exited_this_bar:
-                if ce_active and ce_cost_trail_pending and ce_sl > ce_entry:
-                    if black_76_price(bar_low_spot, ce_strike, curr_dte, iv, r, "CE") < ce_entry:
-                        ce_sl = ce_entry
-                        ce_cost_trail_pending = False
-                if pe_active and pe_cost_trail_pending and pe_sl > pe_entry:
-                    if black_76_price(bar_high_spot, pe_strike, curr_dte, iv, r, "PE") < pe_entry:
-                        pe_sl = pe_entry
-                        pe_cost_trail_pending = False
+                if (
+                    ce_active
+                    and ce_cost_trail_pending
+                    and ce_sl > ce_entry
+                    and black_76_price(bar_low_spot, ce_strike, curr_dte, iv, r, "CE") < ce_entry
+                ):
+                    ce_sl = ce_entry
+                    ce_cost_trail_pending = False
+                if (
+                    pe_active
+                    and pe_cost_trail_pending
+                    and pe_sl > pe_entry
+                    and black_76_price(bar_high_spot, pe_strike, curr_dte, iv, r, "PE") < pe_entry
+                ):
+                    pe_sl = pe_entry
+                    pe_cost_trail_pending = False
 
                 # 2. Evaluate individual CE leg
                 ce_stopped_this_bar = False
@@ -336,7 +339,6 @@ def run_backtest_simulation(
                             ce_active = False
                             ce_exit_price = ce_sl
                             ce_exit_reason = "STOP_LOSS"
-                            ce_exit_time = curr_dt
                             ce_stopped_this_bar = True
                             if trail_opposite_to_cost and pe_active:
                                 pe_cost_trail_pending = True
@@ -350,7 +352,6 @@ def run_backtest_simulation(
                             ce_active = False
                             ce_exit_price = ce_target
                             ce_exit_reason = "DECAY_TARGET"
-                            ce_exit_time = curr_dt
                             # Close opposite PE leg simultaneously or roll CE to ATM if underwater
                             if pe_active:
                                 pe_5m_price = black_76_price(bar_close_spot, pe_strike, curr_dte, iv, r, "PE")
@@ -372,7 +373,6 @@ def run_backtest_simulation(
                                     pe_active = False
                                     pe_exit_price = round(pe_5m_price, 2)
                                     pe_exit_reason = "CO_TARGET_EXIT"
-                                    pe_exit_time = curr_dt
 
                 # 3. Evaluate individual PE leg
                 if pe_active and not ce_stopped_this_bar:
@@ -382,7 +382,6 @@ def run_backtest_simulation(
                             pe_active = False
                             pe_exit_price = pe_sl
                             pe_exit_reason = "STOP_LOSS"
-                            pe_exit_time = curr_dt
                             if trail_opposite_to_cost and ce_active:
                                 ce_cost_trail_pending = True
                                 ce_cur_px = black_76_price(bar_close_spot, ce_strike, curr_dte, iv, r, "CE")
@@ -395,7 +394,6 @@ def run_backtest_simulation(
                             pe_active = False
                             pe_exit_price = pe_target
                             pe_exit_reason = "DECAY_TARGET"
-                            pe_exit_time = curr_dt
                             # Close opposite CE leg simultaneously or roll PE to ATM if underwater
                             if ce_active:
                                 ce_5m_price = black_76_price(bar_close_spot, ce_strike, curr_dte, iv, r, "CE")
@@ -417,7 +415,6 @@ def run_backtest_simulation(
                                     ce_active = False
                                     ce_exit_price = round(ce_5m_price, 2)
                                     ce_exit_reason = "CO_TARGET_EXIT"
-                                    ce_exit_time = curr_dt
 
             if not ce_active and not pe_active:
                 break
@@ -433,12 +430,10 @@ def run_backtest_simulation(
                         ce_active = False
                         ce_exit_price = round(ce_5m_price, 2)
                         ce_exit_reason = "STRATEGY_MAX_LOSS_10K"
-                        ce_exit_time = curr_dt
                     if pe_active:
                         pe_active = False
                         pe_exit_price = round(pe_5m_price, 2)
                         pe_exit_reason = "STRATEGY_MAX_LOSS_10K"
-                        pe_exit_time = curr_dt
                     break
 
             if not ce_active and not pe_active:
@@ -451,13 +446,11 @@ def run_backtest_simulation(
             exit_bar = intraday_bars.iloc[-1] if not intraday_bars.empty else entry_bar
             curr_dte = compute_fractional_dte(target_expiry, exit_bar["dt"])
             ce_exit_price = round(black_76_price(float(exit_bar["close"]), ce_strike, curr_dte, iv, r, "CE"), 2)
-            ce_exit_time = exit_bar["dt"]
 
         if pe_active:
             exit_bar = intraday_bars.iloc[-1] if not intraday_bars.empty else entry_bar
             curr_dte = compute_fractional_dte(target_expiry, exit_bar["dt"])
             pe_exit_price = round(black_76_price(float(exit_bar["close"]), pe_strike, curr_dte, iv, r, "PE"), 2)
-            pe_exit_time = exit_bar["dt"]
 
         ce_cost = calculate_trade_costs(ce_entry, ce_exit_price, total_qty, slippage_per_share=slippage)
         pe_cost = calculate_trade_costs(pe_entry, pe_exit_price, total_qty, slippage_per_share=slippage)

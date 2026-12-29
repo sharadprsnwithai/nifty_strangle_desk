@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 from kite.client import is_token_error
 
 logger = logging.getLogger("strategy.broker_utils")
+
+TERMINAL_ORDER_STATUSES: FrozenSet[str] = frozenset({"COMPLETE", "CANCELLED", "REJECTED"})
 
 
 def strip_exchange_prefix(symbol: str) -> str:
@@ -24,7 +26,11 @@ def _normalize_side(side: str) -> str:
 
 def _matches_position_row(pos: Any, tsym: str, prod_filter: str) -> bool:
     """Return True if broker position row matches `tsym` and optional `prod_filter`."""
-    if not isinstance(pos, dict) or pos.get("tradingsymbol") != tsym:
+    target_tsym = strip_exchange_prefix(tsym).upper()
+    if not target_tsym or not isinstance(pos, dict):
+        return False
+    row_tsym = strip_exchange_prefix(str(pos.get("tradingsymbol") or "")).upper()
+    if row_tsym != target_tsym:
         return False
     if prod_filter:
         row_prod = str(pos.get("product") or "").upper().strip()
@@ -226,3 +232,112 @@ def apply_cumulative_fill(
         return 0, 0.0, max(0, -base_qty)
     new_avg = (base_val + ord_q * eff_ord_px) / new_tot
     return new_tot, round(new_avg, 4), new_tot - prior_q
+
+
+def cancel_unconfirmed_working_orders(
+    order_manager: Any,
+    symbol: str,
+    expected_tx: str,
+    product: str,
+    kite: Any,
+    label: str,
+    log_prefix: str = "[LIVE]",
+) -> Tuple[bool, str]:
+    """Inspect and cancel resting exchange orders matching an unconfirmed submit before reading positions."""
+    orders_fn = getattr(kite, "orders", None)
+    if not callable(orders_fn):
+        return True, ""
+
+    try:
+        order_rows = orders_fn()
+    except Exception as exc:
+        if is_token_error(exc):
+            raise
+        logger.warning("%s Cannot inspect orders() for %s (%s): %s", log_prefix, symbol, expected_tx, exc)
+        return False, f"deferring {label} ({expected_tx}): orders() error: {exc}"
+
+    tx_norm = expected_tx.upper()
+    if not isinstance(order_rows, list):
+        return False, f"deferring {label} ({tx_norm}): invalid orders() payload"
+
+    bare = strip_exchange_prefix(symbol).upper()
+    prod_norm = product.upper().strip()
+
+    def _matching_open_oids(rows: Any) -> List[str]:
+        found: List[str] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            oid = str(row.get("order_id") or "")
+            if not oid:
+                continue
+            if strip_exchange_prefix(str(row.get("tradingsymbol") or "")).upper() != bare:
+                continue
+            tx = str(row.get("transaction_type") or "").upper()
+            if tx and tx != tx_norm:
+                continue
+            prod = str(row.get("product") or "").upper().strip()
+            if prod_norm and prod and prod != prod_norm:
+                continue
+            st = str(row.get("status") or "").upper()
+            if st not in TERMINAL_ORDER_STATUSES:
+                found.append(oid)
+        return found
+
+    open_oids = _matching_open_oids(order_rows)
+    if not open_oids:
+        return True, ""
+
+    for oid in open_oids:
+        try:
+            order_manager.cancel_order(oid)
+        except Exception as exc:
+            if is_token_error(exc):
+                raise
+            logger.warning("%s Failed cancelling open %s order %s (%s): %s", log_prefix, tx_norm, oid, symbol, exc)
+
+    try:
+        refreshed_rows = orders_fn()
+    except Exception as exc:
+        if is_token_error(exc):
+            raise
+        return False, f"deferring {label} ({tx_norm}): cancel confirmation failed: {exc}"
+
+    if not isinstance(refreshed_rows, list):
+        return False, f"deferring {label} ({tx_norm}): invalid orders() payload"
+    still_open = _matching_open_oids(refreshed_rows)
+    if still_open:
+        return False, f"deferring {label} ({tx_norm}): working orders {still_open} still open"
+    return True, ""
+
+
+def fetch_unconfirmed_net_positions(
+    kite: Any,
+    empty_polls_map: Dict[str, int],
+    empty_key: str,
+    label: str,
+    log_prefix: str = "[LIVE]",
+) -> Tuple[bool, str, Optional[List[Any]]]:
+    """Validate and return a broker net-positions snapshot with 2-poll empty-net deferral."""
+    pos_fn = getattr(kite, "positions", None)
+    if kite is None or not callable(pos_fn):
+        return False, f"cannot reconcile {label} without broker PositionBook", None
+
+    try:
+        pos_book = pos_fn()
+    except Exception as exc:
+        if is_token_error(exc):
+            raise
+        logger.warning("%s Cannot inspect positions() for %s: %s", log_prefix, label, exc)
+        return False, f"deferring {label}: positions() error: {exc}", None
+
+    raw_net = pos_book.get("net") if isinstance(pos_book, dict) else None
+    if not isinstance(raw_net, list):
+        return False, f"cannot reconcile {label}: missing net positions list", None
+    if not raw_net:
+        cnt = empty_polls_map.get(empty_key, 0) + 1
+        empty_polls_map[empty_key] = cnt
+        if cnt < 2:
+            return False, f"deferring {label}: empty broker net ({cnt}/2)", None
+    empty_polls_map.pop(empty_key, None)
+    return True, "", list(raw_net)

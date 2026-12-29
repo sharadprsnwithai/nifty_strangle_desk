@@ -1,11 +1,12 @@
-import os
+import contextlib
 import json
-import time
 import logging
+import os
 import threading
+import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 from kiteconnect import KiteConnect
 from kiteconnect.exceptions import TokenException
@@ -84,21 +85,17 @@ def interprocess_auth_lock(
             if time.time() - start_time >= timeout_seconds:
                 raise TimeoutError(
                     f"Timed out waiting {timeout_seconds:.1f}s for Kite auth lock ({lock_path})."
-                )
+                ) from None
             time.sleep(poll_seconds)
 
     try:
         yield
     finally:
         if fd is not None:
-            try:
+            with contextlib.suppress(OSError):
                 os.close(fd)
-            except OSError:
-                pass
-            try:
+            with contextlib.suppress(OSError):
                 lock_path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 def load_shared_session(session_path: Optional[Path] = None) -> Dict[str, Any]:
@@ -109,7 +106,7 @@ def load_shared_session(session_path: Optional[Path] = None) -> Dict[str, Any]:
             return {}
         data = json.loads(session_path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
-    except Exception:
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValueError):
         return {}
 
 
@@ -138,7 +135,7 @@ def save_shared_session(
         tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         os.replace(tmp_path, session_path)
         return True
-    except Exception as e:
+    except (OSError, TypeError, ValueError) as e:
         logger.warning("Failed to save shared Kite session (%s): %s", session_path, e)
         return False
 
@@ -153,7 +150,7 @@ def _record_login_failure(session_path: Optional[Path] = None) -> None:
         tmp_path = session_path.with_name(f".{session_path.name}.{os.getpid()}.tmp")
         tmp_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
         os.replace(tmp_path, session_path)
-    except Exception:
+    except (OSError, TypeError, ValueError):
         pass
 
 
@@ -265,29 +262,33 @@ class ManagedKiteClient:
                     and isinstance(shared_token, str)
                     and (not shared_api_key or shared_api_key == self._api_key)
                     and shared_token != failed_token
+                    and _validate_token(self._api_key, shared_token)
                 ):
-                    if _validate_token(self._api_key, shared_token):
-                        logger.info(
-                            "[KITE] Rehydrated valid access_token from peer strategy (gen=%s).",
-                            shared.get("generation", "?"),
-                        )
-                        self._kite.set_access_token(shared_token)
-                        self._current_token = shared_token
-                        self._session_mtime = self._stat_session_mtime()
-                        self._needs_validation = False
-                        return True
+                    logger.info(
+                        "[KITE] Rehydrated valid access_token from peer strategy (gen=%s).",
+                        shared.get("generation", "?"),
+                    )
+                    self._kite.set_access_token(shared_token)
+                    self._current_token = shared_token
+                    self._session_mtime = self._stat_session_mtime()
+                    self._needs_validation = False
+                    return True
 
                 # 2. Check & Rehydrate from .env fallback
                 cfg = self._config or load_config()
-                if cfg.access_token and cfg.access_token != failed_token and cfg.access_token != shared_token:
-                    if _validate_token(cfg.api_key, cfg.access_token):
-                        logger.info("[KITE] Rehydrated valid access_token from .env.")
-                        save_shared_session(cfg.api_key, cfg.access_token, session_path=self._session_path)
-                        self._kite.set_access_token(cfg.access_token)
-                        self._current_token = cfg.access_token
-                        self._session_mtime = self._stat_session_mtime()
-                        self._needs_validation = False
-                        return True
+                if (
+                    cfg.access_token
+                    and cfg.access_token != failed_token
+                    and cfg.access_token != shared_token
+                    and _validate_token(cfg.api_key, cfg.access_token)
+                ):
+                    logger.info("[KITE] Rehydrated valid access_token from .env.")
+                    save_shared_session(cfg.api_key, cfg.access_token, session_path=self._session_path)
+                    self._kite.set_access_token(cfg.access_token)
+                    self._current_token = cfg.access_token
+                    self._session_mtime = self._stat_session_mtime()
+                    self._needs_validation = False
+                    return True
 
                 # 3. Cooldown check before regenerating via TOTP
                 last_fail = float(shared.get("last_login_failure_ts", 0.0) or 0.0)
@@ -591,18 +592,14 @@ def ensure_kite_session(
             if test_client:
                 logger.info("Shared token is valid (shared across strategies). Reusing session without new login.")
                 if kite is not None and hasattr(kite, "set_access_token"):
-                    try:
+                    with contextlib.suppress(Exception):
                         kite.set_access_token(candidate_token)
-                    except Exception:
-                        pass
                     return kite
                 return ManagedKiteClient(test_client, api_key=cfg.api_key, access_token=candidate_token)
 
     logger.info("Acquiring fresh Kite session via automated TOTP login...")
     new_client = get_kite_client(force_login=True)
     if kite is not None and hasattr(new_client, "access_token") and hasattr(kite, "set_access_token"):
-        try:
+        with contextlib.suppress(Exception):
             kite.set_access_token(new_client.access_token)
-        except Exception:
-            pass
     return new_client

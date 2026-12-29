@@ -5,25 +5,41 @@ import csv
 import json
 import logging
 import os
-from uuid import uuid4
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, cast
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 
+from kite.client import is_token_error
+from notifications.formatters import format_nifty_regime_classified
 from notifications.telegram import TelegramNotifier
 from strategy.indicators import compute_adx14, compute_mtf_rsi
 from strategy.option_chain import NIFTY_INDEX_TOKEN
+from strategy.state_store import JsonStateStore
 
 logger = logging.getLogger("strategy.nifty_regime")
 IST = ZoneInfo("Asia/Kolkata")
 INDIA_VIX_SYMBOL = "NSE:INDIA VIX"
 DEFAULT_STATE_FILE = Path("data/nifty_regime.json")
 DEFAULT_LOG_FILE = Path("data/nifty_regime_log.csv")
+_KNOWN_DECISION_KEYS = {
+    "regime",
+    "direction",
+    "confidence",
+    "conviction",
+    "primary_driver",
+    "rationale",
+    "source",
+    "timestamp",
+    "features",
+}
+_VALID_REGIMES = ("DIRECTIONAL", "NON_DIRECTIONAL", "CASH_SKIP")
+_VALID_DIRECTIONS = ("BULLISH", "BEARISH", "NEUTRAL")
+_VALID_SOURCES = ("LLM_GEMINI", "DETERMINISTIC_FALLBACK", "OPENING_RANGE_V1")
 
 
 @dataclass
@@ -37,13 +53,55 @@ class NiftyRegimeDecision:
     source: Literal["LLM_GEMINI", "DETERMINISTIC_FALLBACK", "OPENING_RANGE_V1"]
     timestamp: str
     features: Dict[str, Any] = field(default_factory=dict)
+    extra: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        payload: Dict[str, Any] = dict(self.extra)
+        payload.update({
+            "regime": self.regime,
+            "direction": self.direction,
+            "confidence": self.confidence,
+            "conviction": self.conviction,
+            "primary_driver": self.primary_driver,
+            "rationale": self.rationale,
+            "source": self.source,
+            "timestamp": self.timestamp,
+            "features": dict(self.features),
+        })
+        return payload
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "NiftyRegimeDecision":
-        return cls(**data)
+        raw_regime = str(data.get("regime", "CASH_SKIP")).upper()
+        regime = cast(
+            Literal["DIRECTIONAL", "NON_DIRECTIONAL", "CASH_SKIP"],
+            raw_regime if raw_regime in _VALID_REGIMES else "CASH_SKIP",
+        )
+        raw_dir = str(data.get("direction", "NEUTRAL")).upper()
+        direction = cast(
+            Literal["BULLISH", "BEARISH", "NEUTRAL"],
+            raw_dir if raw_dir in _VALID_DIRECTIONS else "NEUTRAL",
+        )
+        raw_src = str(data.get("source", "OPENING_RANGE_V1")).upper()
+        source = cast(
+            Literal["LLM_GEMINI", "DETERMINISTIC_FALLBACK", "OPENING_RANGE_V1"],
+            raw_src if raw_src in _VALID_SOURCES else "OPENING_RANGE_V1",
+        )
+        raw_conf = data.get("confidence", 0.0)
+        raw_features = data.get("features")
+        extra = {k: v for k, v in data.items() if k not in _KNOWN_DECISION_KEYS}
+        return cls(
+            regime=regime,
+            direction=direction,
+            confidence=float(raw_conf) if raw_conf is not None else 0.0,
+            conviction=str(data.get("conviction", "UNRATED")),
+            primary_driver=str(data.get("primary_driver", "")),
+            rationale=str(data.get("rationale", "")),
+            source=source,
+            timestamp=str(data.get("timestamp", "")),
+            features=dict(raw_features) if isinstance(raw_features, dict) else {},
+            extra=extra,
+        )
 
 
 def extract_0945_features(
@@ -142,7 +200,7 @@ class NiftyRegimeClassifier:
         timeout_ms: int = 15000,
         client: Any = None,
     ) -> None:
-        self.api_key = api_key or os.getenv("GEMINI_API_KEY", "")
+        self.api_key = os.getenv("GEMINI_API_KEY", "") if api_key is None else api_key
         self.model = model
         # Which model actually answered last (may be the hardcoded fallback, not self.model).
         self.last_served_model: Optional[str] = None
@@ -280,20 +338,19 @@ class NiftyRegimeClassifier:
         return self._fallback_decision(features, now_ist, "Gemini API error/timeout")
 
     def save_state(self, decision: NiftyRegimeDecision) -> None:
-        self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_file.with_suffix(f".{uuid4().hex}.tmp")
-        tmp.write_text(json.dumps(decision.to_dict(), indent=2), encoding="utf-8")
-        os.replace(tmp, self.state_file)
+        JsonStateStore(self.state_file).save(decision.to_dict())
 
     def load_today_state(self, today: date) -> Optional[NiftyRegimeDecision]:
         if not self.state_file.exists():
             return None
         try:
             data = json.loads(self.state_file.read_text(encoding="utf-8"))
-            ts = data.get("timestamp", "")
+            if not isinstance(data, dict):
+                return None
+            ts = str(data.get("timestamp") or "")
             if ts and datetime.fromisoformat(ts).date() == today:
                 return NiftyRegimeDecision.from_dict(data)
-        except Exception as e:
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
             logger.warning("Error reading %s: %s", self.state_file, e)
         return None
 
@@ -323,7 +380,7 @@ class NiftyRegimeClassifier:
                 if write_header:
                     writer.writeheader()
                 writer.writerow(row)
-        except Exception as e:
+        except (OSError, csv.Error, TypeError, ValueError) as e:
             logger.warning("Failed to log regime decision to %s: %s", self.log_file, e)
 
     def evaluate_0945(
@@ -347,7 +404,6 @@ class NiftyRegimeClassifier:
                 records = kite.historical_data(NIFTY_INDEX_TOKEN, start_dt, now, "5minute")
                 df_5m = pd.DataFrame(records)
             except Exception as e:
-                from kite.client import is_token_error
                 if is_token_error(e):
                     logger.error("Auth/token failure fetching 5m candles for NIFTY: %s", e)
                     raise
@@ -360,6 +416,9 @@ class NiftyRegimeClassifier:
                 vq = kite.quote([INDIA_VIX_SYMBOL])
                 vix_data = vq.get(INDIA_VIX_SYMBOL, {})
             except Exception as e:
+                if is_token_error(e):
+                    logger.error("Auth/token failure fetching India VIX quote: %s", e)
+                    raise
                 logger.debug("Failed to fetch India VIX quote: %s", e)
 
         effective_df = df_5m if df_5m is not None else pd.DataFrame()
@@ -387,13 +446,17 @@ class NiftyRegimeClassifier:
         # Telegram Alert
         if self.notifier:
             try:
-                emoji = "🚀" if decision.regime == "DIRECTIONAL" else ("📊" if decision.regime == "NON_DIRECTIONAL" else "🛡️")
                 self.notifier.send_message(
-                    f"{emoji} <b>[NIFTY 09:45 AM Regime Classified]</b>\n"
-                    f"Regime: <b>{decision.regime}</b> ({decision.direction})\n"
-                    f"Conviction: <b>{decision.conviction}</b> (Conf: {decision.confidence:.2f}) | Source: <code>{decision.source}</code>\n"
-                    f"Morning Range: {decision.features.get('range_pct', 0.0):.2f}% | India VIX: {decision.features.get('india_vix', 0.0)}\n"
-                    f"<i>Rationale:</i> {decision.rationale}"
+                    format_nifty_regime_classified(
+                        regime=decision.regime,
+                        direction=decision.direction,
+                        conviction=decision.conviction,
+                        confidence=decision.confidence,
+                        source=decision.source,
+                        range_pct=decision.features.get("range_pct") or 0.0,
+                        india_vix=decision.features.get("india_vix", 0.0),
+                        rationale=decision.rationale,
+                    )
                 )
             except Exception as te:
                 logger.warning("Failed to dispatch regime Telegram alert: %s", te)

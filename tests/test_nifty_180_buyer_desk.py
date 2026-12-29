@@ -28,7 +28,6 @@ from strategy.nifty_180_buyer.models import (
     WatchCandidate,
 )
 from strategy.order_manager import OrderManager
-from strategy.protocols import OrderExecutionPort
 from strategy.state_store import JsonStateStore
 
 _IST = ZoneInfo("Asia/Kolkata")
@@ -53,10 +52,12 @@ class StubKite:
         *,
         expiry: date = date(2026, 12, 24),
         spot_ltp: float = 24480.0,
+        spot_open: Optional[float] = 24450.0,
         vix_ltp: float = 13.5,
     ) -> None:
         self.expiry = expiry
         self.spot_ltp = spot_ltp
+        self.spot_open = spot_open
         self.vix_ltp = vix_ltp
         self.quotes: Dict[str, Dict[str, Any]] = {}
         self.ltp_overrides: Dict[str, Dict[str, Any]] = {}
@@ -132,7 +133,18 @@ class StubKite:
     def quote(self, instruments: Any) -> Dict[str, Any]:
         self.quote_calls += 1
         syms = list(instruments) if isinstance(instruments, (list, tuple, set)) else [str(instruments)]
-        return {sym: dict(self.quotes[sym]) for sym in syms if sym in self.quotes}
+        out: Dict[str, Any] = {}
+        for sym in syms:
+            if sym == "NSE:NIFTY 50":
+                payload: Dict[str, Any] = {"last_price": self.spot_ltp}
+                if self.spot_open is not None and self.spot_open > 0.0:
+                    payload["ohlc"] = {"open": self.spot_open}
+                out[sym] = payload
+            elif sym == "NSE:INDIA VIX":
+                out[sym] = {"last_price": self.vix_ltp}
+            elif sym in self.quotes:
+                out[sym] = dict(self.quotes[sym])
+        return out
 
     def positions(self) -> Dict[str, Any]:
         self.positions_calls += 1
@@ -282,7 +294,7 @@ def test_formatters_escape_html_render_signed_pnl_and_logger_registered() -> Non
     [
         ("TP", 225.0, 225.5, datetime(2026, 12, 24, 9, 34, 0, tzinfo=_IST), "TP_HIT"),
         ("SL", 165.0, 165.5, datetime(2026, 12, 24, 9, 34, 0, tzinfo=_IST), "SL_HIT"),
-        ("TIME", 192.0, 192.5, datetime(2026, 12, 24, 9, 45, 0, tzinfo=_IST), "TIME_EXIT"),
+        ("TIME", 192.0, 192.5, datetime(2026, 12, 24, 9, 45, 5, tzinfo=_IST), "TIME_EXIT"),
     ],
 )
 def test_full_e2e_intraday_timeline_entry_exit_alerts_ledger_and_diagnostics(
@@ -387,8 +399,8 @@ def test_full_e2e_intraday_timeline_entry_exit_alerts_ledger_and_diagnostics(
     assert diag_lines[0]["net_pnl"] == pytest.approx(expected_costs["net_pnl"])
 
 
-def test_late_restart_past_0931_completes_without_entry_and_past_0945_forces_time_exit(tmp_path: Path) -> None:
-    # 1. Restart at 09:31:05 with WATCHING and no position -> COMPLETED without entry
+def test_late_restart_past_0935_completes_without_entry_and_past_0945_forces_time_exit(tmp_path: Path) -> None:
+    # 1. Restart at 09:35:00 with WATCHING and no position -> COMPLETED without entry (09:30-09:35 window ended)
     s1_path = tmp_path / "late_watch.json"
     store1 = JsonStateStore(s1_path, enable_fallback=False)
     store1.save(
@@ -396,6 +408,7 @@ def test_late_restart_past_0931_completes_without_entry_and_past_0945_forces_tim
             date="2026-12-24",
             mode="PAPER",
             status="WATCHING",
+            open_spot=24450.0,
             watch_ce=WatchCandidate("CE", "NFO:NIFTY26DEC24450CE", 24450.0, "2026-12-24", 65, 0.05, 175.0, "2026-12-24T09:25:01"),
         ).to_dict()
     )
@@ -409,7 +422,7 @@ def test_late_restart_past_0931_completes_without_entry_and_past_0945_forces_tim
         order_manager=om1,
         notifier=notifier1,
         state_store=store1,
-        now_fn=lambda: datetime(2026, 12, 24, 9, 31, 0, tzinfo=_IST),
+        now_fn=lambda: datetime(2026, 12, 24, 9, 35, 0, tzinfo=_IST),
     )
     res1 = desk1.step()
     assert res1["status"] == "COMPLETED"
@@ -922,7 +935,9 @@ def test_partial_entry_partial_tp_exit_blended_pnl_and_enter_token_recovery(tmp_
         notifier=notif,
         now_fn=lambda: now_box["dt"],
     )
-    desk.executor = Long180Executor(om, cfg, state_persist_fn=desk._save_state, fill_timeout_sec=0.01, poll_sleep_sec=0.002)
+    desk.executor = Long180Executor(
+        om, cfg, state_persist_fn=desk._save_state, fill_timeout_sec=0.01, poll_sleep_sec=0.002, now_fn=lambda: now_box["dt"]
+    )
 
     assert desk.step()["status"] == "WATCHING"
 
@@ -1071,7 +1086,7 @@ def test_empty_net_poll1_deferral_pauses_execute_exit_day2_carryover_and_same_da
     # (b) Same-day manual flat (net=[]) right when SL_HIT or TIME_EXIT is active -> Poll 1 HOLD, Poll 2 RECONCILED_FLAT
     for label, dt_check, bid_val in [
         ("sl", datetime(2026, 12, 24, 9, 35, 0, tzinfo=_IST), 160.0),
-        ("time", datetime(2026, 12, 24, 9, 45, 5, tzinfo=_IST), 190.0),
+        ("time", datetime(2026, 12, 24, 9, 50, 5, tzinfo=_IST), 190.0),
     ]:
         s_path = tmp_path / f"same_day_{label}.json"
         store_s = JsonStateStore(s_path, enable_fallback=False)
@@ -1353,3 +1368,185 @@ def test_urgent_exit_retry_emits_deduplicated_error_alert(tmp_path: Path) -> Non
     r_tp = desk_tp.step()
     assert r_tp["action"] == "EXIT_RETRY"
     assert len(notif_tp.messages) == 0
+
+
+def test_u3b_window_retry_open_dir_rolling_exit_and_breakeven_persistence(tmp_path: Path) -> None:
+    # 1. Watch at 09:25 records open_spot=24500. At 09:30 CE breaks >180 while spot<=open -> NO_TRIGGER.
+    #    At 09:33:05 spot rises > open -> ENTERED; alerts show rolling exit 09:48.
+    #    At 09:36 bid hits +15 (200.0) -> HOLDS and persists sl_price=186.0 (BE+1).
+    #    Simulate restart: reloads sl_price=186.0, drops to 185.5 -> exits SL_HIT cleanly.
+    now_box = {"dt": datetime(2026, 12, 24, 9, 25, 2, tzinfo=_IST)}
+    state_path = tmp_path / "u3b_state.json"
+    cfg = Nifty180BuyerConfig(mode="PAPER", product="MIS", lots=10, state_file=str(state_path))
+    kite = StubKite(expiry=date(2026, 12, 24), spot_ltp=24490.0, spot_open=24500.0)
+    _seed_standard_0925_chain(kite)
+    om = OrderManager(mode="PAPER", product="MIS")
+    notif = StubNotifier()
+
+    desk = Nifty180BuyerDesk(config=cfg, kite=kite, order_manager=om, notifier=notif, now_fn=lambda: now_box["dt"])
+    assert desk.step()["status"] == "WATCHING"
+    assert desk.state.open_spot == pytest.approx(24500.0)
+
+    # 09:30:05: CE breaks 185 while spot=24495 <= open=24500 -> rejected (NO_TRIGGER), stays WATCHING
+    now_box["dt"] = datetime(2026, 12, 24, 9, 30, 5, tzinfo=_IST)
+    kite.spot_ltp = 24495.0
+    kite.set_option_price("NFO:NIFTY26DEC24450CE", bid=184.5, ask=185.0, ltp=184.8)
+    r_wait = desk.step()
+    assert r_wait["action"] == "NO_TRIGGER" and desk.state.status == "WATCHING"
+
+    # 09:33:05: spot crosses 24515 > open=24500 -> ENTERED within 09:30-09:35 grace window!
+    now_box["dt"] = datetime(2026, 12, 24, 9, 33, 5, tzinfo=_IST)
+    kite.spot_ltp = 24515.0
+    r_ent = desk.step()
+    assert r_ent["action"] == "ENTERED" and desk.state.status == "OPEN"
+    assert "09:48" in notif.messages[0]
+
+    # 09:36:00: bid hits 200.0 (+15.0 pts) -> HOLD on same poll, locks SL to 186.0 and persists
+    now_box["dt"] = datetime(2026, 12, 24, 9, 36, 0, tzinfo=_IST)
+    kite.set_option_price("NFO:NIFTY26DEC24450CE", bid=200.0, ask=200.5, ltp=200.2)
+    r_be = desk.step()
+    assert r_be["action"] == "HOLD"
+    assert desk.state.position is not None
+    assert desk.state.position.sl_price == pytest.approx(186.0)
+    assert desk.state.position.extra.get("be_locked") is True
+
+    # Verify still holds at 09:45:00 (rolling 15m ends at 09:48:05) after restart from disk
+    desk_restarted = Nifty180BuyerDesk(
+        config=cfg, kite=kite, order_manager=om, notifier=notif, now_fn=lambda: now_box["dt"]
+    )
+    assert desk_restarted.state.position is not None
+    assert desk_restarted.state.position.sl_price == pytest.approx(186.0)
+    now_box["dt"] = datetime(2026, 12, 24, 9, 45, 0, tzinfo=_IST)
+    kite.set_option_price("NFO:NIFTY26DEC24450CE", bid=192.0, ask=192.5, ltp=192.2)
+    assert desk_restarted.step()["action"] == "HOLD"
+
+    # Drop to locked BE stop (185.5 <= 186.0) -> immediate SL_HIT exit above cost
+    now_box["dt"] = datetime(2026, 12, 24, 9, 46, 0, tzinfo=_IST)
+    kite.set_option_price("NFO:NIFTY26DEC24450CE", bid=185.5, ask=186.0, ltp=185.8)
+    r_sl = desk_restarted.step()
+    assert r_sl["action"] == "EXITED" and r_sl["reason"] == "SL_HIT"
+    assert desk_restarted.state.status == "COMPLETED"
+
+
+def test_nifty_180_trigger_fetches_quote_once_and_logs_spread(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    state_file = tmp_path / "nifty_180_buyer_paper_state.json"
+    st = Nifty180BuyerState(
+        date="2025-01-06",
+        mode="PAPER",
+        status="WATCHING",
+        watch_ce=WatchCandidate(
+            "CE", "NFO:NIFTY2510924000CE", 24000.0, "2025-01-09", 65, 0.05, 175.0, "2025-01-06T09:25:00+05:30"
+        ),
+    )
+    store = JsonStateStore(state_file)
+    store.save(st.to_dict())
+
+    kite = MagicMock()
+    kite.quote.return_value = {
+        "NFO:NIFTY2510924000CE": {
+            "last_price": 185.0,
+            "oi": 100000,
+            "depth": {"buy": [{"price": 184.0}], "sell": [{"price": 186.0}]},
+        },
+        "NSE:NIFTY 50": {"last_price": 24050.0, "ohlc": {"open": 24000.0}},
+    }
+    kite.ltp.return_value = {
+        "NFO:NIFTY2510924000CE": {"last_price": 185.0},
+        "NSE:NIFTY 50": {"last_price": 24050.0},
+    }
+    om = StubOrderPort(mode="PAPER")
+    om.status_map["BUY_1"] = {
+        "order_id": "BUY_1",
+        "status": "COMPLETE",
+        "filled_quantity": 65,
+        "average_price": 186.5,
+    }
+
+    clock = [datetime(2025, 1, 6, 9, 30, 5, tzinfo=_IST)]
+    desk = Nifty180BuyerDesk(
+        config=Nifty180BuyerConfig(mode="PAPER", lots=1, ignore_holidays=True, telegram_enabled=False),
+        kite=kite,
+        order_manager=om,
+        state_store=store,
+        now_fn=lambda: clock[0],
+        ledger_path=tmp_path / "trade_ledger.csv",
+    )
+    res = desk.step()
+    assert res["action"] == "ENTERED"
+    assert kite.quote.call_count == 1  # single fetch — no extra post-trigger round-trip
+    assert desk.state.position is not None
+    assert desk.state.position.extra["entry_bid"] == 184.0
+    assert desk.state.position.extra["entry_ask"] == 186.0
+    assert desk.state.position.extra["entry_spread_pct"] == pytest.approx(2.0 / 185.0, abs=1e-5)
+
+
+def test_nifty_180_spoofed_entry_ask_and_spot_ltp_fallback_sanitized(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    state_file = tmp_path / "nifty_180_buyer_paper_state.json"
+    st = Nifty180BuyerState(
+        date="2025-01-06",
+        mode="PAPER",
+        status="WATCHING",
+        open_spot=24000.0,
+        watch_ce=WatchCandidate(
+            "CE", "NFO:NIFTY2510924000CE", 24000.0, "2025-01-09", 65, 0.05, 175.0, "2025-01-06T09:25:00+05:30"
+        ),
+    )
+    store = JsonStateStore(state_file)
+    store.save(st.to_dict())
+
+    kite = MagicMock()
+    # Spoofed ask (999.0 > 2*185.0) and missing NSE:NIFTY 50 in quote(), present in ltp()
+    kite.quote.return_value = {
+        "NFO:NIFTY2510924000CE": {
+            "last_price": 185.0,
+            "oi": 100000,
+            "depth": {"buy": [{"price": 184.0}], "sell": [{"price": 999.0}]},
+        },
+    }
+    kite.ltp.return_value = {
+        "NFO:NIFTY2510924000CE": {"last_price": 185.0},
+        "NSE:NIFTY 50": {"last_price": 24060.0},
+    }
+    om = StubOrderPort(mode="PAPER")
+
+    def _fill_at_186(_sym: str, qty: int, _px: float, **_kw: Any) -> Dict[str, Any]:
+        om.status_map["BUY_1"] = {"order_id": "BUY_1", "status": "COMPLETE", "filled_quantity": qty, "average_price": 186.0}
+        return {"order_id": "BUY_1", "status": "SUBMITTED"}
+
+    om.next_buy_behaviors.append(_fill_at_186)
+
+    clock = [datetime(2025, 1, 6, 9, 30, 5, tzinfo=_IST)]
+    diag_path = tmp_path / "stop_diagnostics.jsonl"
+    desk = Nifty180BuyerDesk(
+        config=Nifty180BuyerConfig(mode="PAPER", lots=1, ignore_holidays=True, telegram_enabled=False),
+        kite=kite,
+        order_manager=om,
+        state_store=store,
+        now_fn=lambda: clock[0],
+        ledger_path=tmp_path / "trade_ledger.csv",
+    )
+    res_ent = desk.step()
+    assert res_ent["action"] == "ENTERED"
+    assert desk.state.position is not None
+    assert desk.state.position.extra["entry_ask"] == 0.0
+    assert desk.state.position.extra["entry_spot"] == 24060.0
+
+    # Trigger SL exit at 09:31 and verify entry_slippage uses trigger_price (185.0) instead of spoofed 999.0
+    clock[0] = datetime(2025, 1, 6, 9, 31, 5, tzinfo=_IST)
+    kite.quote.return_value = {
+        "NFO:NIFTY2510924000CE": {
+            "last_price": 164.0,
+            "depth": {"buy": [{"price": 164.0}], "sell": [{"price": 999.0}]},
+        }
+    }
+    kite.ltp.return_value = {"NFO:NIFTY2510924000CE": {"last_price": 164.0}}
+    res_exit = desk.step()
+    assert res_exit["action"] == "EXITED"
+    diag_rows = [json.loads(line) for line in diag_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(diag_rows) == 1
+    assert diag_rows[0]["entry_ask"] == 0.0
+    assert diag_rows[0]["entry_slippage"] == pytest.approx(1.0)

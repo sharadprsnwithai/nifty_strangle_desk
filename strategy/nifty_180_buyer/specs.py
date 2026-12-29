@@ -29,7 +29,7 @@ VALID_STATUSES: FrozenSet[str] = frozenset(
 
 @dataclass(frozen=True)
 class Strategy180Defaults:
-    """Default contract and schedule specifications for NIFTY 09:25-09:45 180 breakout."""
+    """Default contract and schedule specifications for NIFTY 09:25-09:50 180 breakout."""
 
     underlying: str = "NIFTY"
     spot_symbol: str = "NSE:NIFTY 50"
@@ -43,8 +43,12 @@ class Strategy180Defaults:
     strike_step: float = 50.0
     watch_hhmm: str = "09:25"
     entry_hhmm: str = "09:30"
-    exit_hhmm: str = "09:45"
-    entry_grace_seconds: int = 60
+    exit_hhmm: str = "09:50"
+    entry_grace_seconds: int = 300
+    hold_minutes: int = 15
+    require_open_dir: bool = True
+    be_trigger_points: float = 15.0
+    be_offset_points: float = 1.0
 
 
 DEFAULT_180_SPECS: Strategy180Defaults = Strategy180Defaults()

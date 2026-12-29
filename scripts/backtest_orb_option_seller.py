@@ -13,6 +13,7 @@ Mirrors the exact live/paper rules in ``strategy/orb_option_seller_desk.py``:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
 import math
 import sys
@@ -47,10 +48,8 @@ from strategy.specs import (
 )
 
 if hasattr(sys.stdout, "reconfigure"):
-    try:
+    with contextlib.suppress(Exception):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("backtest.orb_option_seller")

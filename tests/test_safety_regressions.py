@@ -7,13 +7,10 @@ abandoned naked shorts, booked-but-failed exits, dead guards, and fabricated fil
 from __future__ import annotations
 
 import inspect
-import json
-from datetime import datetime, time, timedelta
-from types import SimpleNamespace
+from datetime import datetime
 from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
-import pandas as pd
 
 from strategy.order_manager import OrderManager
 from strategy.strangle_desk import StrangleDesk
@@ -532,3 +529,201 @@ def test_strangle_reconcile_adopts_single_surviving_short_leg_and_sets_lot_size(
     assert adopted["pe"]["status"] == "CLOSED"
     assert om.lot_size == 75
 
+
+def test_strangle_and_option_chain_propagate_token_errors(tmp_path):
+    import pytest
+    from kiteconnect.exceptions import TokenException
+    from strategy.option_chain import find_strangle_strikes
+
+    # 1. find_strangle_strikes must propagate TokenException from instruments() directly
+    bad_kite = MagicMock()
+    bad_kite.instruments.side_effect = TokenException("Token expired")
+    with pytest.raises(TokenException):
+        find_strangle_strikes(bad_kite)
+
+    # 2. StrangleDesk._safe_exit_leg must propagate TokenException instead of returning False
+    om = MagicMock()
+    om.mode = "LIVE"
+    om.product = "MIS"
+    om.buy_to_cover.side_effect = TokenException("Token expired on buy_to_cover")
+    desk = StrangleDesk(order_manager=om, state_file=tmp_path / "strangle.json", notifier=None)
+    state = {"status": "OPEN", "mode": "LIVE", "ce": {"symbol": "NIFTY26DEC24000CE", "status": "OPEN"}}
+    with pytest.raises(TokenException):
+        desk._safe_exit_leg("ce", "NIFTY26DEC24000CE", 650, 30.0, "STOP_LOSS", "LIMIT", 0.05, state)
+
+    # 3. Partial-fill tracking inside _safe_exit_leg must also propagate TokenException
+    slice_err = RuntimeError("slice 2 failed")
+    for k, v in (("placed_order_ids", ["OID_PART_1"]),):
+        setattr(slice_err, k, v)
+    om2 = MagicMock()
+    om2.mode = "LIVE"
+    om2.product = "MIS"
+    om2.buy_to_cover.side_effect = slice_err
+    om2.get_order_status.side_effect = TokenException("Token expired on status check")
+    desk2 = StrangleDesk(order_manager=om2, state_file=tmp_path / "strangle2.json", notifier=None)
+    with pytest.raises(TokenException):
+        desk2._safe_exit_leg("ce", "NIFTY26DEC24000CE", 650, 30.0, "STOP_LOSS", "LIMIT", 0.05, state)
+
+    # 4. _roll_untested_leg must propagate TokenException instead of swallowing
+    om3 = MagicMock()
+    om3.mode = "LIVE"
+    desk3 = StrangleDesk(order_manager=om3, state_file=tmp_path / "strangle3.json", notifier=None)
+    with pytest.raises(TokenException):
+        desk3._roll_untested_leg("ce", "CE", 650, bad_kite, {"expiry": "2099-12-31"}, "LIMIT", 0.05, 10)
+
+
+def test_strangle_single_leg_token_error_saves_aborted_and_escalation_persists_mkt_id(tmp_path):
+    from kiteconnect.exceptions import TokenException
+    import pytest
+
+    # 1. Single-leg entry failure with TokenException must persist ABORTED (never brick in ENTERING)
+    mock_kite = MagicMock()
+    mock_kite.instruments.return_value = [
+        {"name": "NIFTY", "instrument_type": "CE", "tradingsymbol": "NIFTY26NOV24200CE", "expiry": "2099-12-31", "strike": 24200, "lot_size": 65},
+        {"name": "NIFTY", "instrument_type": "PE", "tradingsymbol": "NIFTY26NOV23700PE", "expiry": "2099-12-31", "strike": 23700, "lot_size": 65},
+    ]
+    mock_kite.ltp.return_value = {
+        "NSE:NIFTY 50": {"last_price": 24000.0},
+        "NFO:NIFTY26NOV24200CE": {"last_price": 32.0},
+        "NFO:NIFTY26NOV23700PE": {"last_price": 31.0},
+    }
+    mock_kite.positions.return_value = {"net": []}
+
+    om = MagicMock()
+    om.mode = "LIVE"
+    om.product = "MIS"
+    om.kite = mock_kite
+
+    def _sell_ce_tok_pe_ok(sym, qty, px, **kwargs):
+        if "CE" in sym:
+            raise TokenException("CE token expired")
+        return {"order_id": "PE_ORD_1", "status": "COMPLETE"}
+
+    om.sell.side_effect = _sell_ce_tok_pe_ok
+    om.get_order_status.side_effect = [
+        {"order_id": "PE_ORD_1", "status": "CANCELLED", "filled_quantity": 0},
+    ]
+    desk = StrangleDesk(order_manager=om, state_file=tmp_path / "strangle_tok.json", notifier=None)
+    with patch.object(desk, "_ensure_kite_session", return_value=mock_kite), pytest.raises(TokenException):
+        desk.run_session(
+            lots=10,
+            kite=mock_kite,
+            dry_run=False,
+            ignore_holidays=True,
+            check_market_hours=False,
+            morning_filter=False,
+            max_adr14=0.0,
+            enforce_regime=False,
+            skip_event_days=False,
+            strike_mode="PRICE",
+            target_price=25.0,
+            min_leg_premium=0.0,
+        )
+    persisted = desk.load_state()
+    assert persisted is not None
+    assert persisted["status"] == "ABORTED"
+
+    # 2. _escalate_exit_to_market must cancel and persist non-terminal MARKET exit order id
+    om_esc = MagicMock()
+    om_esc.mode = "LIVE"
+    om_esc.product = "MIS"
+    om_esc.buy_to_cover.side_effect = [{"order_id": "LIM_1"}, {"order_id": "MKT_1"}]
+    desk_esc = StrangleDesk(order_manager=om_esc, state_file=tmp_path / "strangle_esc.json", notifier=None)
+    st_esc = {
+        "status": "OPEN",
+        "mode": "LIVE",
+        "ce": {"symbol": "NIFTY26NOV24200CE", "status": "OPEN", "product": "MIS"},
+    }
+    wait_mock = MagicMock(side_effect=[
+        {"order_id": "LIM_1", "status": "OPEN", "filled_quantity": 0},
+        {"order_id": "LIM_1", "status": "CANCELLED", "filled_quantity": 0},
+        {"order_id": "MKT_1", "status": "OPEN", "filled_quantity": 0},
+        {"order_id": "MKT_1", "status": "OPEN", "filled_quantity": 325, "average_price": 42.0},
+    ])
+    with patch.object(desk_esc, "wait_for_order_completion", wait_mock):
+        ok = desk_esc._safe_exit_leg(
+            "ce", "NIFTY26NOV24200CE", 650, 40.0, "STOP_LOSS", "LIMIT", 0.05, st_esc, escalate_to_market=True
+        )
+    assert ok is False
+    om_esc.cancel_order.assert_any_call("MKT_1")
+    assert st_esc["ce"]["exit_order_id"] == "MKT_1"
+    assert st_esc["ce"]["exit_filled_qty"] == 325
+
+    # 3. StrangleDesk.reconcile_with_broker isolates MIS vs NRML and normalizes case/prefix
+    om_rec = MagicMock()
+    om_rec.mode = "LIVE"
+    om_rec.product = "MIS"
+    desk_rec = StrangleDesk(order_manager=om_rec, state_file=tmp_path / "strangle_rec.json", notifier=None)
+    rec_state = {
+        "status": "OPEN",
+        "mode": "LIVE",
+        "date": _today(),
+        "product": "MIS",
+        "ce": {"symbol": "nfo:nifty26nov24200ce", "status": "OPEN", "product": "MIS", "entry_price": 30.0},
+        "pe": {"symbol": "NIFTY26NOV23700PE", "status": "OPEN", "product": "MIS", "entry_price": 30.0},
+    }
+    kite_rec = MagicMock()
+    kite_rec.positions.return_value = {
+        "net": [
+            {"tradingsymbol": "NIFTY26NOV24200CE", "exchange": "NFO", "product": "NRML", "quantity": 0},
+            {"tradingsymbol": "NIFTY26NOV24200CE", "exchange": "NFO", "product": "MIS", "quantity": -650},
+            {"tradingsymbol": "NIFTY26NOV23700PE", "exchange": "NFO", "product": "MIS", "quantity": -650},
+        ]
+    }
+    out = desk_rec.reconcile_with_broker(kite_rec, state=rec_state)
+    assert out is not None
+    assert out["status"] == "OPEN"
+    assert out["ce"]["status"] == "OPEN"
+
+
+def test_strangle_roll_token_error_persists_pending_roll_and_reconciles(tmp_path):
+    from datetime import date
+    from kiteconnect.exceptions import TokenException
+    import pytest
+
+    kite = MagicMock()
+    kite.ltp.side_effect = lambda syms: (
+        {"NSE:NIFTY 50": {"last_price": 25610.0}}
+        if syms == ["NSE:NIFTY 50"]
+        else {"NFO:NIFTY26D0825600CE": {"last_price": 120.0}}
+    )
+    kite.instruments.return_value = [
+        {"name": "NIFTY", "instrument_type": "CE", "strike": 25600.0, "expiry": date(2026, 12, 8), "tradingsymbol": "NIFTY26D0825600CE"}
+    ]
+    om = MagicMock()
+    om.mode = "LIVE"
+    om.product = "MIS"
+    om.sell.return_value = {"order_id": "ROLL_TOK_1"}
+
+    desk = StrangleDesk(order_manager=om, state_file=tmp_path / "strangle_roll_tok.json", notifier=None)
+    state = {
+        "status": "OPEN",
+        "date": _today(),
+        "expiry": "2026-12-08",
+        "quantity": 650,
+        "ce": {"symbol": "NIFTY26D0826000CE", "strike": 26000.0, "entry_price": 40.0, "exit_price": 8.0, "status": "CLOSED", "product": "MIS"},
+        "pe": {"symbol": "NIFTY26D0825200PE", "strike": 25200.0, "entry_price": 45.0, "status": "OPEN", "product": "MIS"},
+    }
+
+    with patch.object(desk, "wait_for_order_completion", side_effect=TokenException("expired mid-roll")), pytest.raises(TokenException):
+        desk._roll_untested_leg("ce", "CE", 650, kite, state, "LIMIT", 0.05, 5, leg_sl_pct=0.70)
+
+    loaded = desk.load_state()
+    assert loaded is not None
+    assert loaded["ce"]["symbol"] == "NIFTY26D0825600CE"
+    assert loaded["ce"]["pending_roll"] is True
+    assert loaded["ce"]["status"] == "OPEN"
+
+    # Reconcile when rolled contract never filled at broker -> ROLL_NOT_FILLED with zero phantom P&L
+    kite.positions.return_value = {
+        "net": [
+            {"tradingsymbol": "NIFTY26D0825600CE", "exchange": "NFO", "product": "MIS", "quantity": 0},
+            {"tradingsymbol": "NIFTY26D0825200PE", "exchange": "NFO", "product": "MIS", "quantity": -650},
+        ]
+    }
+    reconciled = desk.reconcile_with_broker(kite, state=loaded)
+    assert reconciled is not None
+    assert reconciled["ce"]["status"] == "CLOSED"
+    assert reconciled["ce"]["exit_reason"] == "ROLL_NOT_FILLED"
+    assert reconciled["ce"]["exit_price"] == reconciled["ce"]["entry_price"]
+    assert reconciled["pe"]["status"] == "OPEN"

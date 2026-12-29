@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import date, time, timedelta
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -149,8 +149,7 @@ def _normalize_ist_bars(bars_df: pd.DataFrame) -> pd.DataFrame:
     if dt_series.dt.tz is not None:
         dt_series = dt_series.dt.tz_convert(_IST).dt.tz_localize(None)
     df["dt"] = dt_series
-    df = df.sort_values("dt").drop_duplicates(subset=["dt"]).reset_index(drop=True)
-    return df
+    return df.sort_values("dt").drop_duplicates(subset=["dt"]).reset_index(drop=True)
 
 
 def resolve_mcx_monthly_expiry(d: date, expiry_day: int = 20) -> date:
@@ -204,8 +203,7 @@ def fetch_mcx_bars(symbol: str, period: str = "1y", force_yf: bool = False) -> p
         df[col.lower()] = df[col].astype(float) * conv
     df["volume"] = df["Volume"].astype(float)
     t = df["date"].dt.time
-    df = df[(t >= time(9, 0)) & (t <= time(23, 30))][["date", "open", "high", "low", "close", "volume"]].reset_index(drop=True)
-    return df
+    return df[(t >= time(9, 0)) & (t <= time(23, 30))][["date", "open", "high", "low", "close", "volume"]].reset_index(drop=True)
 
 
 def _round_strike(price: float, step: float) -> float:

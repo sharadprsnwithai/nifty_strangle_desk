@@ -1,25 +1,24 @@
-import sys
-import os
 import argparse
+import contextlib
 import logging
+import os
+import sys
+from datetime import datetime, time, timedelta
 from pathlib import Path
-from datetime import datetime, timedelta, time
+
 import pandas as pd
 from tabulate import tabulate
+
 from kite import get_kite_client
 from strategy.backtest import run_backtest_simulation
 
 # Ensure stdout and stderr handle UTF-8 characters gracefully across OS platforms
 if hasattr(sys.stdout, "reconfigure"):
-    try:
+    with contextlib.suppress(Exception):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
 if hasattr(sys.stderr, "reconfigure"):
-    try:
+    with contextlib.suppress(Exception):
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("backtest.cli")
@@ -29,7 +28,6 @@ def load_historical_nifty_data(days: int = 180, force_fetch: bool = False) -> pd
     """Fetches historical NIFTY 5m bars from local cache or Kite Connect, filtered to requested days."""
     env_cache = os.getenv("HISTORICAL_CACHE_PATH")
     cache_path = Path(__file__).resolve().parent / "data" / "nifty_5m_cache.parquet"
-    sibling_cache = Path("D:/code/Sharads_monthly_option_selling_desk/data_cache/NSEI_5m_historical.parquet")
 
     df = pd.DataFrame()
     from_env = False
@@ -41,9 +39,6 @@ def load_historical_nifty_data(days: int = 180, force_fetch: bool = False) -> pd
         elif cache_path.exists():
             logger.info("Loading cached NIFTY 5-minute bars from %s", cache_path)
             df = pd.read_parquet(cache_path)
-        elif sibling_cache.exists():
-            logger.info("Loading NIFTY 5m bars from sibling desk cache: %s", sibling_cache)
-            df = pd.read_parquet(sibling_cache)
 
     needs_fetch = force_fetch or df.empty
     if not from_env and not needs_fetch and days > 0 and not df.empty:
@@ -155,7 +150,7 @@ def run_backtest_cli(args=None) -> int:
         print("\n" + "=" * 60)
         print("   [+] NIFTY 10:00 AM SHORT STRANGLE BACKTEST RESULTS")
         print("=" * 60)
-        
+
         sum_rows = [
             ["Total Days Traded", summary["total_days_traded"]],
             ["Win / Loss Days", f"{summary['win_days']} Wins / {summary['loss_days']} Losses"],

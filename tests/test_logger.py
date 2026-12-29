@@ -1,18 +1,13 @@
 import os
-import sys
 import logging
 import datetime
-from pathlib import Path
-import pytest
 
 from strategy.logger import (
     setup_logging,
-    archive_log_file,
     archive_log_if_stale,
     purge_old_logs,
     daily_log_namer,
     DailyRetentionRotatingFileHandler,
-    DEFAULT_RETENTION_DAYS,
 )
 
 

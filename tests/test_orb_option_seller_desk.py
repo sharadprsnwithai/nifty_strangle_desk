@@ -95,6 +95,11 @@ def _instruments() -> List[Dict[str, Any]]:
     ]
 
 
+def _tag_exc(exc: BaseException, **attrs: Any) -> None:
+    for key, val in attrs.items():
+        setattr(exc, key, val)
+
+
 def _trending_bars(day: date) -> List[Dict[str, Any]]:
     prev = day - timedelta(days=1)
     rows: List[Dict[str, Any]] = []
@@ -107,15 +112,15 @@ def _trending_bars(day: date) -> List[Dict[str, Any]]:
     for i in range(10):
         t = cur.time()
         if (t.hour, t.minute) == (9, 15):
-            o, h, l, c = 25010.0, 25030.0, 24990.0, 25015.0
+            o, h, low, c = 25010.0, 25030.0, 24990.0, 25015.0
         elif (t.hour, t.minute) in ((9, 20), (9, 25)):
-            o, h, l, c = 25010.0, 25050.0, 25000.0, 25025.0
+            o, h, low, c = 25010.0, 25050.0, 25000.0, 25025.0
         else:
             k = i - 2
             c = 25025.0 + k * 18.0
             o = c - 14.0
-            h, l = c + 4.0, o - 4.0
-        rows.append({"date": cur, "open": o, "high": h, "low": l, "close": c})
+            h, low = c + 4.0, o - 4.0
+        rows.append({"date": cur, "open": o, "high": h, "low": low, "close": c})
         cur += timedelta(minutes=5)
     return rows
 
@@ -480,7 +485,7 @@ def test_live_verify_cancels_on_timeout_and_recovers_slice_exception(tmp_path: P
         "exit_pending_reason": "SPOT_STOP_RL",
     })
     err = RuntimeError("slice 2 failed")
-    setattr(err, "placed_order_ids", ["SLICE_1"])
+    _tag_exc(err, placed_order_ids=["SLICE_1"])
     kite._net_positions = [{"tradingsymbol": "NIFTY25050PE", "quantity": -650, "average_price": 120.0}]
 
     def _buy_fail_after_slice1(*args: Any, **kwargs: Any) -> Dict[str, Any]:
@@ -1164,3 +1169,185 @@ def test_cli_forwards_dte0_trail_flags(tmp_path: Path) -> None:
     assert captured["dte0_trail_bounce_pct"] == 0.0
 
 
+
+def test_reconcile_positions_isolates_exchange_and_product_and_normalizes_case(tmp_path: Path) -> None:
+    today = datetime.now().date()
+    om = OrderManager(mode="PAPER", product="MIS")
+    om.mode = "LIVE"
+    kite = _FakeKite(net_positions=[
+        {"tradingsymbol": "NIFTY25050PE", "exchange": "NFO", "product": "NRML", "quantity": 0},
+        {"tradingsymbol": "NIFTY25050PE", "exchange": "MCX", "product": "MIS", "quantity": 0},
+        {"tradingsymbol": "NIFTY25050PE", "exchange": "NFO", "product": "MIS", "quantity": -650, "average_price": 120.0},
+    ])
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "orb.json", event_file=tmp_path / "no_events.json")
+    desk.state.update({
+        "date": str(today),
+        "mode": "LIVE",
+        "status": "OPEN",
+        "symbol": "nfo:nifty25050pe",
+        "product": "MIS",
+        "quantity": 650,
+        "entry_price": 120.0,
+    })
+
+    # Matching NFO/MIS short (-650) remains OPEN even when NRML/MCX rows have 0 qty
+    assert desk.reconcile_positions(kite, now_dt=datetime.combine(today, time(10, 30))) is True
+    assert desk.state["status"] == "OPEN"
+
+    # Once matching NFO/MIS row is flat (quantity=0), case-normalized lookup closes state
+    kite._net_positions = [
+        {"tradingsymbol": "NIFTY25050PE", "exchange": "NFO", "product": "NRML", "quantity": -650},
+        {"tradingsymbol": "NIFTY25050PE", "exchange": "NFO", "product": "MIS", "quantity": 0, "buy_price": 80.0},
+    ]
+    desk._last_reconcile_ts = 0.0
+    assert desk.reconcile_positions(kite, now_dt=datetime.combine(today, time(10, 35))) is False
+    assert desk.state["status"] == "CLOSED"
+    assert desk.state["exit_reason"] == "BROKER_RECONCILED"
+
+
+def test_orb_direct_step_refreshes_session_on_token_error(tmp_path: Path) -> None:
+    from kiteconnect.exceptions import TokenException
+
+    today = datetime.now().date()
+    stale_kite = _FakeKite()
+    fresh_kite = _FakeKite(net_positions=[{"tradingsymbol": "NIFTY25050PE", "exchange": "NFO", "product": "MIS", "quantity": -650, "average_price": 120.0}])
+    fresh_kite._histories["ORD_PEND"] = [
+        {"order_id": "ORD_PEND", "status": "COMPLETE", "filled_quantity": 650, "average_price": 120.0},
+    ]
+    om = OrderManager(mode="LIVE", kite=stale_kite)
+    orig_get_status = om.get_order_status
+    calls = {"n": 0}
+
+    def _status_token_once(oid: str) -> Dict[str, Any]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise TokenException("expired")
+        return orig_get_status(oid)
+
+    refreshed_calls = {"n": 0}
+
+    def _refresher(_k: Any) -> Any:
+        refreshed_calls["n"] += 1
+        return fresh_kite
+
+    desk = OrbOptionSellerDesk(
+        om,
+        state_file=tmp_path / "orb_tok.json",
+        event_file=tmp_path / "no_events.json",
+        session_refresher=_refresher,
+    )
+    desk.state.update({
+        "date": str(today),
+        "mode": "LIVE",
+        "status": "ENTRY_PENDING",
+        "symbol": "NFO:NIFTY25050PE",
+        "entry_order_id": "ORD_PEND",
+        "quantity": 650,
+        "entry_price": 120.0,
+    })
+
+    with patch.object(om, "get_order_status", side_effect=_status_token_once):
+        status = desk.step(stale_kite, _instruments(), now_dt=datetime.combine(today, time(9, 45)))
+
+    assert status == "OPEN"
+    assert refreshed_calls["n"] == 1
+    assert om.kite is fresh_kite
+
+
+def test_orb_open_step_syncs_refreshed_kite_after_reconcile_token_error(tmp_path: Path) -> None:
+    from kiteconnect.exceptions import TokenException
+
+    today = datetime.now().date()
+    stale_kite = _FakeKite()
+
+    def _stale_positions() -> Dict[str, List[Dict[str, Any]]]:
+        raise TokenException("positions expired")
+
+    def _stale_ltp(_syms: List[str]) -> Dict[str, Dict[str, float]]:
+        raise AssertionError("stale_kite.ltp must not be called after session refresh")
+
+    fresh_kite = _FakeKite(
+        ltps={"NFO:NIFTY25050PE": 105.0, "NSE:NIFTY 50": 25100.0},
+        net_positions=[{"tradingsymbol": "NIFTY25050PE", "exchange": "NFO", "product": "MIS", "quantity": -650, "average_price": 120.0}],
+    )
+    om = OrderManager(mode="PAPER", product="MIS")
+    om.mode = "LIVE"
+    om.kite = stale_kite
+
+    refreshed = {"n": 0}
+
+    def _refresher(_k: Any) -> Any:
+        refreshed["n"] += 1
+        return fresh_kite
+
+    desk = OrbOptionSellerDesk(
+        om,
+        state_file=tmp_path / "orb_open_tok.json",
+        event_file=tmp_path / "no_events.json",
+        session_refresher=_refresher,
+    )
+    desk.state.update({
+        "date": str(today),
+        "mode": "LIVE",
+        "status": "OPEN",
+        "symbol": "NFO:NIFTY25050PE",
+        "opt_type": "PE",
+        "product": "MIS",
+        "quantity": 650,
+        "entry_price": 120.0,
+        "range_high": 25050.0,
+        "range_low": 25000.0,
+    })
+
+    with patch.object(stale_kite, "positions", side_effect=_stale_positions), patch.object(stale_kite, "ltp", side_effect=_stale_ltp):
+        status = desk.step(stale_kite, _instruments(), now_dt=datetime.combine(today, time(10, 15)))
+    assert status == "OPEN"
+    assert refreshed["n"] == 1
+    assert om.kite is fresh_kite
+    assert desk.state["current_ltp"] == pytest.approx(105.0)
+
+
+def test_orb_entry_pending_without_order_id_cancels_working_orders(tmp_path: Path) -> None:
+    today = datetime.now().date()
+    kite = _FakeKite(net_positions=[])
+    working_orders = [
+        {
+            "order_id": "UNACK_SELL_1",
+            "tradingsymbol": "NIFTY25050PE",
+            "transaction_type": "SELL",
+            "product": "MIS",
+            "status": "OPEN",
+        }
+    ]
+    om = OrderManager(mode="PAPER", product="MIS")
+    om.mode = "LIVE"
+    om.kite = kite
+    cancelled: List[str] = []
+    confirm_cancel = {"flag": False}
+
+    def _rec_cancel(oid: str, variety: str = "regular") -> bool:
+        cancelled.append(oid)
+        if confirm_cancel["flag"]:
+            working_orders[0]["status"] = "CANCELLED"
+        return True
+
+    desk = OrbOptionSellerDesk(om, state_file=tmp_path / "orb_unack.json", event_file=tmp_path / "no_events.json")
+    desk.state.update({
+        "date": str(today),
+        "mode": "LIVE",
+        "status": "ENTRY_PENDING",
+        "symbol": "NFO:NIFTY25050PE",
+        "product": "MIS",
+        "entry_order_id": None,
+        "trades_today": 1,
+        "quantity": 650,
+    })
+
+    with patch.object(kite, "orders", lambda: working_orders), patch.object(om, "cancel_order", side_effect=_rec_cancel):
+        status1 = desk.step(kite, _instruments(), now_dt=datetime.combine(today, time(9, 45)))
+        assert cancelled == ["UNACK_SELL_1"]
+        assert status1 == "ENTRY_PENDING"
+
+        confirm_cancel["flag"] = True
+        status2 = desk.step(kite, _instruments(), now_dt=datetime.combine(today, time(9, 45, 5)))
+        assert status2 == "IDLE"

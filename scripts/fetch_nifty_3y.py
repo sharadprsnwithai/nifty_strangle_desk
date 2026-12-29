@@ -1,10 +1,12 @@
-import sys, os
+import os
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 import pandas as pd
 
 sys.path.insert(0, os.path.abspath("."))
 from kite import get_kite_client
+from kite.client import is_token_error
 
 kite = get_kite_client()
 token = 256265  # NIFTY 50
@@ -29,6 +31,8 @@ while cur_start < end_dt:
         else:
             print("  0 bars returned")
     except Exception as e:
+        if is_token_error(e):
+            raise
         print(f"  Error fetching chunk: {e}")
     cur_start = cur_end + timedelta(days=1)
 

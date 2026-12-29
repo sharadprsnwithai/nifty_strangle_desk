@@ -16,6 +16,7 @@ import pandas as pd
 
 sys.path.insert(0, os.path.abspath("."))
 from kite import get_kite_client  # noqa: E402
+from kite.client import is_token_error  # noqa: E402
 
 NIFTY_TOKEN = 256265
 VIX_TOKEN = 264969
@@ -32,6 +33,8 @@ def fetch(kite, token: int, start: date, end: date) -> pd.DataFrame:
                 rows.extend(kite.historical_data(token, cur, chunk_end, "5minute"))
                 break
             except Exception as exc:
+                if is_token_error(exc):
+                    raise
                 print(f"  retry {attempt + 1}: {exc}")
                 time.sleep(1.5 * (attempt + 1))
         time.sleep(0.35)

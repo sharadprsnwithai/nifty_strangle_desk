@@ -1,8 +1,9 @@
+import contextlib
 import os
 import re
 import sys
 import logging
-from datetime import datetime, date, timedelta
+from datetime import datetime, date
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from typing import Optional, Union, List, Set
@@ -16,7 +17,6 @@ ACTIVE_LOG_NAMES: Set[str] = {
     "etf_swing.log",
     "orb_option_seller_desk.log",
     "mcx_goldm_spread_desk.log",
-    "hb_stock_seller_desk.log",
     "nifty_180_buyer_desk.log",
 }
 
@@ -188,10 +188,8 @@ class DailyRetentionRotatingFileHandler(TimedRotatingFileHandler):
 
     def doRollover(self):
         super().doRollover()
-        try:
+        with contextlib.suppress(Exception):
             purge_old_logs(Path(self.baseFilename).parent, max_age_days=self.max_age_days)
-        except Exception:
-            pass
 
 
 def setup_logging(
@@ -231,10 +229,8 @@ def setup_logging(
     # Remove existing handlers to avoid duplicates on re-configuration
     for h in list(root_logger.handlers):
         root_logger.removeHandler(h)
-        try:
+        with contextlib.suppress(Exception):
             h.close()
-        except Exception:
-            pass
 
     # Console Handler (stdout)
     console_handler = logging.StreamHandler(sys.stdout)

@@ -1,9 +1,10 @@
 """Pure quote guards, 09:25 watchlist scan, 09:30 trigger, and exit evaluators."""
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import math
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from zoneinfo import ZoneInfo
 
 from strategy.broker_utils import strip_exchange_prefix
 from strategy.nifty_180_buyer.models import (
@@ -15,6 +16,7 @@ from strategy.nifty_180_buyer.specs import DEFAULT_180_SPECS
 from strategy.option_chain import resolve_upcoming_expiries
 
 QuoteFn = Callable[[Sequence[str]], Tuple[Dict[str, Any], Dict[str, Any]]]
+_IST = ZoneInfo("Asia/Kolkata")
 
 
 def _parse_expiry_date(raw: Any) -> Optional[date]:
@@ -254,13 +256,77 @@ def select_0925_watch_candidates(
     return watch_ce, watch_pe, "OK"
 
 
+def _passes_open_direction(side: str, spot_ltp: float, spot_open: float) -> bool:
+    """Return True when spot price moves in ``side`` direction relative to 09:15 open."""
+    if side == "CE":
+        return spot_ltp > spot_open
+    return spot_ltp < spot_open
+
+
+def compute_effective_exit_time(
+    entry_time_iso: str,
+    today: date,
+    cfg: Nifty180BuyerConfig,
+) -> datetime:
+    """Compute naive IST mandatory exit timestamp using rolling ``hold_minutes`` capped at ``cfg.exit_time``."""
+    hard_exit = datetime.combine(today, cfg.exit_time)
+    if cfg.hold_minutes <= 0 or not entry_time_iso:
+        return hard_exit
+    try:
+        parsed = datetime.fromisoformat(entry_time_iso.strip())
+    except ValueError:
+        return hard_exit
+    entry_naive = parsed.astimezone(_IST).replace(tzinfo=None) if parsed.tzinfo is not None else parsed
+    if entry_naive.date() != today:
+        return hard_exit
+    return min(hard_exit, entry_naive + timedelta(minutes=cfg.hold_minutes))
+
+
+def evaluate_breakeven_sl(
+    pos: Long180Position,
+    cur_bid: float,
+    cfg: Nifty180BuyerConfig,
+) -> Optional[float]:
+    """Return upgraded breakeven SL price once gain >= ``be_trigger_points``, else None."""
+    if cfg.be_trigger_points <= 0.0 or cur_bid <= 0.0 or pos.entry_price <= 0.0:
+        return None
+    if (cur_bid - pos.entry_price) < cfg.be_trigger_points:
+        return None
+    target_sl = round(pos.entry_price + cfg.be_offset_points, 2)
+    if target_sl <= pos.sl_price:
+        return None
+    return target_sl
+
+
+def _extract_spot_from_maps(
+    quotes_map: Dict[str, Any],
+    ltp_map: Dict[str, Any],
+    spot_symbol: str,
+) -> Tuple[float, float]:
+    """Extract spot ``(last_price, session_open)`` from Kite quote/ltp maps."""
+    q_payload = _lookup_symbol_payload(quotes_map, spot_symbol)
+    l_payload = _lookup_symbol_payload(ltp_map, spot_symbol)
+    spot_ltp = 0.0
+    spot_open = 0.0
+    if isinstance(q_payload, dict):
+        spot_ltp = max(spot_ltp, _safe_float(q_payload.get("last_price"), 0.0))
+        ohlc = q_payload.get("ohlc")
+        if isinstance(ohlc, dict):
+            spot_open = max(spot_open, _safe_float(ohlc.get("open"), 0.0))
+    if spot_ltp <= 0.0 and isinstance(l_payload, dict):
+        spot_ltp = max(spot_ltp, _safe_float(l_payload.get("last_price"), 0.0))
+    return spot_ltp, spot_open
+
+
 def evaluate_0930_trigger(
     watch_ce: Optional[WatchCandidate],
     watch_pe: Optional[WatchCandidate],
     quote_fn: QuoteFn,
     cfg: Nifty180BuyerConfig,
+    spot_ltp: float = 0.0,
+    spot_open: float = 0.0,
 ) -> Tuple[Optional[WatchCandidate], float, str]:
-    """Evaluate 09:30 breakout (> entry_threshold and <= max_entry_price), picking stronger leg."""
+    """Evaluate 09:30-09:35 breakout (> entry_threshold and <= max_entry_price), picking stronger leg."""
     candidates = [cand for cand in (watch_ce, watch_pe) if cand is not None]
     if not candidates:
         return None, 0.0, "NONE_ELIGIBLE (no watch candidates)"
@@ -270,10 +336,25 @@ def evaluate_0930_trigger(
     quotes_map: Dict[str, Any] = raw_quotes if isinstance(raw_quotes, dict) else {}
     ltp_map: Dict[str, Any] = raw_ltps if isinstance(raw_ltps, dict) else {}
 
+    eff_spot_ltp = spot_ltp
+    eff_spot_open = spot_open
+    if cfg.require_open_dir and (eff_spot_ltp <= 0.0 or eff_spot_open <= 0.0):
+        map_ltp, map_open = _extract_spot_from_maps(quotes_map, ltp_map, DEFAULT_180_SPECS.spot_symbol)
+        if eff_spot_ltp <= 0.0:
+            eff_spot_ltp = map_ltp
+        if eff_spot_open <= 0.0:
+            eff_spot_open = map_open
+    if cfg.require_open_dir and (eff_spot_ltp <= 0.0 or eff_spot_open <= 0.0):
+        return None, 0.0, "NONE_ELIGIBLE (spot open/ltp unavailable)"
+
     qualified: List[Tuple[WatchCandidate, float]] = []
     rejections: List[str] = []
 
     for cand in candidates:
+        if cfg.require_open_dir and not _passes_open_direction(cand.side, eff_spot_ltp, eff_spot_open):
+            cmp_op = "<=" if cand.side == "CE" else ">="
+            rejections.append(f"{cand.side} spot {eff_spot_ltp:.2f} {cmp_op} open {eff_spot_open:.2f}")
+            continue
         q_payload = _lookup_symbol_payload(quotes_map, cand.symbol)
         l_payload = _lookup_symbol_payload(ltp_map, cand.symbol)
         bid, ask, ltp, _ = extract_leg_quote(q_payload, l_payload)
@@ -304,7 +385,9 @@ def evaluate_open_exit_reason(
     cfg: Nifty180BuyerConfig,
 ) -> str:
     """Evaluate open position exit priority: TIME_EXIT -> SL_HIT -> TP_HIT."""
-    if now_ist.time() >= cfg.exit_time:
+    now_naive = now_ist.astimezone(_IST).replace(tzinfo=None) if now_ist.tzinfo is not None else now_ist
+    eff_exit = compute_effective_exit_time(pos.entry_time, now_naive.date(), cfg)
+    if now_naive >= eff_exit:
         return "TIME_EXIT"
     if exit_bid > 0.0 and pos.sl_price > 0.0 and exit_bid <= pos.sl_price:
         return "SL_HIT"

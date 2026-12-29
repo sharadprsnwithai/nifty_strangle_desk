@@ -1,4 +1,3 @@
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 import pytest
 from strategy.order_manager import OrderManager
@@ -17,11 +16,11 @@ def test_paper_order_execution():
 def test_live_order_execution():
     mock_kite = MagicMock()
     mock_kite.place_order.return_value = "ORDER_12345"
-    
+
     om = OrderManager(mode="LIVE", kite=mock_kite)
     # Default is LIMIT with 5% buffer: 32.0 * 0.95 = 30.40
     order = om.sell(symbol="NIFTY26NOV24200CE", quantity=650, price=32.0, order_type="LIMIT", buffer_pct=0.05)
-    
+
     assert order["order_id"] == "ORDER_12345"
     assert order["mode"] == "LIVE"
     assert order["status"] == "SUBMITTED"
@@ -581,3 +580,52 @@ def test_strangle_desk_restores_exit_order_ids_across_restart(tmp_path):
 
 
 
+
+def test_order_manager_propagates_token_error_in_recovery_and_slice_rollback():
+    from kiteconnect.exceptions import TokenException
+
+    # 1. _recover_unacked_order_id must propagate TokenException when kite.orders() fails on expired token
+    mock_kite_rec = MagicMock()
+    mock_kite_rec.place_order.side_effect = TimeoutError("read timed out")
+    mock_kite_rec.orders.side_effect = TokenException("Session expired on orders()")
+    om_rec = OrderManager(mode="LIVE", kite=mock_kite_rec)
+    with pytest.raises(TokenException):
+        om_rec.sell("NFO:NIFTY26NOV24200CE", 650, 32.0, order_type="LIMIT")
+
+    # 2. _handle_slice_error must propagate TokenException on SELL rollback failure with placed_order_ids preserved
+    mock_kite_sell = MagicMock()
+    mock_kite_sell.place_order.side_effect = ["OID_1", RuntimeError("slice 2 transport error")]
+    mock_kite_sell.cancel_order.side_effect = TokenException("Expired during SELL rollback")
+    om_sell = OrderManager(mode="LIVE", kite=mock_kite_sell)
+    with patch("kite.client.ensure_kite_session", side_effect=TokenException("Still expired")), pytest.raises(TokenException) as sell_exc_info:
+        om_sell.sell("NFO:NIFTY26DEC24000CE", 1950, 32.0, order_type="LIMIT")
+    assert getattr(sell_exc_info.value, "placed_order_ids", None) == ["OID_1"]
+
+    # 3. _handle_slice_error must propagate TokenException on BUY rollback failure with placed_order_ids preserved
+    mock_kite_buy = MagicMock()
+    mock_kite_buy.place_order.side_effect = ["BUY_1", RuntimeError("slice 2 transport error")]
+    mock_kite_buy.cancel_order.side_effect = TokenException("Expired during BUY rollback")
+    om_buy = OrderManager(mode="LIVE", kite=mock_kite_buy)
+    with patch("kite.client.ensure_kite_session", side_effect=TokenException("Still expired")), pytest.raises(TokenException) as buy_exc_info:
+        om_buy.buy_to_cover("NFO:NIFTY26DEC24000CE", 1950, 32.0, order_type="LIMIT")
+    assert getattr(buy_exc_info.value, "placed_order_ids", None) == ["BUY_1"]
+
+
+def test_order_manager_buy_slice_token_error_preserves_all_ids_and_partial_fills():
+    from kiteconnect.exceptions import TokenException
+
+    mock_kite = MagicMock()
+    # 3900 qty -> 3 slices [1755, 1755, 390]; slice 1 & 2 succeed, slice 3 errors
+    mock_kite.place_order.side_effect = ["BUY_1", "BUY_2", RuntimeError("slice 3 timeout")]
+    # Rollback cancels BUY_1 cleanly with 1755 @ 180.0 filled, then cancel BUY_2 hits TokenException
+    mock_kite.cancel_order.side_effect = [True, TokenException("Expired on slice 2 cancel")]
+    mock_kite.order_history.return_value = [
+        {"order_id": "BUY_1", "status": "COMPLETE", "filled_quantity": 1755, "pending_quantity": 0, "average_price": 180.0}
+    ]
+    om = OrderManager(mode="LIVE", kite=mock_kite)
+    with patch("kite.client.ensure_kite_session", side_effect=TokenException("Still expired")), pytest.raises(TokenException) as exc_info:
+        om.buy_to_cover("NFO:NIFTY26DEC24000CE", 3900, 180.0, order_type="LIMIT")
+
+    assert getattr(exc_info.value, "placed_order_ids", None) == ["BUY_1", "BUY_2"]
+    assert getattr(exc_info.value, "filled_quantity", None) == 1755
+    assert getattr(exc_info.value, "average_price", None) == pytest.approx(180.0)

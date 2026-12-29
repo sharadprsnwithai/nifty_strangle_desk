@@ -1,22 +1,20 @@
-import sys
-import json
 import argparse
+import contextlib
+import json
 import logging
+import sys
 from typing import List, Optional
+
 from config import load_config
-from kite import get_kite_client, fetch_positions, summarize_positions, format_positions_table
+from kite import fetch_positions, format_positions_table, get_kite_client, summarize_positions
 
 # Ensure stdout and stderr handle UTF-8 characters (e.g. ₹ rupee symbol) gracefully across OS platforms
 if hasattr(sys.stdout, "reconfigure"):
-    try:
+    with contextlib.suppress(Exception):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
 if hasattr(sys.stderr, "reconfigure"):
-    try:
+    with contextlib.suppress(Exception):
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
 
 logging.basicConfig(
     level=logging.INFO,

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, time
 from typing import Any, Dict, List, Tuple
 from zoneinfo import ZoneInfo
 
@@ -12,7 +12,9 @@ from strategy.nifty_180_buyer.models import (
     WatchCandidate,
 )
 from strategy.nifty_180_buyer.signals import (
+    compute_effective_exit_time,
     evaluate_0930_trigger,
+    evaluate_breakeven_sl,
     evaluate_open_exit_reason,
     extract_leg_quote,
     select_0925_watch_candidates,
@@ -197,7 +199,7 @@ def test_quote_guards_stale_depth_spoof_ask_and_exit_bid() -> None:
 
 
 def test_evaluate_0930_trigger_tiebreak_gap_cap_and_exit_hierarchy() -> None:
-    cfg = Nifty180BuyerConfig()
+    cfg = Nifty180BuyerConfig(require_open_dir=False, exit_time=time(9, 45), hold_minutes=0)
     w_ce = WatchCandidate("CE", "NFO:NIFTY_CE", 24450.0, "2026-12-24", 65, 0.05, 174.0, "09:25")
     w_pe = WatchCandidate("PE", "NFO:NIFTY_PE", 24500.0, "2026-12-24", 65, 0.05, 176.0, "09:25")
 
@@ -383,3 +385,52 @@ def test_extract_leg_quote_guards_crossed_book_zero_q_ltp_nan_and_dynamic_lot_si
     assert msg == "OK"
     assert ce is not None and ce.lot_size == 75
     assert pe is not None and pe.lot_size == 65
+
+
+def test_u3b_open_dir_filter_rolling_exit_and_breakeven_ratchet() -> None:
+    cfg = Nifty180BuyerConfig()  # U3b defaults
+    w_ce = WatchCandidate("CE", "NFO:NIFTY_CE", 24450.0, "2026-12-24", 65, 0.05, 174.0, "09:25")
+    w_pe = WatchCandidate("PE", "NFO:NIFTY_PE", 24500.0, "2026-12-24", 65, 0.05, 176.0, "09:25")
+    both_q = {
+        "NFO:NIFTY_CE": {"last_price": 184.0, "depth": {"sell": [{"price": 184.5}]}},
+        "NFO:NIFTY_PE": {"last_price": 192.0, "depth": {"sell": [{"price": 192.5}]}},
+    }
+
+    # Missing spot_open fails closed when require_open_dir=True
+    win_no_open, _, r_no_open = evaluate_0930_trigger(w_ce, w_pe, lambda _s: (both_q, {}), cfg, spot_ltp=24520.0, spot_open=0.0)
+    assert win_no_open is None and "unavailable" in r_no_open
+
+    # Spot above open blocks stronger PE and picks CE
+    win_bull, px_bull, _ = evaluate_0930_trigger(w_ce, w_pe, lambda _s: (both_q, {}), cfg, spot_ltp=24520.0, spot_open=24490.0)
+    assert win_bull is w_ce and px_bull == pytest.approx(184.5)
+
+    # Flat spot == open rejects both CE and PE
+    win_flat, _, r_flat = evaluate_0930_trigger(w_ce, w_pe, lambda _s: (both_q, {}), cfg, spot_ltp=24500.0, spot_open=24500.0)
+    assert win_flat is None and "open" in r_flat
+
+    # Spot below open allows PE
+    win_bear, px_bear, _ = evaluate_0930_trigger(w_ce, w_pe, lambda _s: (both_q, {}), cfg, spot_ltp=24460.0, spot_open=24500.0)
+    assert win_bear is w_pe and px_bear == pytest.approx(192.5)
+
+    # Rolling 15m exit: 09:33:10 -> 09:48:10; 09:38:00 -> capped by hard 09:50; bad timestamp -> 09:50
+    d = date(2026, 12, 24)
+    assert compute_effective_exit_time("2026-12-24T09:33:10+05:30", d, cfg) == datetime(2026, 12, 24, 9, 48, 10)
+    assert compute_effective_exit_time("2026-12-24T09:38:00+05:30", d, cfg) == datetime(2026, 12, 24, 9, 50, 0)
+    assert compute_effective_exit_time("invalid", d, cfg) == datetime(2026, 12, 24, 9, 50, 0)
+
+    # Breakeven SL ratchet at +15 -> +1
+    pos = Long180Position(
+        symbol="NFO:NIFTY_CE", opt_type="CE", strike=24450.0, expiry="2026-12-24",
+        lots=10, lot_size=65, tick_size=0.05, target_qty=650, filled_qty=650,
+        entry_price=185.0, sl_price=165.0, tp_price=225.0, watch_price=174.0, trigger_price=185.0,
+        entry_time="2026-12-24T09:33:10+05:30",
+    )
+    assert evaluate_open_exit_reason(pos, 190.0, datetime(2026, 12, 24, 9, 46, 0, tzinfo=ZoneInfo("Asia/Kolkata")), cfg) == ""
+    assert evaluate_open_exit_reason(pos, 190.0, datetime(2026, 12, 24, 9, 48, 10, tzinfo=ZoneInfo("Asia/Kolkata")), cfg) == "TIME_EXIT"
+    assert evaluate_breakeven_sl(pos, 199.9, cfg) is None
+    new_sl = evaluate_breakeven_sl(pos, 200.0, cfg)
+    assert new_sl is not None
+    assert new_sl == pytest.approx(186.0)
+    pos.sl_price = float(new_sl)
+    assert evaluate_breakeven_sl(pos, 205.0, cfg) is None
+    assert evaluate_open_exit_reason(pos, 186.0, datetime(2026, 12, 24, 9, 40, 0), cfg) == "SL_HIT"

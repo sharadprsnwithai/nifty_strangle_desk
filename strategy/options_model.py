@@ -9,11 +9,11 @@ ANNUAL_TRADING_DAYS = 252.0
 def compute_fractional_dte(target_expiry: date, current_dt: datetime) -> float:
     """
     Computes continuous fractional DTE down to the minute using business trading days.
-    
+
     Parameters:
         target_expiry: Expiry date
         current_dt: Current timestamp
-    
+
     Returns:
         Equivalent DTE in trading days (e.g. 0.45 days for 0-DTE afternoon).
     """
@@ -37,9 +37,8 @@ def compute_fractional_dte(target_expiry: date, current_dt: datetime) -> float:
     if np.is_busday(current_date):
         trading_days_ahead = int(np.busday_count(current_date, target_expiry))
         return max(float(trading_days_ahead) + fraction_of_day_today, 1e-4)
-    else:
-        trading_days_ahead = int(np.busday_count(current_date, target_expiry))
-        return max(float(trading_days_ahead + 1), 1e-4)
+    trading_days_ahead = int(np.busday_count(current_date, target_expiry))
+    return max(float(trading_days_ahead + 1), 1e-4)
 
 def black_76_price(
     spot: float,
@@ -51,7 +50,7 @@ def black_76_price(
 ) -> float:
     """
     Computes analytical Black-76 option premium.
-    
+
     Parameters:
         spot: Underlying index price (e.g. 24000.0)
         strike: Option strike price (e.g. 24200.0)

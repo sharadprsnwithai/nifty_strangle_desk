@@ -92,7 +92,11 @@ class Nifty180BuyerConfig:
     watch_time: time = time(9, 25)
     entry_time: time = time(9, 30)
     entry_grace_seconds: int = DEFAULT_180_SPECS.entry_grace_seconds
-    exit_time: time = time(9, 45)
+    exit_time: time = time(9, 50)
+    hold_minutes: int = DEFAULT_180_SPECS.hold_minutes
+    require_open_dir: bool = DEFAULT_180_SPECS.require_open_dir
+    be_trigger_points: float = DEFAULT_180_SPECS.be_trigger_points
+    be_offset_points: float = DEFAULT_180_SPECS.be_offset_points
     poll_seconds: int = 5
     order_type: str = "LIMIT"
     limit_buffer_pct: float = 0.05
@@ -140,6 +144,14 @@ class Nifty180BuyerConfig:
             )
         if self.entry_grace_seconds < 5:
             raise ValueError(f"entry_grace_seconds must be >= 5, got {self.entry_grace_seconds}")
+        if self.hold_minutes < 0:
+            raise ValueError(f"hold_minutes must be >= 0, got {self.hold_minutes}")
+        if self.be_trigger_points < 0:
+            raise ValueError(f"be_trigger_points must be >= 0, got {self.be_trigger_points}")
+        if self.be_trigger_points > 0 and self.be_offset_points > self.be_trigger_points:
+            raise ValueError(
+                f"be_offset_points ({self.be_offset_points}) must be <= be_trigger_points ({self.be_trigger_points})"
+            )
         if self.poll_seconds < 1:
             raise ValueError(f"poll_seconds must be >= 1, got {self.poll_seconds}")
         if self.limit_buffer_pct < 0:
@@ -169,6 +181,10 @@ class Nifty180BuyerConfig:
             "entry_time",
             "entry_grace_seconds",
             "exit_time",
+            "hold_minutes",
+            "require_open_dir",
+            "be_trigger_points",
+            "be_offset_points",
             "poll_seconds",
             "order_type",
             "limit_buffer_pct",
@@ -195,7 +211,11 @@ class Nifty180BuyerConfig:
             watch_time=_parse_time_value(data.get("watch_time"), time(9, 25)),
             entry_time=_parse_time_value(data.get("entry_time"), time(9, 30)),
             entry_grace_seconds=_as_int(data, "entry_grace_seconds", DEFAULT_180_SPECS.entry_grace_seconds),
-            exit_time=_parse_time_value(data.get("exit_time"), time(9, 45)),
+            exit_time=_parse_time_value(data.get("exit_time"), time(9, 50)),
+            hold_minutes=_as_int(data, "hold_minutes", DEFAULT_180_SPECS.hold_minutes),
+            require_open_dir=_as_bool(data, "require_open_dir", DEFAULT_180_SPECS.require_open_dir),
+            be_trigger_points=_as_float(data, "be_trigger_points", DEFAULT_180_SPECS.be_trigger_points),
+            be_offset_points=_as_float(data, "be_offset_points", DEFAULT_180_SPECS.be_offset_points),
             poll_seconds=_as_int(data, "poll_seconds", 5),
             order_type=_as_str(data, "order_type", "LIMIT"),
             limit_buffer_pct=_as_float(data, "limit_buffer_pct", 0.05),
@@ -422,6 +442,7 @@ class Nifty180BuyerState:
     status: str = "IDLE"
     watch_ce: Optional[WatchCandidate] = None
     watch_pe: Optional[WatchCandidate] = None
+    open_spot: float = 0.0
     triggered_date: str = ""
     position: Optional[Long180Position] = None
     closed_trades: List[Dict[str, Any]] = field(default_factory=list)
@@ -444,6 +465,7 @@ class Nifty180BuyerState:
             "status",
             "watch_ce",
             "watch_pe",
+            "open_spot",
             "triggered_date",
             "position",
             "closed_trades",
@@ -462,6 +484,7 @@ class Nifty180BuyerState:
             status=_as_str(data, "status", "IDLE"),
             watch_ce=WatchCandidate.from_dict(raw_watch_ce) if isinstance(raw_watch_ce, dict) else None,
             watch_pe=WatchCandidate.from_dict(raw_watch_pe) if isinstance(raw_watch_pe, dict) else None,
+            open_spot=_as_float(data, "open_spot", 0.0),
             triggered_date=_as_str(data, "triggered_date", ""),
             position=Long180Position.from_dict(raw_pos) if isinstance(raw_pos, dict) else None,
             closed_trades=closed_list,
@@ -476,6 +499,7 @@ class Nifty180BuyerState:
             "status": self.status,
             "watch_ce": self.watch_ce.to_dict() if self.watch_ce is not None else None,
             "watch_pe": self.watch_pe.to_dict() if self.watch_pe is not None else None,
+            "open_spot": self.open_spot,
             "triggered_date": self.triggered_date,
             "position": self.position.to_dict() if self.position is not None else None,
             "closed_trades": [dict(item) for item in self.closed_trades],

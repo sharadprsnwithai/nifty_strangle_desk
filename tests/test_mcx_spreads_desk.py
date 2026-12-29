@@ -493,10 +493,12 @@ def test_desk_t_minus_1_exits_even_with_zero_long_bid_and_runtime_error_notifies
     def boom_instruments(_ex: Any = None) -> List[Dict[str, Any]]:
         raise RuntimeError("Kite rate-limit breaker")
 
+    from unittest.mock import patch
+
     desk.state.blocked_expiry = ""
     desk._instruments_cache_date = None
-    setattr(kite, "instruments", boom_instruments)
-    err_res = desk.step(now_ist=datetime(2026, 12, 22, 18, 15))
+    with patch.object(kite, "instruments", boom_instruments):
+        err_res = desk.step(now_ist=datetime(2026, 12, 22, 18, 15))
     assert err_res["action"] == "ERROR"
     assert any("Kite rate-limit breaker" in m for m in sent)
 
@@ -555,3 +557,402 @@ def test_desk_allows_same_expiry_reentry_after_sl_100_by_default(tmp_path: Path)
     kite.long_bid, kite.long_ask = 1648.5, 1654.0
     next_res = desk.step(now_ist=datetime(2026, 12, 23, 18, 5))
     assert next_res["action"] == "ENTERED"
+
+
+class _LiveDeskKite(FakeKite):
+    """FakeKite with LIVE order placement, order history, and tracked net positions."""
+
+    EXCHANGE_MCX = "MCX"
+    EXCHANGE_NFO = "NFO"
+    PRODUCT_NRML = "NRML"
+    PRODUCT_MIS = "MIS"
+    VALIDITY_DAY = "DAY"
+    VARIETY_REGULAR = "regular"
+    ORDER_TYPE_LIMIT = "LIMIT"
+    ORDER_TYPE_MARKET = "MARKET"
+    TRANSACTION_TYPE_BUY = "BUY"
+    TRANSACTION_TYPE_SELL = "SELL"
+
+    def __init__(self, initial_positions: List[Dict[str, Any]] | None = None) -> None:
+        super().__init__()
+        self._seq = 0
+        self._orders: Dict[str, Dict[str, Any]] = {}
+        self.placed_orders: List[Dict[str, Any]] = []
+        self.net_positions: List[Dict[str, Any]] = [dict(r) for r in (initial_positions or [])]
+        self.fail_long_sell_once = False
+
+    def positions(self) -> Dict[str, Any]:
+        return {"net": [dict(r) for r in self.net_positions], "day": []}
+
+    def orders(self) -> List[Dict[str, Any]]:
+        return list(self._orders.values())
+
+    def place_order(self, **params: Any) -> str:
+        tsym = str(params["tradingsymbol"])
+        tx = str(params["transaction_type"])
+        qty = int(params["quantity"])
+        prod = str(params.get("product") or "NRML")
+        if tx == "SELL" and tsym == "GOLDM26DEC124000PE" and self.fail_long_sell_once:
+            self.fail_long_sell_once = False
+            raise RuntimeError("transient MCX long wing reject")
+        self._seq += 1
+        oid = f"DLIVE_{self._seq}"
+        if tsym == "GOLDM26DEC124000PE":
+            fill_px = self.long_ask if tx == "BUY" else self.long_bid
+        else:
+            fill_px = self.short_bid if tx == "SELL" else self.short_ask
+        rec = {
+            "order_id": oid,
+            "tradingsymbol": tsym,
+            "transaction_type": tx,
+            "quantity": qty,
+            "filled_quantity": qty,
+            "pending_quantity": 0,
+            "average_price": fill_px,
+            "product": prod,
+            "status": "COMPLETE",
+        }
+        self._orders[oid] = rec
+        self.placed_orders.append(dict(rec))
+        delta = qty if tx == "BUY" else -qty
+        for row in self.net_positions:
+            if row["tradingsymbol"] == tsym and row.get("product", prod) == prod:
+                row["quantity"] = int(row["quantity"]) + delta
+                return oid
+        self.net_positions.append({"exchange": "MCX", "tradingsymbol": tsym, "product": prod, "quantity": delta})
+        return oid
+
+    def order_history(self, order_id: str) -> List[Dict[str, Any]]:
+        rec = self._orders.get(order_id)
+        return [dict(rec)] if rec else []
+
+    def cancel_order(self, variety: str = "regular", order_id: str = "") -> str:
+        return order_id
+
+
+def test_desk_live_end_to_end_tp50_exit_and_crash_recovery_during_exiting_long(tmp_path: Path) -> None:
+    state_path = tmp_path / "mcx_live_desk_state.json"
+    ledger_path = tmp_path / "mcx_live_ledger.csv"
+    kite = _LiveDeskKite()
+    cfg = McxSpreadConfig(symbol="GOLDM", lots=2, mode="LIVE", product="NRML", state_file=str(state_path))
+    desk = McxGoldmSpreadDesk(
+        kite=kite,
+        order_manager=OrderManager("LIVE", kite=kite, product="NRML"),
+        config=cfg,
+        ledger_path=ledger_path,
+    )
+
+    # Step 1: Enter 2-lot GOLDM Bull Put Spread in LIVE mode
+    res_ent = desk.step(now_ist=datetime(2026, 12, 21, 18, 5))
+    assert res_ent["action"] == "ENTERED"
+    assert desk.state.status == "OPEN"
+    assert {r["tradingsymbol"]: r["quantity"] for r in kite.net_positions} == {
+        "GOLDM26DEC124000PE": 2,
+        "GOLDM26DEC128000PE": -2,
+    }
+
+    # Step 2: TP_50 triggers; short closes @ 660, long fails -> persisted EXITING_LONG
+    kite.short_bid, kite.short_ask = 650.0, 660.0
+    kite.long_bid, kite.long_ask = 260.0, 270.0
+    kite.fail_long_sell_once = True
+    res_pend = desk.step(now_ist=datetime(2026, 12, 24, 14, 0))
+    assert res_pend["action"] == "EXIT_PENDING"
+    assert desk.state.status == "EXITING_LONG"
+    assert desk.state.short_filled_qty == 0
+    assert desk.state.long_filled_qty == 2
+    assert desk.state.short_exit_price == 660.0
+    assert {r["tradingsymbol"]: r["quantity"] for r in kite.net_positions} == {
+        "GOLDM26DEC124000PE": 2,
+        "GOLDM26DEC128000PE": 0,
+    }
+
+    # Step 3: Simulate container restart -> fresh desk reloads JSON and finishes closing long wing
+    desk_restarted = McxGoldmSpreadDesk(
+        kite=kite,
+        order_manager=OrderManager("LIVE", kite=kite, product="NRML"),
+        config=cfg,
+        ledger_path=ledger_path,
+    )
+    res_done = desk_restarted.step(now_ist=datetime(2026, 12, 24, 14, 1))
+    assert res_done["action"] == "EXITED"
+    assert res_done["reason"] == "TP_50"
+    assert res_done["net_pnl"] > 0
+    assert desk_restarted.state.status == "IDLE"
+    assert len(desk_restarted.state.closed_trades) == 1
+    assert desk_restarted.state.closed_trades[0]["lots"] == 2
+    assert {r["tradingsymbol"]: r["quantity"] for r in kite.net_positions} == {
+        "GOLDM26DEC124000PE": 0,
+        "GOLDM26DEC128000PE": 0,
+    }
+    assert [(o["tradingsymbol"], o["transaction_type"], o["quantity"]) for o in kite.placed_orders] == [
+        ("GOLDM26DEC124000PE", "BUY", 2),
+        ("GOLDM26DEC128000PE", "SELL", 2),
+        ("GOLDM26DEC128000PE", "BUY", 2),
+        ("GOLDM26DEC124000PE", "SELL", 2),
+    ]
+    assert ledger_path.exists()
+
+
+def test_desk_resumed_partial_short_exit_records_full_trade_lots(tmp_path: Path) -> None:
+    from strategy.state_store import JsonStateStore
+
+    state_path = tmp_path / "mcx_partial_exit_state.json"
+    ledger_path = tmp_path / "mcx_partial_ledger.csv"
+    JsonStateStore(state_path, enable_fallback=False).save(
+        {
+            "status": "EXITING_SHORT",
+            "mode": "LIVE",
+            "symbol": "GOLDM",
+            "direction": "BULL",
+            "opt_type": "PE",
+            "opt_expiry": "2026-12-29",
+            "fut_symbol": "MCX:GOLDM27JANFUT",
+            "short_tsym": "MCX:GOLDM26DEC128000PE",
+            "long_tsym": "MCX:GOLDM26DEC124000PE",
+            "lots": 2,
+            "long_filled_qty": 2,
+            "short_filled_qty": 1,
+            "long_entry_price": 1654.0,
+            "short_entry_price": 2988.5,
+            "short_exit_filled_qty": 1,
+            "short_exit_price": 1400.0,
+            "entry_credit": 1334.5,
+            "pending_exit_reason": "TP_50",
+        }
+    )
+    kite = _LiveDeskKite(
+        initial_positions=[
+            {"exchange": "MCX", "tradingsymbol": "GOLDM26DEC128000PE", "product": "NRML", "quantity": -1},
+            {"exchange": "MCX", "tradingsymbol": "GOLDM26DEC124000PE", "product": "NRML", "quantity": 2},
+        ]
+    )
+    kite.short_bid, kite.short_ask = 1390.0, 1400.0
+    kite.long_bid, kite.long_ask = 750.0, 760.0
+    cfg = McxSpreadConfig(symbol="GOLDM", lots=2, mode="LIVE", product="NRML", state_file=str(state_path))
+    desk = McxGoldmSpreadDesk(
+        kite=kite,
+        order_manager=OrderManager("LIVE", kite=kite, product="NRML"),
+        config=cfg,
+        ledger_path=ledger_path,
+    )
+    res = desk.step(now_ist=datetime(2026, 12, 24, 14, 5))
+    assert res["action"] == "EXITED"
+    assert res["reason"] == "TP_50"
+    assert desk.state.status == "IDLE"
+    assert len(desk.state.closed_trades) == 1
+    assert desk.state.closed_trades[0]["lots"] == 2
+    assert [(o["tradingsymbol"], o["transaction_type"], o["quantity"]) for o in kite.placed_orders] == [
+        ("GOLDM26DEC128000PE", "BUY", 1),
+        ("GOLDM26DEC124000PE", "SELL", 2),
+    ]
+
+
+def test_desk_skips_bogus_pnl_when_entered_leg_exits_with_zero_fill_price(tmp_path: Path) -> None:
+    from strategy.state_store import JsonStateStore
+
+    state_path = tmp_path / "mcx_missing_fill_state.json"
+    ledger_path = tmp_path / "mcx_missing_fill_ledger.csv"
+    JsonStateStore(state_path, enable_fallback=False).save(
+        {
+            "status": "EXITING_LONG",
+            "mode": "LIVE",
+            "symbol": "GOLDM",
+            "direction": "BULL",
+            "opt_type": "PE",
+            "opt_expiry": "2026-12-29",
+            "fut_symbol": "MCX:GOLDM27JANFUT",
+            "short_tsym": "MCX:GOLDM26DEC128000PE",
+            "long_tsym": "MCX:GOLDM26DEC124000PE",
+            "lots": 2,
+            "long_filled_qty": 2,
+            "short_filled_qty": 0,
+            "long_entry_price": 1654.0,
+            "short_entry_price": 2988.5,
+            "short_exit_price": 0.0,
+            "entry_credit": 1334.5,
+            "pending_exit_reason": "TP_50",
+        }
+    )
+    kite = _LiveDeskKite(
+        initial_positions=[
+            {"exchange": "MCX", "tradingsymbol": "GOLDM26DEC128000PE", "product": "NRML", "quantity": 0},
+            {"exchange": "MCX", "tradingsymbol": "GOLDM26DEC124000PE", "product": "NRML", "quantity": 2},
+        ]
+    )
+    kite.long_bid, kite.long_ask = 750.0, 760.0
+    desk = McxGoldmSpreadDesk(
+        kite=kite,
+        order_manager=OrderManager("LIVE", kite=kite, product="NRML"),
+        config=McxSpreadConfig(symbol="GOLDM", lots=2, mode="LIVE", product="NRML", state_file=str(state_path)),
+        ledger_path=ledger_path,
+    )
+    res = desk.step(now_ist=datetime(2026, 12, 24, 14, 10))
+    assert res["action"] == "EXITED"
+    assert res["net_pnl"] == 0.0
+    assert desk.state.status == "IDLE"
+    assert desk.state.closed_trades == []
+    assert not ledger_path.exists()
+
+
+def test_desk_live_deferred_unconfirmed_short_entry_alerts_and_uses_saved_bid(tmp_path: Path) -> None:
+    sent: List[str] = []
+
+    class AlertStub:
+        def send_message(self, msg: str) -> None:
+            sent.append(msg)
+
+    state_path = tmp_path / "mcx_deferred_entry.json"
+    ledger_path = tmp_path / "mcx_deferred_ledger.csv"
+    kite = _LiveDeskKite()
+    orig_place = kite.place_order
+    armed = {"short": True}
+    allow_short_resolve = {"ok": False}
+
+    def deferred_short_place(**params: Any) -> str:
+        tsym = str(params["tradingsymbol"])
+        tx = str(params["transaction_type"])
+        if tsym == "GOLDM26DEC128000PE" and tx == "SELL" and armed["short"]:
+            armed["short"] = False
+            kite._orders["REST_SHORT"] = {
+                "order_id": "REST_SHORT",
+                "tradingsymbol": tsym,
+                "transaction_type": "SELL",
+                "quantity": 2,
+                "filled_quantity": 0,
+                "pending_quantity": 2,
+                "average_price": 0.0,
+                "product": "NRML",
+                "status": "OPEN",
+                "order_timestamp": "2020-01-01 09:00:00",
+            }
+            raise RuntimeError("socket timeout during short entry")
+        return orig_place(**params)
+
+    def deferred_cancel(variety: str = "regular", order_id: str = "") -> str:
+        if order_id == "REST_SHORT" and allow_short_resolve["ok"]:
+            kite._orders["REST_SHORT"]["status"] = "COMPLETE"
+            kite._orders["REST_SHORT"]["filled_quantity"] = 2
+            kite._orders["REST_SHORT"]["pending_quantity"] = 0
+            # Fill lands on broker net without average_price in position row to verify saved bid fallback
+            kite.net_positions.append({"exchange": "MCX", "tradingsymbol": "GOLDM26DEC128000PE", "product": "NRML", "quantity": -2})
+        return order_id
+
+    kite.place_order = deferred_short_place  # type: ignore[method-assign]
+    kite.cancel_order = deferred_cancel  # type: ignore[method-assign]
+
+    cfg = McxSpreadConfig(symbol="GOLDM", lots=2, mode="LIVE", product="NRML", state_file=str(state_path))
+    desk = McxGoldmSpreadDesk(
+        kite=kite,
+        order_manager=OrderManager("LIVE", kite=kite, product="NRML"),
+        config=cfg,
+        notifier=AlertStub(),
+        ledger_path=ledger_path,
+    )
+
+    # Poll 1: short unconfirmed resting OPEN -> keeps UNCONFIRMED_ENTRY_SHORT and long hedge
+    r1 = desk.step(now_ist=datetime(2026, 12, 21, 18, 5))
+    assert r1["action"] == "ENTRY_FAILED"
+    assert desk.state.unresolved_order_id == "UNCONFIRMED_ENTRY_SHORT"
+    assert desk.state.long_filled_qty == 2
+
+    # Poll 2: short resolves -> promoted to OPEN with saved short_bid (2988.5 -> credit 1334.5) and entry alert
+    allow_short_resolve["ok"] = True
+    r2 = desk.step(now_ist=datetime(2026, 12, 21, 18, 6))
+    assert r2["action"] == "HOLD"
+    assert desk.state.status == "OPEN"
+    assert desk.state.entry_credit == 1334.5
+    assert any("GOLDM" in m and "ENTRY" in m.upper() for m in sent)
+
+
+def test_desk_live_deferred_unconfirmed_exit_long_records_pnl_instead_of_reconciled_flat(tmp_path: Path) -> None:
+    from strategy.state_store import JsonStateStore
+
+    state_path = tmp_path / "mcx_deferred_exit_long.json"
+    ledger_path = tmp_path / "mcx_deferred_exit_ledger.csv"
+    JsonStateStore(state_path, enable_fallback=False).save(
+        {
+            "status": "EXITING_LONG",
+            "mode": "LIVE",
+            "symbol": "GOLDM",
+            "direction": "BULL",
+            "opt_type": "PE",
+            "opt_expiry": "2026-12-29",
+            "fut_symbol": "MCX:GOLDM27JANFUT",
+            "short_tsym": "MCX:GOLDM26DEC128000PE",
+            "long_tsym": "MCX:GOLDM26DEC124000PE",
+            "lots": 2,
+            "long_filled_qty": 2,
+            "short_filled_qty": 0,
+            "long_entry_price": 1654.0,
+            "short_entry_price": 2988.5,
+            "short_exit_filled_qty": 2,
+            "short_exit_price": 660.0,
+            "entry_credit": 1334.5,
+            "pending_exit_reason": "TP_50",
+            "unresolved_order_id": "UNCONFIRMED_EXIT_LONG",
+            "unresolved_order_side": "EXIT_LONG",
+            "last_exit_long_ref": 260.0,
+        }
+    )
+    # Broker shows (0, 0) because unconfirmed EXIT_LONG actually filled on exchange
+    kite = _LiveDeskKite(
+        initial_positions=[
+            {"exchange": "MCX", "tradingsymbol": "GOLDM26DEC128000PE", "product": "NRML", "quantity": 0},
+            {"exchange": "MCX", "tradingsymbol": "GOLDM26DEC124000PE", "product": "NRML", "quantity": 0},
+        ]
+    )
+    desk = McxGoldmSpreadDesk(
+        kite=kite,
+        order_manager=OrderManager("LIVE", kite=kite, product="NRML"),
+        config=McxSpreadConfig(symbol="GOLDM", lots=2, mode="LIVE", product="NRML", state_file=str(state_path)),
+        ledger_path=ledger_path,
+    )
+    res = desk.step(now_ist=datetime(2026, 12, 24, 14, 15))
+    assert res["action"] == "EXITED"
+    assert res["reason"] == "TP_50"
+    assert res["net_pnl"] > 0
+    assert desk.state.status == "IDLE"
+    assert len(desk.state.closed_trades) == 1
+    assert ledger_path.exists()
+
+
+def test_desk_live_token_refresh_during_enter_spread_does_not_double_orders(tmp_path: Path) -> None:
+    for fail_target in ("DLIVE_1", "DLIVE_2"):
+        kite = _LiveDeskKite()
+        orig_history = kite.order_history
+        token_armed = {"once": True}
+
+        def history_with_token_expiry(order_id: str, target: str = fail_target, orig: Any = orig_history, flag: Dict[str, bool] = token_armed) -> List[Dict[str, Any]]:
+            if order_id == target and flag["once"]:
+                flag["once"] = False
+                raise TokenException("token expired mid-entry")
+            return list(orig(order_id))
+
+        kite.order_history = history_with_token_expiry  # type: ignore[method-assign]
+        cfg = McxSpreadConfig(
+            symbol="GOLDM",
+            lots=2,
+            mode="LIVE",
+            product="NRML",
+            state_file=str(tmp_path / f"state_{fail_target}.json"),
+        )
+        desk = McxGoldmSpreadDesk(
+            kite=kite,
+            order_manager=OrderManager("LIVE", kite=kite, product="NRML"),
+            config=cfg,
+            session_refresher=lambda k, force_login=False: k,
+            ledger_path=tmp_path / f"ledger_{fail_target}.csv",
+        )
+        res = desk.step(now_ist=datetime(2026, 12, 21, 18, 5))
+        assert res["action"] == "ENTERED"
+        assert desk.state.status == "OPEN"
+        assert desk.state.long_filled_qty == 2
+        assert desk.state.short_filled_qty == 2
+        assert [(o["tradingsymbol"], o["transaction_type"], o["quantity"]) for o in kite.placed_orders] == [
+            ("GOLDM26DEC124000PE", "BUY", 2),
+            ("GOLDM26DEC128000PE", "SELL", 2),
+        ]
+        assert {r["tradingsymbol"]: r["quantity"] for r in kite.net_positions} == {
+            "GOLDM26DEC124000PE": 2,
+            "GOLDM26DEC128000PE": -2,
+        }

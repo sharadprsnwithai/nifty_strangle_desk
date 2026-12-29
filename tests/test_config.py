@@ -1,7 +1,6 @@
-import os
 from pathlib import Path
 import pytest
-from config import load_config, KiteConfig
+from config import load_config
 
 def test_load_config_missing_env(monkeypatch):
     monkeypatch.delenv("KITE_API_KEY", raising=False)
@@ -9,7 +8,7 @@ def test_load_config_missing_env(monkeypatch):
     monkeypatch.delenv("KITE_USER_ID", raising=False)
     monkeypatch.delenv("KITE_PASSWORD", raising=False)
     monkeypatch.delenv("KITE_TOTP_KEY", raising=False)
-    
+
     with pytest.raises(ValueError) as exc:
         load_config(env_path=Path("non_existent.env"))
     assert "Missing required Kite credentials" in str(exc.value)

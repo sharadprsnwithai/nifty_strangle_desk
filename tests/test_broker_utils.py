@@ -299,3 +299,14 @@ def test_orb_enter_position_excludes_nifty_180_buyer_symbol(tmp_path):
     )
     assert entered is True
     assert desk.state["symbol"] == "NFO:NIFTY25000PE"
+
+
+def test_matches_position_row_case_normalized_and_empty_symbol_guard():
+    from strategy.broker_utils import compute_net_position_from_rows
+
+    rows = [
+        {"tradingsymbol": "NIFTY26DEC24000CE", "product": "MIS", "quantity": -650, "average_price": 175.0},
+        {"tradingsymbol": "", "product": "MIS", "quantity": -130, "average_price": 50.0},
+    ]
+    assert compute_net_position_from_rows(rows, "nfo:nifty26dec24000ce", side="SHORT", product="MIS") == (650, 175.0)
+    assert compute_net_position_from_rows(rows, "", side="SHORT", product="MIS") == (0, 0.0)
