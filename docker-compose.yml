@@ -55,8 +55,8 @@ services:
       - ./logs:/app/logs
       - ./.env:/app/.env
     entrypoint: ["python", "scripts/run_orb_option_seller_desk.py"]
-    # Live Production (10 Lots, 09:20-09:30 Range Break + Single Reversal, TWAP/EMA/ADX/MTF-RSI, 5s candle buffer, no daily max-loss cap, Rs 21,000 daily profit target, 0-DTE 60%/+100% trough-trail SL, 15:10 square-off):
-    command: ["--live", "--lots", "10", "--poll", "5", "--candle-buffer", "5", "--entry-cutoff", "15:00", "--exit-time", "15:10", "--min-adx", "20", "--profit-target", "21000"]
+    # Live Production (10 Lots, 09:20-09:30 Range Break + Single Reversal, TWAP/EMA/ADX/MTF-RSI, 5s candle buffer, no daily max-loss cap, MTM Step-Lock 12k/24k/36k armed at 24k, 0-DTE 60%/+100% trough-trail SL, 15:10 square-off):
+    command: ["--live", "--lots", "10", "--poll", "5", "--candle-buffer", "5", "--entry-cutoff", "15:00", "--exit-time", "15:10", "--min-adx", "20", "--profit-target", "0"]
 
   mcx-goldm-spread-desk:
     build:
@@ -112,4 +112,4 @@ services:
       - ./.env:/app/.env
     entrypoint: ["python", "scripts/run_nifty_180_buyer_desk.py"]
     # Paper Staging (U3b Upgrade: 10 Lots MIS, 09:25 <= 180 -> 09:30-09:35 > 180 & <= 205 w/ Spot Open Align, SL -20 + BE(+1 at +15), TP +40, 15m rolling hold capped 09:50, skip 0-DTE):
-    command: ["--paper", "--product", "MIS", "--lots", "10", "--entry-threshold", "180.0", "--max-entry-price", "205.0", "--sl-points", "20.0", "--tp-points", "40.0", "--watch-time", "09:25", "--entry-time", "09:30", "--entry-grace-seconds", "300", "--exit-time", "09:50", "--hold-minutes", "15", "--require-open-dir", "--be-trigger-points", "15.0", "--be-offset-points", "1.0", "--skip-dte0", "--poll", "5", "--state-file", "/app/data/nifty_180_buyer_paper_state.json"]
+    command: ["--live", "--product", "MIS", "--lots", "10", "--entry-threshold", "180.0", "--max-entry-price", "205.0", "--sl-points", "20.0", "--tp-points", "40.0", "--watch-time", "09:25", "--entry-time", "09:30", "--entry-grace-seconds", "300", "--exit-time", "09:50", "--hold-minutes", "15", "--require-open-dir", "--be-trigger-points", "15.0", "--be-offset-points", "1.0", "--skip-dte0", "--poll", "5", "--state-file", "/app/data/nifty_180_buyer_paper_state.json"]

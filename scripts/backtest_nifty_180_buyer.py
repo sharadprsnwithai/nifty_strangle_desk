@@ -5,12 +5,15 @@ import argparse
 import contextlib
 from dataclasses import dataclass
 from datetime import date
+import math
 from pathlib import Path
 import sys
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 from tabulate import tabulate
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -87,6 +90,10 @@ class TradeRecord:
     gross_pnl: float
     total_costs: float
     net_pnl: float
+    brokerage: float = 0.0
+    stt: float = 0.0
+    other_taxes: float = 0.0
+    slippage: float = 0.0
 
     @property
     def hold_mins(self) -> int:
@@ -109,6 +116,7 @@ class OptionChain1m:
     opt_high: np.ndarray
     opt_low: np.ndarray
     opt_close: np.ndarray
+    lot_size_by_day: Optional[Tuple[int, ...]] = None
 
 
 @dataclass(frozen=True)
@@ -181,6 +189,9 @@ def _detect_expiry_days(
 
 def build_option_chain_1m(raw_df: pd.DataFrame, min_day_bars: int = MIN_FULL_DAY_BARS) -> OptionChain1m:
     """Normalize and index a 1-minute option-chain DataFrame without lookahead."""
+    if {"timestamp", "expiry", "strike_price", "ltp", "underlying_spot_price"}.issubset(raw_df.columns):
+        return _build_ltp_option_chain_1m(raw_df, min_day_bars=min_day_bars)
+
     df = raw_df.drop_duplicates(subset=["ist", "option_type", "strike"], keep="last").copy()
     df["trade_date"] = pd.to_datetime(df["ist"]).dt.date
     df["min_of_day"] = (
@@ -235,8 +246,133 @@ def build_option_chain_1m(raw_df: pd.DataFrame, min_day_bars: int = MIN_FULL_DAY
     )
 
 
-def load_1m_option_chain(parquet_path: Path) -> OptionChain1m:
-    """Load and pre-index ``nifty50_2025.parquet``."""
+def _infer_contract_lot_size(volumes: Sequence[int], exp_date: date) -> int:
+    """Infer NSE NIFTY lot size from contract volume GCD, falling back to NSE schedule."""
+    pos_vols = [int(v) for v in volumes if v and int(v) > 0]
+    if pos_vols:
+        g = math.gcd(*pos_vols)
+        if g in (25, 50, 65, 75):
+            return g
+    if exp_date >= date(2026, 1, 1):
+        return 65
+    if exp_date >= date(2025, 1, 1) and exp_date != date(2025, 1, 30):
+        return 75
+    return 25
+
+
+def _build_ltp_option_chain_1m(
+    raw_df: pd.DataFrame,
+    min_day_bars: int = 35,
+    strike_step: float = DEFAULT_180_SPECS.strike_step,
+) -> OptionChain1m:
+    """Normalize and index a 1-minute LTP snapshot DataFrame (final_merged_output schema)."""
+    empty_f = np.empty(0, dtype=np.float32)
+    if raw_df.empty:
+        return OptionChain1m((), np.empty(0, dtype=bool), (), np.empty(0, dtype=np.int64), empty_f, empty_f, empty_f, empty_f, ())
+
+    df = raw_df.copy()
+    ts = pd.to_datetime(df["timestamp"])
+    exp_ts = pd.to_datetime(df["expiry"])
+    df["trade_date"] = ts.dt.date
+    df["exp_date"] = exp_ts.dt.date
+    df["min_of_day"] = (ts.dt.hour * 60 + ts.dt.minute) - MARKET_OPEN_MINUTE
+    df = df[
+        (df["min_of_day"] >= 0)
+        & (df["min_of_day"] < SESSION_MINUTES)
+        & (df["exp_date"] >= df["trade_date"])
+    ].copy()
+    if df.empty:
+        return OptionChain1m((), np.empty(0, dtype=bool), (), np.empty(0, dtype=np.int64), empty_f, empty_f, empty_f, empty_f, ())
+
+    nearest_exp = df.groupby("trade_date")["exp_date"].min()
+    df = df.merge(nearest_exp.rename("nearest_exp"), on="trade_date", how="inner")
+    df = df[df["exp_date"] == df["nearest_exp"]].copy()
+    df = df.drop_duplicates(subset=["trade_date", "min_of_day", "option_type", "strike_price"], keep="last").copy()
+
+    day_bar_counts = df.groupby("trade_date")["min_of_day"].nunique()
+    valid_days = tuple(sorted(day_bar_counts[day_bar_counts >= min_day_bars].index.tolist()))
+    if not valid_days:
+        return OptionChain1m((), np.empty(0, dtype=bool), (), np.empty(0, dtype=np.int64), empty_f, empty_f, empty_f, empty_f, ())
+
+    valid_set = set(valid_days)
+    df = df[df["trade_date"].isin(valid_set)].copy()
+    day_to_idx = {d: i for i, d in enumerate(valid_days)}
+    df["day_idx"] = df["trade_date"].map(day_to_idx).astype(np.int32)
+    opt_upper = df["option_type"].astype(str).str.upper()
+    df["is_put"] = opt_upper.isin(("PE", "PUT")).astype(np.int8)
+    df["strike_i"] = np.round(df["strike_price"]).astype(np.int32)
+
+    is_expiry = np.array([nearest_exp[d] == d for d in valid_days], dtype=bool)
+    exp_lot_sizes: Dict[date, int] = {}
+    if "volume" in df.columns:
+        for exp_d, grp in df.groupby("exp_date"):
+            exp_lot_sizes[exp_d] = _infer_contract_lot_size(grp["volume"].tolist(), exp_d)
+    lot_size_by_day = tuple(
+        exp_lot_sizes.get(nearest_exp[d], _infer_contract_lot_size((), nearest_exp[d]))
+        for d in valid_days
+    )
+
+    keys = (
+        (df["is_put"].to_numpy(dtype=np.int64) << 48)
+        | (df["strike_i"].to_numpy(dtype=np.int64) << 24)
+        | (df["day_idx"].to_numpy(dtype=np.int64) << 10)
+        | df["min_of_day"].to_numpy(dtype=np.int64)
+    )
+    order = np.argsort(keys)
+    ltp_arr = df["ltp"].to_numpy(dtype=np.float32)[order]
+
+    spot_panel = (
+        df.dropna(subset=["underlying_spot_price"])
+        .drop_duplicates(subset=["day_idx", "min_of_day"])
+        [["day_idx", "trade_date", "min_of_day", "underlying_spot_price"]]
+        .rename(columns={"underlying_spot_price": "spot"})
+        .copy()
+    )
+    spot_panel["atm_strike"] = (np.round(spot_panel["spot"] / strike_step) * strike_step).astype(np.int32)
+    spot_panel["is_expiry"] = spot_panel["day_idx"].map(lambda idx: bool(is_expiry[int(idx)]))
+    panels = tuple(
+        g.sort_values("min_of_day").reset_index(drop=True)
+        for _, g in spot_panel.groupby("day_idx", sort=True)
+    )
+    return OptionChain1m(
+        valid_days=valid_days,
+        is_expiry_by_day=is_expiry,
+        day_panels=panels,
+        keys_sorted=keys[order],
+        opt_open=ltp_arr,
+        opt_high=ltp_arr,
+        opt_low=ltp_arr,
+        opt_close=ltp_arr,
+        lot_size_by_day=lot_size_by_day,
+    )
+
+
+def load_1m_option_chain(
+    parquet_path: Path,
+    morning_only: bool = True,
+) -> OptionChain1m:
+    """Load and pre-index either OHLC (nifty50_2025) or LTP (final_merged_output) parquet."""
+    pf = pq.ParquetFile(parquet_path)
+    names = set(pf.schema_arrow.names)
+    if {"timestamp", "expiry", "strike_price", "ltp", "underlying_spot_price"}.issubset(names):
+        cols = ["timestamp", "expiry", "strike_price", "option_type", "ltp", "underlying_spot_price"]
+        if "volume" in names:
+            cols.append("volume")
+        parts: List[pd.DataFrame] = []
+        for rg_idx in range(pf.num_row_groups):
+            tbl = pf.read_row_group(rg_idx, columns=cols)
+            if morning_only:
+                ts = tbl["timestamp"]
+                mask = pc.and_(
+                    pc.equal(pc.hour(ts), 9),
+                    pc.and_(pc.greater_equal(pc.minute(ts), 15), pc.less_equal(pc.minute(ts), 59)),
+                )
+                tbl = tbl.filter(mask)
+            if len(tbl) > 0:
+                parts.append(tbl.to_pandas())
+        raw_df = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=cols)
+        return _build_ltp_option_chain_1m(raw_df, min_day_bars=35)
+
     cols = ["ist", "strike_offset", "option_type", "strike", "spot", "open", "high", "low", "close"]
     return build_option_chain_1m(pd.read_parquet(parquet_path, columns=cols))
 
@@ -318,6 +454,13 @@ def simulate_long_option_trade(
         else entry_spot
     )
     cost = calculate_long_option_costs(entry_px, exit_px, quantity, slippage_per_share)
+    other_taxes = round(
+        float(cost["exchange_turnover_fee"])
+        + float(cost["sebi_fee"])
+        + float(cost["stamp_duty"])
+        + float(cost["gst"]),
+        2,
+    )
     return TradeRecord(
         strategy=strategy,
         trade_date=trade_date,
@@ -335,6 +478,10 @@ def simulate_long_option_trade(
         gross_pnl=float(cost["gross_pnl"]),
         total_costs=float(cost["total_costs"]),
         net_pnl=float(cost["net_pnl"]),
+        brokerage=float(cost["brokerage"]),
+        stt=float(cost["stt"]),
+        other_taxes=other_taxes,
+        slippage=float(cost["total_slippage"]),
     )
 
 
@@ -355,6 +502,7 @@ def run_nifty_180_1m(
     be_offset_points: Optional[float] = None,
     hold_mins: Optional[int] = None,
     max_exit_min: Optional[int] = None,
+    auto_lot_size: bool = False,
 ) -> List[TradeRecord]:
     """Mirror ``DESK5_NIFTY_180_BUYER`` U3b (09:25 watch, 09:30-09:35 open-aligned breakout, BE+15, 15m hold)."""
     eff_skip = cfg.skip_dte0 if skip_dte0 is None else skip_dte0
@@ -424,6 +572,11 @@ def run_nifty_180_1m(
             continue
 
         _, _, win_type, win_strike, win_spot, win_em = chosen
+        day_lot_size = (
+            chain.lot_size_by_day[day_idx]
+            if (auto_lot_size and chain.lot_size_by_day is not None and day_idx < len(chain.lot_size_by_day))
+            else cfg.lot_size
+        )
         trade = simulate_long_option_trade(
             chain=chain,
             strategy=label,
@@ -435,7 +588,7 @@ def run_nifty_180_1m(
             entry_min=win_em,
             entry_spot=win_spot,
             spot_by_min=spot_arr,
-            quantity=cfg.quantity,
+            quantity=cfg.lots * day_lot_size,
             hold_mins=eff_hold,
             sl_points=DEFAULT_180_SPECS.sl_points,
             tp_points=DEFAULT_180_SPECS.tp_points,
@@ -552,10 +705,73 @@ def _format_monthly_table(series_map: Dict[str, Sequence[TradeRecord]]) -> str:
     return tabulate(rows, headers=["Month", *series_map.keys()], tablefmt="github")
 
 
+def _format_monthly_detail_table(trades: Sequence[TradeRecord]) -> str:
+    """Format month-by-month PnL with explicit brokerage, STT, taxes, and slippage columns."""
+    months = sorted({(t.trade_date.year, t.trade_date.month) for t in trades})
+    if not months:
+        return ""
+    rows: List[List[object]] = []
+    for yr, mo in months:
+        sub = [t for t in trades if (t.trade_date.year, t.trade_date.month) == (yr, mo)]
+        wins = sum(1 for t in sub if t.net_pnl > 0.0)
+        win_pct = (wins / len(sub) * 100.0) if sub else 0.0
+        gross = sum(t.gross_pnl for t in sub)
+        brok = sum(t.brokerage for t in sub)
+        stt = sum(t.stt for t in sub)
+        other = sum(t.other_taxes for t in sub)
+        slip = sum(t.slippage for t in sub)
+        costs = sum(t.total_costs for t in sub)
+        net = sum(t.net_pnl for t in sub)
+        rows.append(
+            [
+                f"{yr}-{mo:02d}",
+                len(sub),
+                f"{win_pct:.1f}%",
+                f"₹{gross:+,.0f}",
+                f"₹{brok:,.0f}",
+                f"₹{stt:,.0f}",
+                f"₹{other:,.0f}",
+                f"₹{slip:,.0f}",
+                f"₹{costs:,.0f}",
+                f"₹{net:+,.0f}",
+            ]
+        )
+    total_wins = sum(1 for t in trades if t.net_pnl > 0.0)
+    total_win_pct = (total_wins / len(trades) * 100.0) if trades else 0.0
+    rows.append(
+        [
+            "TOTAL",
+            len(trades),
+            f"{total_win_pct:.1f}%",
+            f"₹{sum(t.gross_pnl for t in trades):+,.0f}",
+            f"₹{sum(t.brokerage for t in trades):,.0f}",
+            f"₹{sum(t.stt for t in trades):,.0f}",
+            f"₹{sum(t.other_taxes for t in trades):,.0f}",
+            f"₹{sum(t.slippage for t in trades):,.0f}",
+            f"₹{sum(t.total_costs for t in trades):,.0f}",
+            f"₹{sum(t.net_pnl for t in trades):+,.0f}",
+        ]
+    )
+    headers = [
+        "Month",
+        "Trades",
+        "Win%",
+        "Gross P&L",
+        "Brokerage",
+        "STT",
+        "Other Taxes",
+        "Slippage",
+        "Total Costs",
+        "Final Net P&L",
+    ]
+    return tabulate(rows, headers=headers, tablefmt="github")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Backtest DESK5_NIFTY_180_BUYER on 1-minute option data")
     parser.add_argument("--parquet", type=Path, default=DEFAULT_PARQUET_1M, help="1-min NIFTY options parquet")
     parser.add_argument("--lot-size", type=int, default=NIFTY_2025_LOT_SIZE, help="NIFTY lot size (75 for 2025, 65 for 2026)")
+    parser.add_argument("--auto-lot-size", action="store_true", help="Use actual per-expiry NSE lot size when available in data")
     parser.add_argument("--lots", type=int, default=1, help="Lots traded")
     parser.add_argument("--slippage", type=float, default=0.25, help="Slippage Rs/share per leg")
     parser.add_argument("--skip-dte0", action="store_true", help="Filter default run to non-expiry days")
@@ -583,8 +799,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not all_dates:
         print(f"No valid full sessions found in {args.parquet}")
         return 1
+    lot_desc = "AUTO (per-expiry)" if (args.auto_lot_size and chain.lot_size_by_day) else f"{cfg.lot_size}"
     print(f"Loaded {len(all_dates)} full sessions ({all_dates[0]} -> {all_dates[-1]}), expiry days={int(chain.is_expiry_by_day.sum())}")
-    print(f"Config: lots={cfg.lots} x {cfg.lot_size} = {cfg.quantity} qty, slip=₹{cfg.slippage_per_share:.2f}/sh/side")
+    print(f"Config: lots={cfg.lots} x {lot_desc}, slip=₹{cfg.slippage_per_share:.2f}/sh/side")
 
     u3b_end = cfg.entry_end_min if not args.legacy_180 else 19
     u3b_max = cfg.exit_max_min if not args.legacy_180 else 34
@@ -599,6 +816,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             chain, cfg, label="NIFTY_180_U3b", skip_dte0=skip_exp,
             entry_end_min=u3b_end, max_exit_min=u3b_max, require_open_dir=u3b_open_dir,
             be_trigger_points=u3b_be_trig, be_offset_points=u3b_be_off,
+            auto_lot_size=args.auto_lot_size,
         )
         legacy = run_nifty_180_1m(
             chain, cfg, label="NIFTY_180_Legacy", skip_dte0=skip_exp,
@@ -607,13 +825,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             require_open_dir=cfg.require_open_dir if args.legacy_180 else False,
             be_trigger_points=cfg.be_trigger_pts if args.legacy_180 else 0.0,
             be_offset_points=cfg.be_offset_pts if args.legacy_180 else 0.0,
+            auto_lot_size=args.auto_lot_size,
         )
-        print(f"\n## 2025 Real 1-Min NIFTY Options — {mode_label}")
+        print(f"\n## Real 1-Min NIFTY Options ({args.parquet.name}) — {mode_label}")
         print(_format_summary_table([summarize_trades("DESK5_NIFTY_180_U3b", u3b, all_dates), summarize_trades("DESK5_NIFTY_180_Legacy", legacy, all_dates)]))
         print(f"\n### Monthly Net P&L ({mode_label})")
         print(_format_monthly_table({"U3b": u3b, "Legacy": legacy}))
+        selected = legacy if args.legacy_180 else u3b
+        print(f"\n### Monthly Cost & P&L Breakdown ({selected[0].strategy if selected else 'DESK5_NIFTY_180_U3b'} — {mode_label})")
+        print(_format_monthly_detail_table(selected))
         if args.out_csv is not None and skip_exp == cfg.skip_dte0:
-            selected = legacy if args.legacy_180 else u3b
             args.out_csv.parent.mkdir(parents=True, exist_ok=True)
             cols = [f.name for f in TradeRecord.__dataclass_fields__.values()]
             pd.DataFrame([t.__dict__ for t in selected], columns=cols).to_csv(args.out_csv, index=False)

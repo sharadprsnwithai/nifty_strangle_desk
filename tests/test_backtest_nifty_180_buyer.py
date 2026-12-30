@@ -216,3 +216,61 @@ def test_simulate_long_option_trade_zero_hold_mins_uses_fixed_cap() -> None:
     assert trade.exit_reason == "TIME_EXIT"
     assert trade.exit_min == 29
     assert trade.exit_price == pytest.approx(196.0)
+
+
+def test_ltp_schema_loader_auto_lot_size_and_cost_breakdown(tmp_path: Path) -> None:
+    from scripts.backtest_nifty_180_buyer import _format_monthly_detail_table, load_1m_option_chain
+
+    rows: List[Dict[str, object]] = []
+    # Day 1: 2025-01-01 (non-expiry, lot size 75 via volume GCD, nearest expiry 2025-01-02)
+    # Day 2: 2025-01-02 (0-DTE expiry, skipped when skip_dte0=True)
+    for d, exp_d, vol in ((date(2025, 1, 1), date(2025, 1, 2), 750), (date(2025, 1, 2), date(2025, 1, 2), 750)):
+        for m in range(36):
+            ts = datetime(d.year, d.month, d.day, 9, 15) + timedelta(minutes=m)
+            sp = 24000.0 if m == 0 else 24025.0
+            for opt_type, strike in (("CE", 24000.0), ("PE", 24000.0)):
+                ltp = 175.0
+                if d == date(2025, 1, 1) and opt_type == "CE":
+                    if m == 10:
+                        ltp = 178.0
+                    elif m == 15:
+                        ltp = 186.0
+                    elif m >= 16:
+                        ltp = 228.0
+                # Include one NaN spot row on a non-entry minute to verify resilience
+                row_spot = float("nan") if (d == date(2025, 1, 1) and m == 25 and opt_type == "PE") else sp
+                rows.append(
+                    {
+                        "timestamp": ts,
+                        "expiry": datetime(exp_d.year, exp_d.month, exp_d.day, 15, 30),
+                        "strike_price": strike,
+                        "option_type": opt_type,
+                        "ltp": ltp,
+                        "underlying_spot_price": row_spot,
+                        "volume": vol,
+                    }
+                )
+    pq_path = tmp_path / "fmo_sample.parquet"
+    pd.DataFrame(rows).to_parquet(pq_path)
+
+    chain = load_1m_option_chain(pq_path)
+    assert chain.valid_days == (date(2025, 1, 1), date(2025, 1, 2))
+    assert list(chain.is_expiry_by_day) == [False, True]
+    assert chain.lot_size_by_day == (75, 75)
+
+    cfg = BacktestConfig(lot_size=65, lots=2, slippage_per_share=0.25, skip_dte0=True)
+    trades = run_nifty_180_1m(chain, cfg, auto_lot_size=True)
+    assert len(trades) == 1
+    tr = trades[0]
+    assert tr.quantity == 150
+    assert tr.exit_reason == "TP_HIT"
+    assert tr.brokerage == pytest.approx(40.0)
+    assert tr.stt > 0.0
+    assert tr.other_taxes > 0.0
+    assert tr.slippage == pytest.approx(0.25 * 2.0 * 150)
+    assert tr.total_costs == pytest.approx(tr.brokerage + tr.stt + tr.other_taxes + tr.slippage, abs=0.02)
+    assert tr.net_pnl == pytest.approx(tr.gross_pnl - tr.total_costs, abs=0.02)
+    detail = _format_monthly_detail_table(trades)
+    assert "2025-01" in detail
+    assert "TOTAL" in detail
+
