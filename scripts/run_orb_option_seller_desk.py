@@ -6,7 +6,7 @@ import contextlib
 import logging
 import os
 import sys
-from datetime import datetime, time
+from datetime import time
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -16,14 +16,16 @@ if str(ROOT_DIR) not in sys.path:
 
 from config import load_config
 from kite import get_kite_client
+from kite.client import ensure_kite_session
 from notifications.telegram import TelegramNotifier
 from strategy.logger import setup_logging
-from strategy.orb_option_seller_desk import OrbOptionSellerDesk
+from strategy.orb_option_seller_desk import OrbOptionSellerDesk, _now_ist_naive
 from strategy.order_manager import OrderManager
 from strategy.specs import (
     DEFAULT_ORB_DTE0_TRAIL_ARM_DECAY_PCT,
     DEFAULT_ORB_DTE0_TRAIL_BOUNCE_PCT,
     DEFAULT_ORB_EXIT_TIME_STR,
+    DEFAULT_ORB_MTM_STEP_LOCK_ENABLED,
     DEFAULT_ORB_PROFIT_TARGET_RS,
 )
 
@@ -56,7 +58,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--profit-target",
         type=float,
         default=DEFAULT_ORB_PROFIT_TARGET_RS,
-        help=f"Daily profit target in Rs to book full profit (0 = disabled, default: {int(DEFAULT_ORB_PROFIT_TARGET_RS)})",
+        help=f"Optional hard daily profit target in Rs (0 = disabled, default: {int(DEFAULT_ORB_PROFIT_TARGET_RS)})",
+    )
+    parser.add_argument(
+        "--mtm-step-lock",
+        dest="mtm_step_lock",
+        action="store_true",
+        default=DEFAULT_ORB_MTM_STEP_LOCK_ENABLED,
+        help="Enable per-lot scaled MTM Step-Lock profit trailing (default: enabled)",
+    )
+    parser.add_argument(
+        "--no-mtm-step-lock",
+        dest="mtm_step_lock",
+        action="store_false",
+        help="Disable MTM Step-Lock profit trailing",
     )
     parser.add_argument("--entry-cutoff", type=str, default="15:00", help="Latest entry/reversal time IST HH:MM (default: 15:00)")
     parser.add_argument(
@@ -145,6 +160,7 @@ def main(args: Optional[Sequence[str]] = None) -> int:
         order_manager=om,
         state_file=orb_state_path,
         notifier=notifier,
+        session_refresher=ensure_kite_session if mode == "LIVE" else None,
     )
 
     step_kwargs = dict(
@@ -163,23 +179,25 @@ def main(args: Optional[Sequence[str]] = None) -> int:
         skip_event_days=parsed.skip_event_days,
         dte0_trail_arm_decay_pct=parsed.dte0_trail_arm_decay,
         dte0_trail_bounce_pct=parsed.dte0_trail_bounce,
+        mtm_step_lock_enabled=parsed.mtm_step_lock,
     )
 
     logger.info(
-        "ORB desk config: mode=%s lots=%d entry_cutoff=%s exit_time=%s max_loss=Rs %.0f profit_target=Rs %.0f dte0_trail=%.0f%%/%.0f%%",
+        "ORB desk config: mode=%s lots=%d entry_cutoff=%s exit_time=%s max_loss=Rs %.0f profit_target=Rs %.0f step_lock=%s dte0_trail=%.0f%%/%.0f%%",
         mode,
         parsed.lots,
         parsed.entry_cutoff,
         parsed.exit_time,
         parsed.max_loss,
         parsed.profit_target,
+        parsed.mtm_step_lock,
         parsed.dte0_trail_arm_decay * 100.0,
         parsed.dte0_trail_bounce * 100.0,
     )
 
     if parsed.once:
         instruments = kite.instruments("NFO")
-        status = desk.step(kite, instruments, now_dt=datetime.now(), **step_kwargs)
+        status = desk.step(kite, instruments, now_dt=_now_ist_naive(), **step_kwargs)
         logger.info("Single step complete. Status: %s", status)
         return 0
 

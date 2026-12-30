@@ -43,7 +43,7 @@ def compute_mtf_rsi(df_5m: pd.DataFrame, now_dt: Optional[datetime] = None) -> p
     if df.empty:
         return df
 
-    df = df.sort_values("dt").reset_index(drop=True)
+    df = df.sort_values("dt").drop_duplicates(subset=["dt"], keep="last").reset_index(drop=True)
     df["rsi5"] = compute_rsi14(df["close"], 14)
 
     df_idx = df.set_index("dt")

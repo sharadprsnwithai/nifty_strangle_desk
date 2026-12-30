@@ -45,6 +45,8 @@ from strategy.specs import (
     DEFAULT_EXIT_MIN_BUFFER_RS,
     DEFAULT_ORB_DTE0_TRAIL_ARM_DECAY_PCT,
     DEFAULT_ORB_DTE0_TRAIL_BOUNCE_PCT,
+    DEFAULT_ORB_MTM_STEP_LOCK_ENABLED,
+    DEFAULT_ORB_MTM_STEP_LOCK_PER_LOT,
     DEFAULT_ORB_PROFIT_TARGET_RS,
     DEFAULT_RECONCILE_INTERVAL_SEC,
 )
@@ -53,6 +55,7 @@ from strategy.state_store import JsonStateStore
 logger = logging.getLogger("strategy.orb_option_seller")
 
 DEFAULT_LOT_SIZE = 65
+MAX_REVERSAL_LTP_RETRIES = 12
 _IST = ZoneInfo("Asia/Kolkata")
 _LAST_THURSDAY_EXPIRY = date(2025, 8, 28)
 
@@ -79,6 +82,7 @@ _KNOWN_STATE_KEYS = frozenset({
     "range_low",
     "exit_pending_reason",
     "reversal_pending",
+    "reversal_retries",
     "last_adx14",
     "last_rsi5",
     "last_rsi15",
@@ -96,10 +100,15 @@ _KNOWN_STATE_KEYS = frozenset({
     "exit_price",
     "exit_time",
     "exit_reason",
+    "exit_filled_qty",
+    "exit_unconfirmed",
     "realized_pnl",
     "peak_premium",
     "trough_premium",
     "trail_armed",
+    "peak_mtm",
+    "profit_lock_floor",
+    "profit_step_armed",
     "sample_time",
     "sample_quote",
 })
@@ -143,6 +152,41 @@ def update_and_check_dte0_trail(
     return updated_trough, armed, triggered
 
 
+def update_and_check_mtm_step_lock(
+    *,
+    total_pnl: float,
+    peak_mtm: Optional[float],
+    lock_floor: Optional[float],
+    step_armed: bool,
+    lots: int,
+    steps_per_lot: Tuple[Tuple[float, float], ...] = DEFAULT_ORB_MTM_STEP_LOCK_PER_LOT,
+    enabled: bool = True,
+    peak_candidate: Optional[float] = None,
+) -> Tuple[float, Optional[float], bool, bool]:
+    """Update peak daily MTM and evaluate the per-lot scaled MTM Step-Lock floor."""
+    base_peak = float(peak_mtm) if peak_mtm is not None else total_pnl
+    best_seen = total_pnl if peak_candidate is None else max(total_pnl, float(peak_candidate))
+    updated_peak = max(base_peak, best_seen)
+
+    if not enabled or not steps_per_lot:
+        return updated_peak, lock_floor, step_armed, False
+
+    scale = float(max(1, lots))
+    candidate_floor: Optional[float] = None
+    for trig_per_lot, floor_per_lot in steps_per_lot:
+        if updated_peak >= trig_per_lot * scale:
+            step_floor = floor_per_lot * scale
+            candidate_floor = step_floor if candidate_floor is None else max(candidate_floor, step_floor)
+
+    armed = step_armed or (candidate_floor is not None)
+    updated_floor = lock_floor
+    if candidate_floor is not None:
+        updated_floor = candidate_floor if lock_floor is None else max(float(lock_floor), candidate_floor)
+
+    triggered = armed and (updated_floor is not None) and (total_pnl <= updated_floor)
+    return updated_peak, updated_floor, armed, triggered
+
+
 @dataclass
 class OrbSellerState:
     """Lossless typed state for the 09:20-09:30 Range-Break + Reversal desk."""
@@ -155,6 +199,7 @@ class OrbSellerState:
     range_low: Optional[float] = None
     exit_pending_reason: Optional[str] = None
     reversal_pending: bool = False
+    reversal_retries: int = 0
     last_adx14: float = 0.0
     last_rsi5: float = 50.0
     last_rsi15: float = 50.0
@@ -172,10 +217,15 @@ class OrbSellerState:
     exit_price: float = 0.0
     exit_time: Optional[str] = None
     exit_reason: Optional[str] = None
+    exit_filled_qty: int = 0
+    exit_unconfirmed: bool = False
     realized_pnl: float = 0.0
     peak_premium: Optional[float] = None
     trough_premium: Optional[float] = None
     trail_armed: bool = False
+    peak_mtm: Optional[float] = None
+    profit_lock_floor: Optional[float] = None
+    profit_step_armed: bool = False
     sample_time: Optional[str] = None
     sample_quote: Optional[float] = None
     extra: Dict[str, Any] = field(default_factory=dict)
@@ -191,6 +241,8 @@ class OrbSellerState:
         raw_strike = data.get("strike")
         raw_peak = data.get("peak_premium")
         raw_trough = data.get("trough_premium")
+        raw_peak_mtm = data.get("peak_mtm")
+        raw_lock_floor = data.get("profit_lock_floor")
         raw_sample = data.get("sample_quote")
         return cls(
             date=str(data.get("date") or ""),
@@ -201,6 +253,7 @@ class OrbSellerState:
             range_low=float(raw_rl) if raw_rl is not None else None,
             exit_pending_reason=data.get("exit_pending_reason"),
             reversal_pending=bool(data.get("reversal_pending") or False),
+            reversal_retries=int(data.get("reversal_retries") or 0),
             last_adx14=float(data.get("last_adx14") or 0.0),
             last_rsi5=float(data["last_rsi5"]) if data.get("last_rsi5") is not None else 50.0,
             last_rsi15=float(data["last_rsi15"]) if data.get("last_rsi15") is not None else 50.0,
@@ -218,10 +271,15 @@ class OrbSellerState:
             exit_price=float(data.get("exit_price") or 0.0),
             exit_time=data.get("exit_time"),
             exit_reason=data.get("exit_reason"),
+            exit_filled_qty=int(data.get("exit_filled_qty") or 0),
+            exit_unconfirmed=bool(data.get("exit_unconfirmed") or False),
             realized_pnl=float(data.get("realized_pnl") or 0.0),
             peak_premium=float(raw_peak) if raw_peak is not None else None,
             trough_premium=float(raw_trough) if raw_trough is not None else None,
             trail_armed=bool(data.get("trail_armed") or False),
+            peak_mtm=float(raw_peak_mtm) if raw_peak_mtm is not None else None,
+            profit_lock_floor=float(raw_lock_floor) if raw_lock_floor is not None else None,
+            profit_step_armed=bool(data.get("profit_step_armed") or False),
             sample_time=data.get("sample_time"),
             sample_quote=float(raw_sample) if raw_sample is not None else None,
             extra={k: v for k, v in data.items() if k not in _KNOWN_STATE_KEYS},
@@ -238,6 +296,7 @@ class OrbSellerState:
             "range_low": self.range_low,
             "exit_pending_reason": self.exit_pending_reason,
             "reversal_pending": self.reversal_pending,
+            "reversal_retries": self.reversal_retries,
             "last_adx14": self.last_adx14,
             "last_rsi5": self.last_rsi5,
             "last_rsi15": self.last_rsi15,
@@ -255,10 +314,15 @@ class OrbSellerState:
             "exit_price": self.exit_price,
             "exit_time": self.exit_time,
             "exit_reason": self.exit_reason,
+            "exit_filled_qty": self.exit_filled_qty,
+            "exit_unconfirmed": self.exit_unconfirmed,
             "realized_pnl": self.realized_pnl,
             "peak_premium": self.peak_premium,
             "trough_premium": self.trough_premium,
             "trail_armed": self.trail_armed,
+            "peak_mtm": self.peak_mtm,
+            "profit_lock_floor": self.profit_lock_floor,
+            "profit_step_armed": self.profit_step_armed,
             "sample_time": self.sample_time,
             "sample_quote": self.sample_quote,
         })
@@ -491,7 +555,7 @@ class OrbOptionSellerDesk:
         exclude_symbols: Optional[Set[str]] = None,
     ) -> Tuple[str, float, date, int]:
         """Resolve ATM NIFTY option contract, shifting away from excluded peer symbols."""
-        ref_date = today_date or datetime.now().date()
+        ref_date = today_date or _now_ist_naive().date()
         target_expiry = cls.resolve_expiry(instruments, ref_date, skip_0_1_dte=skip_0_1_dte)
         opt_upper = opt_type.upper()
         expiry_str = str(target_expiry)
@@ -548,7 +612,8 @@ class OrbOptionSellerDesk:
             dts = dts.dt.tz_convert(_IST).dt.tz_localize(None)
         naive_now = _to_ist_naive(now_dt)
         cur_bar_start = naive_now.replace(minute=(naive_now.minute // 5) * 5, second=0, microsecond=0)
-        day_mask = (dts.dt.date == target_date) & (dts < cur_bar_start)
+        dedup_mask = ~dts.duplicated(keep="last")
+        day_mask = dedup_mask & (dts.dt.date == target_date) & (dts < cur_bar_start)
         day_bars = bars_df[day_mask]
         if day_bars.empty:
             return None
@@ -682,7 +747,7 @@ class OrbOptionSellerDesk:
                 matching_rows.append(p)
             broker_qty = sum(int(p.get("quantity") or 0) for p in matching_rows)
             if broker_qty >= 0:
-                ref_dt = _to_ist_naive(now_dt) if now_dt else datetime.now()
+                ref_dt = _to_ist_naive(now_dt) if now_dt else _now_ist_naive()
                 entry_px = float(self.state.get("entry_price") or 0.0)
                 open_qty = int(self.state.get("quantity") or 0)
                 broker_buy_px = next(
@@ -700,10 +765,12 @@ class OrbOptionSellerDesk:
                     "status": "CLOSED",
                     "quantity": 0,
                     "exit_pending_reason": None,
+                    "exit_unconfirmed": False,
                     "entry_order_id": None,
                     "entry_order_ids": None,
                     "exit_order_id": None,
                     "exit_order_ids": None,
+                    "exit_filled_qty": 0,
                     "exit_price": exit_px,
                     "exit_time": ref_dt.strftime("%H:%M:%S"),
                     "exit_reason": "BROKER_RECONCILED",
@@ -731,7 +798,7 @@ class OrbOptionSellerDesk:
         now_dt: Optional[datetime] = None,
         is_reversal: bool = False,
     ) -> bool:
-        ref_dt = _to_ist_naive(now_dt) if now_dt else datetime.now()
+        ref_dt = _to_ist_naive(now_dt) if now_dt else _now_ist_naive()
         today_str = ref_dt.strftime("%Y-%m-%d")
         peer_syms = (
             get_active_strangle_symbols(self.state_file.parent, today_str=today_str)
@@ -748,11 +815,24 @@ class OrbOptionSellerDesk:
         )
         set_order_lot_size(self.order_manager, inst_lot_size)
         qty = lots * inst_lot_size
-        ltp = self._fetch_ltp(kite, symbol)
+        kite, ltp = self._call_with_token_refresh(kite, lambda k: self._fetch_ltp(k, symbol))
         if ltp <= 0:
             logger.warning("[RBR-LIVE] Skipping entry: %s LTP is %.2f", symbol, ltp)
             if is_reversal:
-                self.state.update({"status": "CLOSED", "reversal_pending": False})
+                retries = int(self.state.get("reversal_retries") or 0) + 1
+                keep_pending = retries < MAX_REVERSAL_LTP_RETRIES
+                if not keep_pending:
+                    logger.error(
+                        "[RBR-%s] Giving up on reversal after %d zero-LTP attempts for %s.",
+                        self.mode,
+                        retries,
+                        symbol,
+                    )
+                self.state.update({
+                    "status": "CLOSED",
+                    "reversal_pending": keep_pending,
+                    "reversal_retries": retries,
+                })
                 self.save_state()
             return False
 
@@ -765,8 +845,17 @@ class OrbOptionSellerDesk:
             "range_high": float(signal["orb_high"]),
             "range_low": float(signal["orb_low"]),
             "exit_pending_reason": None,
+            "exit_unconfirmed": False,
+            "exit_filled_qty": 0,
+            "exit_price": 0.0,
+            "exit_time": None,
+            "exit_reason": None,
             "reversal_pending": False,
+            "reversal_retries": 0,
             "trail_armed": False,
+            "peak_mtm": None,
+            "profit_lock_floor": None,
+            "profit_step_armed": False,
             "last_adx14": float(signal.get("adx14") or self.state.get("last_adx14") or 0.0),
             "last_rsi5": float(signal["rsi5"]) if signal.get("rsi5") is not None else float(self.state.get("last_rsi5") or 50.0),
             "last_rsi15": float(signal["rsi15"]) if signal.get("rsi15") is not None else float(self.state.get("last_rsi15") or 50.0),
@@ -849,6 +938,9 @@ class OrbOptionSellerDesk:
                     "quantity": 0,
                     "reversal_pending": False,
                     "trail_armed": False,
+                    "peak_mtm": None,
+                    "profit_lock_floor": None,
+                    "profit_step_armed": False,
                 })
                 self.save_state()
                 self._notify(format_orb_entry_failed(self.mode, symbol, fill_msg))
@@ -872,6 +964,8 @@ class OrbOptionSellerDesk:
             "status": "OPEN",
             "entry_order_id": None,
             "entry_order_ids": None,
+            "exit_filled_qty": 0,
+            "exit_unconfirmed": False,
             "lots": max(1, filled_qty // max(1, inst_lot_size)),
             "quantity": filled_qty,
             "entry_price": fill_px,
@@ -879,6 +973,9 @@ class OrbOptionSellerDesk:
             "peak_premium": fill_px,
             "trough_premium": fill_px,
             "trail_armed": False,
+            "peak_mtm": round(float(self.state.get("realized_pnl") or 0.0), 2),
+            "profit_lock_floor": None,
+            "profit_step_armed": False,
         })
         self.save_state()
         self._notify(
@@ -939,6 +1036,35 @@ class OrbOptionSellerDesk:
         avg_px = (weighted_px / filled_qty) if (filled_qty > 0 and weighted_px > 0) else fallback_ltp
         return min(initial_open_qty, filled_qty), avg_px
 
+    def _finalize_already_flat(
+        self,
+        symbol: str,
+        qty: int,
+        entry_px: float,
+        reason: str,
+        ref_dt: datetime,
+    ) -> bool:
+        clear_order_slices(self.order_manager, self.state.get("entry_order_id"), self.state.get("exit_order_id"))
+        flat_px = float(self.state.get("current_ltp") or entry_px)
+        flat_pnl = round((entry_px - flat_px) * qty, 2)
+        self.state.update({
+            "status": "CLOSED",
+            "quantity": 0,
+            "exit_pending_reason": None,
+            "exit_unconfirmed": False,
+            "exit_order_id": None,
+            "exit_order_ids": None,
+            "exit_filled_qty": 0,
+            "exit_price": flat_px,
+            "exit_time": ref_dt.strftime("%H:%M:%S"),
+            "exit_reason": f"{reason}_BROKER_ALREADY_FLAT",
+            "realized_pnl": round(float(self.state.get("realized_pnl", 0.0)) + flat_pnl, 2),
+        })
+        self.save_state()
+        self._append_ledger(symbol, qty, entry_px, flat_px, f"{reason}_BROKER_ALREADY_FLAT", flat_pnl, ref_dt)
+        self._notify(format_orb_already_flat(symbol, reason, flat_pnl))
+        return True
+
     def exit_position(
         self,
         kite: Any,
@@ -949,7 +1075,7 @@ class OrbOptionSellerDesk:
     ) -> bool:
         if self.state.get("status") != "OPEN":
             return False
-        ref_dt = _to_ist_naive(now_dt) if now_dt else datetime.now()
+        ref_dt = _to_ist_naive(now_dt) if now_dt else _now_ist_naive()
         symbol = str(self.state.get("symbol") or "")
         qty = int(self.state.get("quantity") or 0)
         entry_px = float(self.state.get("entry_price") or 0.0)
@@ -980,6 +1106,25 @@ class OrbOptionSellerDesk:
                 self.state["exit_order_ids"] = None
                 self.save_state()
 
+            if self.state.get("exit_unconfirmed"):
+                kite, (clean_ok, clean_err) = self._call_with_token_refresh(
+                    kite,
+                    lambda k: cancel_unconfirmed_working_orders(
+                        self.order_manager,
+                        symbol,
+                        "BUY",
+                        self._prod_filter() or "MIS",
+                        k,
+                        f"RBR-{self.mode} pre-exit",
+                        log_prefix=f"[RBR-{self.mode}]",
+                    ),
+                )
+                if not clean_ok:
+                    logger.warning("[RBR-LIVE] %s; deferring exit retry.", clean_err or "unconfirmed BUY cleanup failed")
+                    return False
+                self.state["exit_unconfirmed"] = False
+                self.save_state()
+
         if self.mode == "LIVE":
             kite, (already_flat, effective_qty) = self._call_with_token_refresh(
                 kite,
@@ -990,23 +1135,7 @@ class OrbOptionSellerDesk:
         else:
             already_flat, effective_qty = False, qty
         if already_flat:
-            clear_order_slices(self.order_manager, self.state.get("entry_order_id"), self.state.get("exit_order_id"))
-            flat_px = float(self.state.get("current_ltp") or entry_px)
-            flat_pnl = round((entry_px - flat_px) * qty, 2)
-            self.state.update({
-                "status": "CLOSED",
-                "quantity": 0,
-                "exit_pending_reason": None,
-                "exit_order_id": None,
-                "exit_price": flat_px,
-                "exit_time": ref_dt.strftime("%H:%M:%S"),
-                "exit_reason": f"{reason}_BROKER_ALREADY_FLAT",
-                "realized_pnl": round(float(self.state.get("realized_pnl", 0.0)) + flat_pnl, 2),
-            })
-            self.save_state()
-            self._append_ledger(symbol, qty, entry_px, flat_px, f"{reason}_BROKER_ALREADY_FLAT", flat_pnl, ref_dt)
-            self._notify(format_orb_already_flat(symbol, reason, flat_pnl))
-            return True
+            return self._finalize_already_flat(symbol, qty, entry_px, reason, ref_dt)
 
         qty = effective_qty
         self.state["quantity"] = qty
@@ -1018,6 +1147,7 @@ class OrbOptionSellerDesk:
         rem_qty = qty
 
         non_terminal_exit = {"flag": False}
+        unconfirmed_exit = {"flag": False}
         placed_exit_oids: List[str] = []
 
         def _attempt_exit_leg(leg_qty: int, leg_order_type: str, leg_reason: str) -> Tuple[int, float]:
@@ -1059,6 +1189,10 @@ class OrbOptionSellerDesk:
                     raise
                 logger.error("[%s] Exit order failure for %s (%s): %s", self.mode, symbol, leg_reason, exc)
                 placed_ids = [str(x) for x in (getattr(exc, "placed_order_ids", None) or [])]
+                if getattr(exc, "unconfirmed_submit", False) or not placed_ids:
+                    unconfirmed_exit["flag"] = True
+                    self.state["exit_unconfirmed"] = True
+                    self.save_state()
                 return self._recover_exit_slice_fills(kite, symbol, leg_qty, placed_ids, exit_ref_px)
 
         fq1, px1 = _attempt_exit_leg(rem_qty, order_type, reason)
@@ -1067,18 +1201,54 @@ class OrbOptionSellerDesk:
             total_val += fq1 * px1
             rem_qty = max(0, rem_qty - fq1)
 
-        if rem_qty > 0 and not non_terminal_exit["flag"] and order_type.upper() != "MARKET":
-            fq2, px2 = _attempt_exit_leg(rem_qty, "MARKET", f"{reason}_MARKET_ESC")
-            if fq2 > 0:
-                total_filled += fq2
-                total_val += fq2 * px2
-                rem_qty = max(0, rem_qty - fq2)
-        elif total_filled == 0 and rem_qty > 0 and not non_terminal_exit["flag"] and order_type.upper() == "MARKET":
-            fq2, px2 = _attempt_exit_leg(rem_qty, "LIMIT", f"{reason}_LIMIT_FALLBACK")
-            if fq2 > 0:
-                total_filled += fq2
-                total_val += fq2 * px2
-                rem_qty = max(0, rem_qty - fq2)
+        if rem_qty > 0 and not non_terminal_exit["flag"]:
+            need_esc = (order_type.upper() != "MARKET") or (total_filled == 0 and order_type.upper() == "MARKET")
+            if need_esc and unconfirmed_exit["flag"] and self.mode == "LIVE":
+                kite, (clean_ok, clean_err) = self._call_with_token_refresh(
+                    kite,
+                    lambda k: cancel_unconfirmed_working_orders(
+                        self.order_manager,
+                        symbol,
+                        "BUY",
+                        self._prod_filter() or "MIS",
+                        k,
+                        f"RBR-{self.mode} exit-esc",
+                        log_prefix=f"[RBR-{self.mode}]",
+                    ),
+                )
+                if not clean_ok:
+                    logger.warning("[RBR-LIVE] %s; deferring fallback exit order.", clean_err or "unconfirmed BUY active")
+                    need_esc = False
+                else:
+                    self.state["exit_unconfirmed"] = False
+                    self.save_state()
+                    kite, (flat_after, eff_rem) = self._call_with_token_refresh(
+                        kite,
+                        lambda k: reconcile_pre_exit_short(
+                            k, symbol, rem_qty, label=f"RBR-{self.mode}", product=self._prod_filter() or None
+                        ),
+                    )
+                    if flat_after:
+                        if total_filled <= 0:
+                            return self._finalize_already_flat(symbol, qty, entry_px, reason, ref_dt)
+                        rem_qty = 0
+                        need_esc = False
+                    else:
+                        rem_qty = min(rem_qty, eff_rem)
+                        if rem_qty <= 0:
+                            need_esc = False
+            if need_esc and order_type.upper() != "MARKET":
+                fq2, px2 = _attempt_exit_leg(rem_qty, "MARKET", f"{reason}_MARKET_ESC")
+                if fq2 > 0:
+                    total_filled += fq2
+                    total_val += fq2 * px2
+                    rem_qty = max(0, rem_qty - fq2)
+            elif need_esc and total_filled == 0 and order_type.upper() == "MARKET":
+                fq2, px2 = _attempt_exit_leg(rem_qty, "LIMIT", f"{reason}_LIMIT_FALLBACK")
+                if fq2 > 0:
+                    total_filled += fq2
+                    total_val += fq2 * px2
+                    rem_qty = max(0, rem_qty - fq2)
 
         if total_filled <= 0:
             return False
@@ -1113,6 +1283,7 @@ class OrbOptionSellerDesk:
             "status": "CLOSED",
             "quantity": 0,
             "exit_pending_reason": None,
+            "exit_unconfirmed": False,
             "exit_order_id": None,
             "exit_order_ids": None,
             "exit_filled_qty": cum_exit_qty,
@@ -1138,6 +1309,69 @@ class OrbOptionSellerDesk:
         self._notify(format_orb_exit(self.mode, reason, symbol, cum_exit_qty, cum_exit_px, entry_px, total_trade_pnl))
         return True
 
+    def _attempt_reversal_entry(
+        self,
+        *,
+        kite: Any,
+        instruments: List[Dict[str, Any]],
+        prev_opt_type: str,
+        range_high: float,
+        range_low: float,
+        fallback_spot: float,
+        lots: int,
+        skip_0_1_dte: bool,
+        order_type: str,
+        limit_buffer_pct: float,
+        naive_now: datetime,
+    ) -> bool:
+        """Evaluate spot SL validity and submit a single intraday reversal entry."""
+        rev_opt = "CE" if prev_opt_type == "PE" else "PE"
+        rev_dir = "BEAR" if rev_opt == "CE" else "BULL"
+        kite, fresh_spot = self._call_with_token_refresh(kite, lambda k: self._fetch_ltp(k, "NSE:NIFTY 50"))
+        rev_spot = fresh_spot if fresh_spot > 0 else fallback_spot
+        sl_already_breached = (
+            (rev_opt == "CE" and rev_spot >= range_high)
+            or (rev_opt == "PE" and rev_spot <= range_low)
+        )
+        if rev_spot <= 0 or sl_already_breached:
+            if sl_already_breached:
+                logger.info(
+                    "[%s] Skipping reversal %s: spot %.2f already breached opposite SL (range %.2f-%.2f).",
+                    self.mode,
+                    rev_opt,
+                    rev_spot,
+                    range_low,
+                    range_high,
+                )
+            self.state["reversal_pending"] = False
+            self.state["reversal_retries"] = 0
+            self.save_state()
+            return False
+
+        self.state["reversal_pending"] = True
+        self.save_state()
+        return self.enter_position(
+            kite=kite,
+            instruments=instruments,
+            signal={
+                "direction": rev_dir,
+                "opt_type": rev_opt,
+                "spot": rev_spot,
+                "orb_high": range_high,
+                "orb_low": range_low,
+                "adx14": float(self.state.get("last_adx14") or 0.0),
+                "rsi5": float(self.state.get("last_rsi5") or 50.0),
+                "rsi15": float(self.state.get("last_rsi15") or 50.0),
+                "bar_time": naive_now.strftime("%H:%M"),
+            },
+            lots=lots,
+            skip_0_1_dte=skip_0_1_dte,
+            order_type=order_type,
+            limit_buffer_pct=limit_buffer_pct,
+            now_dt=naive_now,
+            is_reversal=True,
+        )
+
     def _append_ledger(
         self,
         symbol: str,
@@ -1162,7 +1396,7 @@ class OrbOptionSellerDesk:
                 "realized_pnl": pnl,
                 "exit_reason": reason,
                 "entry_time": self.state.get("entry_time"),
-                "exit_time": (now_dt or datetime.now()).strftime("%H:%M:%S"),
+                "exit_time": (now_dt or _now_ist_naive()).strftime("%H:%M:%S"),
             },
             ledger_path=self.state_file.parent / "trade_ledger.csv",
         )
@@ -1186,10 +1420,12 @@ class OrbOptionSellerDesk:
         skip_event_days: bool = True,
         dte0_trail_arm_decay_pct: float = DEFAULT_ORB_DTE0_TRAIL_ARM_DECAY_PCT,
         dte0_trail_bounce_pct: float = DEFAULT_ORB_DTE0_TRAIL_BOUNCE_PCT,
+        mtm_step_lock_enabled: bool = DEFAULT_ORB_MTM_STEP_LOCK_ENABLED,
+        mtm_step_lock_per_lot: Tuple[Tuple[float, float], ...] = DEFAULT_ORB_MTM_STEP_LOCK_PER_LOT,
         now_dt: Optional[datetime] = None,
     ) -> str:
         """Run one monitoring/execution cycle. Returns current state status."""
-        now_dt = now_dt or datetime.now()
+        now_dt = now_dt or _now_ist_naive()
         naive_now = _to_ist_naive(now_dt)
         now_t = naive_now.time()
         status = str(self.state.get("status") or "IDLE")
@@ -1232,9 +1468,13 @@ class OrbOptionSellerDesk:
                 return "ENTRY_PENDING"
             clear_order_slices(self.order_manager, entry_oid)
             if adopted > 0:
+                eff_lot_size = int(self.state.get("lot_size") or self.lot_size)
                 self.state["status"] = "OPEN"
                 self.state["entry_order_id"] = None
                 self.state["entry_order_ids"] = None
+                self.state["exit_filled_qty"] = 0
+                self.state["exit_unconfirmed"] = False
+                self.state["lots"] = max(1, adopted // max(1, eff_lot_size))
                 self.state["quantity"] = adopted
                 if self.state.get("peak_premium") is None:
                     self.state["peak_premium"] = float(self.state.get("entry_price") or 0.0)
@@ -1253,6 +1493,9 @@ class OrbOptionSellerDesk:
                     "quantity": 0,
                     "reversal_pending": False,
                     "trail_armed": False,
+                    "peak_mtm": None,
+                    "profit_lock_floor": None,
+                    "profit_step_armed": False,
                 })
                 self.save_state()
                 return str(self.state["status"])
@@ -1269,37 +1512,26 @@ class OrbOptionSellerDesk:
                     and now_t < exit_cutoff_time
                     and (max_loss_rs <= 0.0 or realized_pnl > -abs(max_loss_rs))
                     and (profit_target_rs <= 0.0 or realized_pnl < profit_target_rs)
+                    and not bool(self.state.get("profit_step_armed"))
                     and raw_rh is not None
                     and raw_rl is not None
                 ):
-                    rev_opt = "CE" if str(self.state.get("opt_type") or "") == "PE" else "PE"
-                    rev_dir = "BEAR" if rev_opt == "CE" else "BULL"
-                    fresh_spot = self._fetch_ltp(kite, "NSE:NIFTY 50")
-                    rev_spot = fresh_spot if fresh_spot > 0 else float(self.state.get("spot_ltp") or 0.0)
-                    if rev_spot > 0:
-                        self.enter_position(
-                            kite=kite,
-                            instruments=instruments,
-                            signal={
-                                "direction": rev_dir,
-                                "opt_type": rev_opt,
-                                "spot": rev_spot,
-                                "orb_high": float(raw_rh),
-                                "orb_low": float(raw_rl),
-                                "adx14": float(self.state.get("last_adx14") or 0.0),
-                                "rsi5": float(self.state.get("last_rsi5") or 50.0),
-                                "rsi15": float(self.state.get("last_rsi15") or 50.0),
-                                "bar_time": naive_now.strftime("%H:%M"),
-                            },
-                            lots=lots,
-                            skip_0_1_dte=skip_0_1_dte,
-                            order_type=order_type,
-                            limit_buffer_pct=limit_buffer_pct,
-                            now_dt=naive_now,
-                            is_reversal=True,
-                        )
-                        return str(self.state["status"])
+                    self._attempt_reversal_entry(
+                        kite=kite,
+                        instruments=instruments,
+                        prev_opt_type=str(self.state.get("opt_type") or ""),
+                        range_high=float(raw_rh),
+                        range_low=float(raw_rl),
+                        fallback_spot=float(self.state.get("spot_ltp") or 0.0),
+                        lots=lots,
+                        skip_0_1_dte=skip_0_1_dte,
+                        order_type=order_type,
+                        limit_buffer_pct=limit_buffer_pct,
+                        naive_now=naive_now,
+                    )
+                    return str(self.state["status"])
                 self.state["reversal_pending"] = False
+                self.state["reversal_retries"] = 0
                 self.save_state()
             return status
 
@@ -1322,7 +1554,7 @@ class OrbOptionSellerDesk:
             if self._last_checked_bar_start == cur_bar_start:
                 return "IDLE"
 
-            bars_df = self._fetch_recent_5m_bars(kite, naive_now)
+            kite, bars_df = self._call_with_token_refresh(kite, lambda k: self._fetch_recent_5m_bars(k, naive_now))
             if bars_df is None or bars_df.empty:
                 return "IDLE"
             bounds = self._extract_range_bounds(bars_df, naive_now.date(), naive_now)
@@ -1413,6 +1645,38 @@ class OrbOptionSellerDesk:
             logger.warning("[%s] No valid spot quote for NSE:NIFTY 50; spot SL skipped this cycle.", self.mode)
 
         total_pnl = float(self.state.get("realized_pnl", 0.0)) + ((entry_px - cur_ltp) * qty if quote_ok else 0.0)
+        step_lock_triggered = False
+        if quote_ok:
+            prev_step_armed = bool(self.state.get("profit_step_armed") or False)
+            raw_prev_floor = self.state.get("profit_lock_floor")
+            prev_floor = float(raw_prev_floor) if raw_prev_floor is not None else None
+            raw_prev_peak_mtm = self.state.get("peak_mtm")
+            prev_peak_mtm = float(raw_prev_peak_mtm) if raw_prev_peak_mtm is not None else None
+            updated_peak_mtm, updated_lock_floor, updated_step_armed, step_lock_triggered = update_and_check_mtm_step_lock(
+                total_pnl=total_pnl,
+                peak_mtm=prev_peak_mtm,
+                lock_floor=prev_floor,
+                step_armed=prev_step_armed,
+                lots=lots,
+                steps_per_lot=mtm_step_lock_per_lot,
+                enabled=mtm_step_lock_enabled,
+            )
+            self.state["peak_mtm"] = round(updated_peak_mtm, 2)
+            self.state["profit_lock_floor"] = round(updated_lock_floor, 2) if updated_lock_floor is not None else None
+            self.state["profit_step_armed"] = updated_step_armed
+            floor_raised = updated_lock_floor is not None and (
+                prev_floor is None or round(updated_lock_floor, 2) > round(prev_floor, 2)
+            )
+            if (not prev_step_armed and updated_step_armed) or floor_raised:
+                logger.info(
+                    "[%s] MTM Step-Lock %s: peak=Rs %.2f floor=Rs %.2f",
+                    self.mode,
+                    "ARMED" if not prev_step_armed else "RAISED",
+                    updated_peak_mtm,
+                    updated_lock_floor if updated_lock_floor is not None else 0.0,
+                )
+                self.save_state()
+
         immediate_reason: Optional[str] = None
         if now_t >= exit_cutoff_time:
             immediate_reason = "EOD_CUTOFF"
@@ -1420,6 +1684,8 @@ class OrbOptionSellerDesk:
             immediate_reason = "MAX_LOSS_CAP"
         elif quote_ok and profit_target_rs > 0 and total_pnl >= profit_target_rs:
             immediate_reason = "PROFIT_TARGET"
+        elif quote_ok and step_lock_triggered:
+            immediate_reason = "PROFIT_STEP_LOCK"
 
         if immediate_reason is not None:
             if self.state.get("exit_pending_reason") != immediate_reason:
@@ -1468,34 +1734,21 @@ class OrbOptionSellerDesk:
                 and now_t < exit_cutoff_time
                 and (max_loss_rs <= 0.0 or realized_pnl > -abs(max_loss_rs))
                 and (profit_target_rs <= 0.0 or realized_pnl < profit_target_rs)
+                and not bool(self.state.get("profit_step_armed"))
             )
             if can_reverse and raw_rh is not None and raw_rl is not None:
-                rev_opt = "CE" if opt_type == "PE" else "PE"
-                rev_dir = "BEAR" if rev_opt == "CE" else "BULL"
-                fresh_spot = self._fetch_ltp(kite, "NSE:NIFTY 50")
-                rev_spot = fresh_spot if fresh_spot > 0 else (spot_ltp if spot_ltp > 0 else float(self.state.get("spot_ltp") or 0.0))
-                self.state["reversal_pending"] = True
-                self.save_state()
-                self.enter_position(
+                self._attempt_reversal_entry(
                     kite=kite,
                     instruments=instruments,
-                    signal={
-                        "direction": rev_dir,
-                        "opt_type": rev_opt,
-                        "spot": rev_spot,
-                        "orb_high": float(raw_rh),
-                        "orb_low": float(raw_rl),
-                        "adx14": float(self.state.get("last_adx14") or 0.0),
-                        "rsi5": float(self.state.get("last_rsi5") or 50.0),
-                        "rsi15": float(self.state.get("last_rsi15") or 50.0),
-                        "bar_time": naive_now.strftime("%H:%M"),
-                    },
+                    prev_opt_type=opt_type,
+                    range_high=float(raw_rh),
+                    range_low=float(raw_rl),
+                    fallback_spot=spot_ltp if spot_ltp > 0 else float(self.state.get("spot_ltp") or 0.0),
                     lots=lots,
                     skip_0_1_dte=skip_0_1_dte,
                     order_type=order_type,
                     limit_buffer_pct=limit_buffer_pct,
-                    now_dt=naive_now,
-                    is_reversal=True,
+                    naive_now=naive_now,
                 )
         elif (py_time.time() - self._last_state_save_ts) >= 30.0:
             self.save_state()

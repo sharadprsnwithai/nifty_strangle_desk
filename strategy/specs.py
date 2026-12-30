@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 from strategy.broker_utils import strip_exchange_prefix
 
@@ -12,7 +12,13 @@ DEFAULT_ATR_MIN_DISTANCE_PTS = 150.0
 DEFAULT_PORTFOLIO_MAX_LOSS_RS = 10000.0
 DEFAULT_RECONCILE_INTERVAL_SEC = 60.0
 DEFAULT_ORB_EXIT_TIME_STR = "15:10"
-DEFAULT_ORB_PROFIT_TARGET_RS = 21000.0
+DEFAULT_ORB_PROFIT_TARGET_RS = 0.0
+DEFAULT_ORB_MTM_STEP_LOCK_ENABLED = True
+DEFAULT_ORB_MTM_STEP_LOCK_PER_LOT: Tuple[Tuple[float, float], ...] = (
+    (2400.0, 1200.0),
+    (3600.0, 2400.0),
+    (5000.0, 3600.0),
+)
 DEFAULT_ORB_DTE0_TRAIL_ARM_DECAY_PCT = 0.60
 DEFAULT_ORB_DTE0_TRAIL_BOUNCE_PCT = 1.00
 
