@@ -30,7 +30,7 @@ logger = logging.getLogger("strategy.nifty_180_buyer.executor")
 _IST = ZoneInfo("Asia/Kolkata")
 
 TRANSIENT_STATUSES: FrozenSet[str] = frozenset({"ERROR", "UNKNOWN"})
-URGENT_EXIT_REASONS: FrozenSet[str] = frozenset({"SL_HIT", "TIME_EXIT", "RECOVER_EXIT"})
+URGENT_EXIT_REASONS: FrozenSet[str] = frozenset({"SL_HIT", "TIME_EXIT", "RECOVER_EXIT", "STALL_EXIT"})
 
 
 @dataclass(frozen=True)

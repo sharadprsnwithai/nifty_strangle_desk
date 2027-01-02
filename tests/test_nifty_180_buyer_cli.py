@@ -34,6 +34,7 @@ def test_cli_defaults_match_spec() -> None:
     assert ns.lots == 10
     assert ns.entry_threshold == 180.0
     assert ns.max_entry_price == 205.0
+    assert ns.min_watch_price == 155.0
     assert ns.sl_points == 20.0
     assert ns.tp_points == 40.0
     assert ns.watch_time == "09:25"
@@ -42,11 +43,18 @@ def test_cli_defaults_match_spec() -> None:
     assert ns.exit_time == "09:50"
     assert ns.hold_minutes == 15
     assert ns.require_open_dir is True
+    assert ns.max_open_ext_pct == 0.30
+    assert ns.spot_momentum_minutes == 3
+    assert ns.opp_decay_max_ratio == 0.97
     assert ns.be_trigger_points == 15.0
     assert ns.be_offset_points == 1.0
+    assert ns.stall_exit_minutes == 8
+    assert ns.stall_min_gain == 0.0
     assert ns.poll == 5
     assert ns.skip_dte0 is False
+    assert ns.vix_min == 0.0
     assert ns.vix_max == 0.0
+    assert ns.vix_ma_days == 0
     assert ns.skip_event_days is False
     assert ns.telegram_enabled is True
 
@@ -56,6 +64,7 @@ def test_cli_defaults_match_spec() -> None:
     assert cfg.lots == 10
     assert cfg.entry_threshold == 180.0
     assert cfg.max_entry_price == 205.0
+    assert cfg.min_watch_price == 155.0
     assert cfg.sl_points == 20.0
     assert cfg.tp_points == 40.0
     assert cfg.watch_time == time(9, 25)
@@ -64,11 +73,18 @@ def test_cli_defaults_match_spec() -> None:
     assert cfg.exit_time == time(9, 50)
     assert cfg.hold_minutes == 15
     assert cfg.require_open_dir is True
+    assert cfg.max_open_ext_pct == 0.30
+    assert cfg.spot_momentum_minutes == 3
+    assert cfg.opp_decay_max_ratio == 0.97
     assert cfg.be_trigger_points == 15.0
     assert cfg.be_offset_points == 1.0
+    assert cfg.stall_exit_minutes == 8
+    assert cfg.stall_min_gain == 0.0
     assert cfg.poll_seconds == 5
     assert cfg.skip_dte0 is False
+    assert cfg.vix_min_level == 0.0
     assert cfg.vix_max_level == 0.0
+    assert cfg.vix_ma_days == 0
     assert cfg.skip_event_days is False
     assert cfg.telegram_enabled is True
 
@@ -110,7 +126,16 @@ def test_cli_defaults_match_spec() -> None:
         ["--entry-grace-seconds", "4"],
         ["--hold-minutes", "-1"],
         ["--be-trigger-points", "-1"],
+        ["--vix-min", "-1"],
+        ["--vix-min", "18", "--vix-max", "15"],
         ["--vix-max", "-1"],
+        ["--vix-ma-days", "-1"],
+        ["--min-watch-price", "-1"],
+        ["--min-watch-price", "185"],
+        ["--max-open-ext-pct", "-0.1"],
+        ["--spot-momentum-minutes", "-1"],
+        ["--opp-decay-max-ratio", "-0.1"],
+        ["--stall-exit-minutes", "-1"],
         ["--live", "--paper"],
     ],
 )

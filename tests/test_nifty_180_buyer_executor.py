@@ -1071,3 +1071,27 @@ def test_exit_long_token_exception_in_market_escalation_preserves_limit_partial_
     assert pos_b.exit_price == pytest.approx((260 * 164.0 + 390 * 162.0) / 650.0)
     assert state_b.status == "COMPLETED"
 
+
+def test_stall_exit_is_urgent_and_escalates_limit_timeout_to_market() -> None:
+    from strategy.nifty_180_buyer.executor import URGENT_EXIT_REASONS
+
+    assert "STALL_EXIT" in URGENT_EXIT_REASONS
+    cfg = Nifty180BuyerConfig(mode="PAPER", product="MIS")
+    om = StubOrderPort("PAPER")
+    om.next_sell_behaviors.extend(
+        [
+            {"order_id": "SELL_LIM", "status": "SUBMITTED"},
+            {"order_id": "SELL_MKT", "status": "SUBMITTED"},
+        ]
+    )
+    om.status_map["SELL_LIM"] = [{"order_id": "SELL_LIM", "status": "CANCELLED", "filled_quantity": 0, "average_price": 0.0}]
+    om.status_map["SELL_MKT"] = [{"order_id": "SELL_MKT", "status": "COMPLETE", "filled_quantity": 650, "average_price": 179.5}]
+    pos = _make_position(filled_qty=650, entry_price=185.0, sl_price=165.0, tp_price=225.0)
+    state = Nifty180BuyerState(date="2026-12-25", mode="PAPER", status="OPEN", position=pos)
+    ex = Long180Executor(om, cfg, fill_timeout_sec=0.01, poll_sleep_sec=0.002)
+
+    out = ex.exit_long(pos, 180.0, "STALL_EXIT", state=state)
+    assert out.success is True and out.status == "COMPLETE"
+    assert [c["order_type"] for c in om.sell_calls] == ["LIMIT", "MARKET"]
+    assert pos.exit_reason == "STALL_EXIT" and state.status == "COMPLETED"
+

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 import math
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from zoneinfo import ZoneInfo
 
 from strategy.broker_utils import strip_exchange_prefix
@@ -159,7 +159,8 @@ def _pick_side_candidate(
         if _spread_exceeds_limit(bid, ask, ltp, cfg.max_spread_pct):
             continue
         buy_ref = select_buy_ref_price(bid, ask, ltp)
-        if not (0.0 < buy_ref <= cfg.entry_threshold):
+        min_watch = max(0.0, cfg.min_watch_price)
+        if buy_ref <= 0.0 or buy_ref < min_watch or buy_ref > cfg.entry_threshold:
             continue
 
         strike = _safe_float(inst.get("strike"), 0.0)
@@ -256,11 +257,81 @@ def select_0925_watch_candidates(
     return watch_ce, watch_pe, "OK"
 
 
+def _spot_moves_in_direction(side: str, spot_ltp: float, ref_spot: float) -> bool:
+    """Return True when spot price moved cleanly in ``side`` direction relative to ``ref_spot``."""
+    if side == "CE":
+        return spot_ltp > ref_spot
+    return spot_ltp < ref_spot
+
+
 def _passes_open_direction(side: str, spot_ltp: float, spot_open: float) -> bool:
     """Return True when spot price moves in ``side`` direction relative to 09:15 open."""
-    if side == "CE":
-        return spot_ltp > spot_open
-    return spot_ltp < spot_open
+    return _spot_moves_in_direction(side, spot_ltp, spot_open)
+
+
+def resolve_spot_reference(
+    spot_history: Mapping[str, float],
+    now_ist: datetime,
+    lookback_minutes: int,
+    max_tolerance_seconds: int = 90,
+) -> Optional[float]:
+    """Return the latest spot sample from ``lookback_minutes`` earlier (within tolerance) on today's date."""
+    if lookback_minutes <= 0 or not spot_history:
+        return None
+    now_naive = now_ist.astimezone(_IST).replace(tzinfo=None) if now_ist.tzinfo is not None else now_ist
+    today = now_naive.date()
+    target_dt = now_naive - timedelta(minutes=lookback_minutes)
+    min_dt = target_dt - timedelta(seconds=max(0, max_tolerance_seconds))
+
+    best_dt: Optional[datetime] = None
+    best_px: Optional[float] = None
+    for ts_str, raw_px in spot_history.items():
+        sample_dt = _parse_ist_naive(ts_str)
+        if sample_dt is None or sample_dt.date() != today:
+            continue
+        if min_dt <= sample_dt <= target_dt:
+            px = _safe_float(raw_px, 0.0)
+            if px > 0.0 and (best_dt is None or sample_dt > best_dt):
+                best_dt = sample_dt
+                best_px = px
+    return best_px
+
+
+def _check_opp_leg_decay(
+    side: str,
+    opp_cand: Optional[WatchCandidate],
+    quotes_map: Dict[str, Any],
+    ltp_map: Dict[str, Any],
+    opp_decay_max_ratio: float,
+) -> Tuple[bool, float, str]:
+    """Verify the opposite watched option leg decayed at least to ``opp_decay_max_ratio * watch_price``."""
+    if opp_decay_max_ratio <= 0.0 or opp_cand is None or opp_cand.watch_price <= 0.0:
+        return True, 0.0, ""
+    q_payload = _lookup_symbol_payload(quotes_map, opp_cand.symbol)
+    l_payload = _lookup_symbol_payload(ltp_map, opp_cand.symbol)
+    opp_bid, opp_ask, opp_ltp, _ = extract_leg_quote(q_payload, l_payload)
+    opp_ref = select_buy_ref_price(opp_bid, opp_ask, opp_ltp)
+    if opp_ref <= 0.0:
+        return False, 0.0, f"{side} opp {opp_cand.side} no quote"
+    opp_limit = opp_cand.watch_price * opp_decay_max_ratio
+    if opp_ref > opp_limit:
+        return (
+            False,
+            opp_ref,
+            f"{side} opp {opp_cand.side} {opp_ref:.2f} > {opp_limit:.2f} ({opp_decay_max_ratio:.3f}x watch)",
+        )
+    return True, opp_ref, ""
+
+
+def _parse_ist_naive(ts_iso: str) -> Optional[datetime]:
+    """Parse an ISO timestamp string into naive IST datetime, or None on invalid/empty input."""
+    if not ts_iso:
+        return None
+    try:
+        parsed = datetime.fromisoformat(ts_iso.strip())
+    except ValueError:
+        return None
+    return parsed.astimezone(_IST).replace(tzinfo=None) if parsed.tzinfo is not None else parsed
 
 
 def compute_effective_exit_time(
@@ -270,14 +341,10 @@ def compute_effective_exit_time(
 ) -> datetime:
     """Compute naive IST mandatory exit timestamp using rolling ``hold_minutes`` capped at ``cfg.exit_time``."""
     hard_exit = datetime.combine(today, cfg.exit_time)
-    if cfg.hold_minutes <= 0 or not entry_time_iso:
+    if cfg.hold_minutes <= 0:
         return hard_exit
-    try:
-        parsed = datetime.fromisoformat(entry_time_iso.strip())
-    except ValueError:
-        return hard_exit
-    entry_naive = parsed.astimezone(_IST).replace(tzinfo=None) if parsed.tzinfo is not None else parsed
-    if entry_naive.date() != today:
+    entry_naive = _parse_ist_naive(entry_time_iso)
+    if entry_naive is None or entry_naive.date() != today:
         return hard_exit
     return min(hard_exit, entry_naive + timedelta(minutes=cfg.hold_minutes))
 
@@ -325,6 +392,7 @@ def evaluate_0930_trigger(
     cfg: Nifty180BuyerConfig,
     spot_ltp: float = 0.0,
     spot_open: float = 0.0,
+    spot_ref: float = 0.0,
 ) -> Tuple[Optional[WatchCandidate], float, str]:
     """Evaluate 09:30-09:35 breakout (> entry_threshold and <= max_entry_price), picking stronger leg."""
     candidates = [cand for cand in (watch_ce, watch_pe) if cand is not None]
@@ -338,7 +406,8 @@ def evaluate_0930_trigger(
 
     eff_spot_ltp = spot_ltp
     eff_spot_open = spot_open
-    if cfg.require_open_dir and (eff_spot_ltp <= 0.0 or eff_spot_open <= 0.0):
+    need_spot = cfg.require_open_dir or cfg.max_open_ext_pct > 0.0 or cfg.spot_momentum_minutes > 0
+    if need_spot and (eff_spot_ltp <= 0.0 or eff_spot_open <= 0.0):
         map_ltp, map_open = _extract_spot_from_maps(quotes_map, ltp_map, DEFAULT_180_SPECS.spot_symbol)
         if eff_spot_ltp <= 0.0:
             eff_spot_ltp = map_ltp
@@ -346,6 +415,8 @@ def evaluate_0930_trigger(
             eff_spot_open = map_open
     if cfg.require_open_dir and (eff_spot_ltp <= 0.0 or eff_spot_open <= 0.0):
         return None, 0.0, "NONE_ELIGIBLE (spot open/ltp unavailable)"
+    if cfg.spot_momentum_minutes > 0 and (eff_spot_ltp <= 0.0 or spot_ref <= 0.0):
+        return None, 0.0, f"NONE_ELIGIBLE (spot {cfg.spot_momentum_minutes}m momentum ref unavailable)"
 
     qualified: List[Tuple[WatchCandidate, float]] = []
     rejections: List[str] = []
@@ -354,6 +425,25 @@ def evaluate_0930_trigger(
         if cfg.require_open_dir and not _passes_open_direction(cand.side, eff_spot_ltp, eff_spot_open):
             cmp_op = "<=" if cand.side == "CE" else ">="
             rejections.append(f"{cand.side} spot {eff_spot_ltp:.2f} {cmp_op} open {eff_spot_open:.2f}")
+            continue
+        if cfg.max_open_ext_pct > 0.0 and eff_spot_ltp > 0.0 and eff_spot_open > 0.0:
+            signed_move = (eff_spot_ltp - eff_spot_open) if cand.side == "CE" else (eff_spot_open - eff_spot_ltp)
+            ext_pct = (signed_move / eff_spot_open) * 100.0
+            if ext_pct > cfg.max_open_ext_pct:
+                rejections.append(f"{cand.side} spot ext {ext_pct:.2f}% > {cfg.max_open_ext_pct:.2f}%")
+                continue
+        if cfg.spot_momentum_minutes > 0 and not _spot_moves_in_direction(cand.side, eff_spot_ltp, spot_ref):
+            cmp_op = "<=" if cand.side == "CE" else ">="
+            rejections.append(
+                f"{cand.side} spot {eff_spot_ltp:.2f} {cmp_op} {cfg.spot_momentum_minutes}m_ref {spot_ref:.2f}"
+            )
+            continue
+        opp_cand = watch_pe if cand.side == "CE" else watch_ce
+        opp_ok, _, opp_msg = _check_opp_leg_decay(
+            cand.side, opp_cand, quotes_map, ltp_map, cfg.opp_decay_max_ratio
+        )
+        if not opp_ok:
+            rejections.append(opp_msg)
             continue
         q_payload = _lookup_symbol_payload(quotes_map, cand.symbol)
         l_payload = _lookup_symbol_payload(ltp_map, cand.symbol)
@@ -384,7 +474,7 @@ def evaluate_open_exit_reason(
     now_ist: datetime,
     cfg: Nifty180BuyerConfig,
 ) -> str:
-    """Evaluate open position exit priority: TIME_EXIT -> SL_HIT -> TP_HIT."""
+    """Evaluate open position exit priority: TIME_EXIT -> SL_HIT -> TP_HIT -> STALL_EXIT."""
     now_naive = now_ist.astimezone(_IST).replace(tzinfo=None) if now_ist.tzinfo is not None else now_ist
     eff_exit = compute_effective_exit_time(pos.entry_time, now_naive.date(), cfg)
     if now_naive >= eff_exit:
@@ -393,4 +483,13 @@ def evaluate_open_exit_reason(
         return "SL_HIT"
     if exit_bid > 0.0 and pos.tp_price > 0.0 and exit_bid >= pos.tp_price:
         return "TP_HIT"
+    if cfg.stall_exit_minutes > 0 and exit_bid > 0.0 and pos.entry_price > 0.0:
+        entry_naive = _parse_ist_naive(pos.entry_time)
+        if (
+            entry_naive is not None
+            and entry_naive.date() == now_naive.date()
+            and now_naive >= entry_naive + timedelta(minutes=cfg.stall_exit_minutes)
+            and exit_bid < (pos.entry_price + cfg.stall_min_gain)
+        ):
+            return "STALL_EXIT"
     return ""

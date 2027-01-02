@@ -98,6 +98,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_180_SPECS.max_entry_price,
         help="Maximum 09:30 gap-overextension entry price (default: 205.0)",
     )
+    parser.add_argument(
+        "--min-watch-price",
+        type=float,
+        default=DEFAULT_180_SPECS.min_watch_price,
+        help=f"Minimum 09:25 watch candidate price (default: {DEFAULT_180_SPECS.min_watch_price})",
+    )
     parser.add_argument("--sl-points", type=float, default=DEFAULT_180_SPECS.sl_points, help="Fixed stop-loss points (default: 20.0)")
     parser.add_argument("--tp-points", type=float, default=DEFAULT_180_SPECS.tp_points, help="Fixed take-profit points (default: 40.0)")
     parser.add_argument("--watch-time", type=str, default=DEFAULT_180_SPECS.watch_hhmm, help="09:25 watchlist scan time IST HH:MM")
@@ -134,6 +140,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable 09:15 open direction confirmation filter",
     )
     parser.add_argument(
+        "--max-open-ext-pct",
+        type=float,
+        default=DEFAULT_180_SPECS.max_open_ext_pct,
+        help=f"Maximum aligned spot extension %% from 09:15 open (0 = disabled, default: {DEFAULT_180_SPECS.max_open_ext_pct})",
+    )
+    parser.add_argument(
+        "--spot-momentum-minutes",
+        type=int,
+        default=DEFAULT_180_SPECS.spot_momentum_minutes,
+        help=f"Minutes lookback for spot directional momentum confirmation (0 = disabled, default: {DEFAULT_180_SPECS.spot_momentum_minutes})",
+    )
+    parser.add_argument(
+        "--opp-decay-max-ratio",
+        type=float,
+        default=DEFAULT_180_SPECS.opp_decay_max_ratio,
+        help=f"Maximum opposite watched leg ratio vs 09:25 watch price (0 = disabled, default: {DEFAULT_180_SPECS.opp_decay_max_ratio})",
+    )
+    parser.add_argument(
         "--be-trigger-points",
         type=float,
         default=DEFAULT_180_SPECS.be_trigger_points,
@@ -145,6 +169,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_180_SPECS.be_offset_points,
         help=f"Breakeven SL offset above entry_price once triggered (default: {DEFAULT_180_SPECS.be_offset_points})",
     )
+    parser.add_argument(
+        "--stall-exit-minutes",
+        type=int,
+        default=DEFAULT_180_SPECS.stall_exit_minutes,
+        help=f"Minutes after fill to cut stalling positions below entry + stall-min-gain (0 = disabled, default: {DEFAULT_180_SPECS.stall_exit_minutes})",
+    )
+    parser.add_argument(
+        "--stall-min-gain",
+        type=float,
+        default=DEFAULT_180_SPECS.stall_min_gain,
+        help=f"Minimum option gain required at stall-exit-minutes to hold (default: {DEFAULT_180_SPECS.stall_min_gain})",
+    )
     parser.add_argument("--poll", type=int, default=5, help="Monitoring poll interval seconds (default: 5)")
     parser.add_argument("--order-type", choices=["LIMIT", "MARKET"], default="LIMIT", help="Entry/exit order type (default: LIMIT)")
     parser.add_argument("--limit-buffer-pct", type=float, default=0.05, help="Marketable limit buffer fraction (default: 0.05)")
@@ -153,7 +189,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-spread-pct", type=float, default=0.05, help="Maximum bid-ask spread fraction (default: 0.05)")
     parser.add_argument("--scan-strikes", type=int, default=12, help="Strike steps scanned each side of spot (default: 12)")
     parser.add_argument("--skip-dte0", action="store_true", default=False, help="Skip 0-DTE expiry days (default: False)")
+    parser.add_argument("--vix-min", type=float, default=0.0, help="Block 09:30 entry if India VIX < level (0 = disabled)")
     parser.add_argument("--vix-max", type=float, default=0.0, help="Block 09:30 entry if India VIX > level (0 = disabled)")
+    parser.add_argument(
+        "--vix-ma-days",
+        type=int,
+        default=0,
+        help="Block 09:30 entry if India VIX > prior N-day closing MA (0 = disabled)",
+    )
     parser.add_argument(
         "--skip-event-days",
         dest="skip_event_days",
@@ -200,6 +243,7 @@ def config_from_args(parsed: argparse.Namespace) -> Nifty180BuyerConfig:
         lots=parsed.lots,
         entry_threshold=parsed.entry_threshold,
         max_entry_price=parsed.max_entry_price,
+        min_watch_price=parsed.min_watch_price,
         sl_points=parsed.sl_points,
         tp_points=parsed.tp_points,
         watch_time=watch_t,
@@ -208,8 +252,13 @@ def config_from_args(parsed: argparse.Namespace) -> Nifty180BuyerConfig:
         exit_time=exit_t,
         hold_minutes=parsed.hold_minutes,
         require_open_dir=bool(parsed.require_open_dir),
+        max_open_ext_pct=parsed.max_open_ext_pct,
+        spot_momentum_minutes=parsed.spot_momentum_minutes,
+        opp_decay_max_ratio=parsed.opp_decay_max_ratio,
         be_trigger_points=parsed.be_trigger_points,
         be_offset_points=parsed.be_offset_points,
+        stall_exit_minutes=parsed.stall_exit_minutes,
+        stall_min_gain=parsed.stall_min_gain,
         poll_seconds=parsed.poll,
         order_type=str(parsed.order_type).upper(),
         limit_buffer_pct=parsed.limit_buffer_pct,
@@ -218,7 +267,9 @@ def config_from_args(parsed: argparse.Namespace) -> Nifty180BuyerConfig:
         max_spread_pct=parsed.max_spread_pct,
         scan_strikes_each_side=parsed.scan_strikes,
         skip_dte0=bool(parsed.skip_dte0),
+        vix_min_level=parsed.vix_min,
         vix_max_level=parsed.vix_max,
+        vix_ma_days=parsed.vix_ma_days,
         skip_event_days=bool(parsed.skip_event_days),
         ignore_holidays=bool(parsed.ignore_holidays),
         telegram_enabled=bool(parsed.telegram_enabled),
@@ -384,17 +435,24 @@ def main(args: Optional[Sequence[str]] = None) -> int:
         return 0
 
     logger.info(
-        "Starting NIFTY 180 Buyer Desk (%s | product=%s | lots=%d | watch=%s entry=%s exit=%s | threshold=%.1f max=%.1f SL=%.1f TP=%.1f | poll=%ds)...",
+        "Starting NIFTY 180 Buyer Desk (%s | product=%s | lots=%d | watch=%s entry=%s(%ds) exit=%s | watch>=%.1f threshold=%.1f max=%.1f ext<=%.2f%% SL=%.1f TP=%.1f stall=%dm | vix=[%.1f,%.1f] ma=%dd | poll=%ds)...",
         desk_cfg.mode,
         desk_cfg.product,
         desk_cfg.lots,
         desk_cfg.watch_time.strftime("%H:%M"),
         desk_cfg.entry_time.strftime("%H:%M"),
+        desk_cfg.entry_grace_seconds,
         desk_cfg.exit_time.strftime("%H:%M"),
+        desk_cfg.min_watch_price,
         desk_cfg.entry_threshold,
         desk_cfg.max_entry_price,
+        desk_cfg.max_open_ext_pct,
         desk_cfg.sl_points,
         desk_cfg.tp_points,
+        desk_cfg.stall_exit_minutes,
+        desk_cfg.vix_min_level,
+        desk_cfg.vix_max_level,
+        desk_cfg.vix_ma_days,
         desk_cfg.poll_seconds,
     )
     try:

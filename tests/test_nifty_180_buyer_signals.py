@@ -17,6 +17,7 @@ from strategy.nifty_180_buyer.signals import (
     evaluate_breakeven_sl,
     evaluate_open_exit_reason,
     extract_leg_quote,
+    resolve_spot_reference,
     select_0925_watch_candidates,
     select_buy_ref_price,
     select_exit_bid_price,
@@ -92,13 +93,13 @@ def test_select_0925_watch_candidates_nearest_le_180_and_peer_outward_step() -> 
     assert pe.strike == 24500.0 and pe.watch_price == pytest.approx(176.0)
     assert pe.symbol == "NFO:NIFTY26DEC24500PE"
 
-    # Colliding ORB/Strangle symbols (bare or prefixed) step outward cleanly
+    # Colliding ORB/Strangle symbols (bare or prefixed) step outward cleanly (legacy min_watch=0)
     ce2, pe2, msg2 = select_0925_watch_candidates(
         insts_multi,
         lambda syms: ({k: quotes[k] for k in syms if k in quotes}, {}),
         24480.0,
         today,
-        cfg,
+        Nifty180BuyerConfig(min_watch_price=0.0),
         "2026-12-24T09:25:01",
         excluded_symbols={"NIFTY26DEC24450CE", "NFO:NIFTY26DEC24500PE"},
     )
@@ -158,7 +159,7 @@ def test_select_0925_skip_dte0_spread_oi_and_spoof_ask_filters() -> None:
         "NFO:NIFTY26DEC24500PE": {"last_price": 176.0, "oi": 5000, "depth": {"buy": [{"price": 175.0}], "sell": [{"price": 400.0}]}},
         "NFO:NIFTY26DEC24450PE": {"last_price": 148.0, "oi": 5000, "depth": {"buy": [{"price": 147.5}], "sell": [{"price": 148.0}]}},
     }
-    cfg_liq = Nifty180BuyerConfig(min_oi=1000, max_spread_pct=0.05)
+    cfg_liq = Nifty180BuyerConfig(min_oi=1000, max_spread_pct=0.05, min_watch_price=0.0)
     ce_f, pe_f, msg_f = select_0925_watch_candidates(
         insts,
         lambda syms: ({k: filtered_quotes[k] for k in syms if k in filtered_quotes}, {}),
@@ -199,7 +200,13 @@ def test_quote_guards_stale_depth_spoof_ask_and_exit_bid() -> None:
 
 
 def test_evaluate_0930_trigger_tiebreak_gap_cap_and_exit_hierarchy() -> None:
-    cfg = Nifty180BuyerConfig(require_open_dir=False, exit_time=time(9, 45), hold_minutes=0)
+    cfg = Nifty180BuyerConfig(
+        require_open_dir=False,
+        spot_momentum_minutes=0,
+        opp_decay_max_ratio=0.0,
+        exit_time=time(9, 45),
+        hold_minutes=0,
+    )
     w_ce = WatchCandidate("CE", "NFO:NIFTY_CE", 24450.0, "2026-12-24", 65, 0.05, 174.0, "09:25")
     w_pe = WatchCandidate("PE", "NFO:NIFTY_PE", 24500.0, "2026-12-24", 65, 0.05, 176.0, "09:25")
 
@@ -388,7 +395,7 @@ def test_extract_leg_quote_guards_crossed_book_zero_q_ltp_nan_and_dynamic_lot_si
 
 
 def test_u3b_open_dir_filter_rolling_exit_and_breakeven_ratchet() -> None:
-    cfg = Nifty180BuyerConfig()  # U3b defaults
+    cfg = Nifty180BuyerConfig(spot_momentum_minutes=0, opp_decay_max_ratio=0.0)  # isolate U3b open-dir/BE rules
     w_ce = WatchCandidate("CE", "NFO:NIFTY_CE", 24450.0, "2026-12-24", 65, 0.05, 174.0, "09:25")
     w_pe = WatchCandidate("PE", "NFO:NIFTY_PE", 24500.0, "2026-12-24", 65, 0.05, 176.0, "09:25")
     both_q = {
@@ -434,3 +441,128 @@ def test_u3b_open_dir_filter_rolling_exit_and_breakeven_ratchet() -> None:
     pos.sl_price = float(new_sl)
     assert evaluate_breakeven_sl(pos, 205.0, cfg) is None
     assert evaluate_open_exit_reason(pos, 186.0, datetime(2026, 12, 24, 9, 40, 0), cfg) == "SL_HIT"
+
+
+def test_u4_min_watch_open_ext_cap_and_stall_exit() -> None:
+    today = date(2026, 12, 24)
+    insts, quotes = _sample_chain(today)
+    cfg = Nifty180BuyerConfig(spot_momentum_minutes=0, opp_decay_max_ratio=0.0)  # isolate U4 watch/ext/stall rules
+
+    # 24450CE=174 & 24500PE=176 pass; when excluded, 24500CE=142 (<155) and 24450PE=148 (<155) are rejected
+    ce_x, pe_x, msg_x = select_0925_watch_candidates(
+        insts,
+        lambda syms: ({k: quotes[k] for k in syms if k in quotes}, {}),
+        24480.0,
+        today,
+        cfg,
+        "2026-12-24T09:25:01",
+        excluded_symbols={"NIFTY26DEC24450CE", "NIFTY26DEC24500PE"},
+    )
+    assert ce_x is None and pe_x is None and msg_x == "NO_CANDIDATES"
+
+    # Boundary: 155.0 accepted, 154.99 rejected
+    quotes_b = dict(quotes)
+    quotes_b["NFO:NIFTY26DEC24450CE"] = {"last_price": 155.0, "oi": 5000, "depth": {"buy": [{"price": 154.5}], "sell": [{"price": 155.0}]}}
+    quotes_b["NFO:NIFTY26DEC24500PE"] = {"last_price": 154.95, "oi": 5000, "depth": {"buy": [{"price": 154.5}], "sell": [{"price": 154.95}]}}
+    ce_b, pe_b, msg_b = select_0925_watch_candidates(
+        insts,
+        lambda syms: ({k: quotes_b[k] for k in syms if k in quotes_b}, {}),
+        24480.0,
+        today,
+        cfg,
+        "2026-12-24T09:25:01",
+    )
+    assert msg_b == "OK" and ce_b is not None and ce_b.watch_price == pytest.approx(155.0)
+    assert pe_b is None
+
+    # Open extension cap: open=25000, 0.30% = 75 pts. +76 pts (>0.30%) rejected; +74 pts (<=0.30%) accepted
+    w_ce = WatchCandidate("CE", "NFO:NIFTY_CE", 25000.0, "2026-12-24", 65, 0.05, 174.0, "09:25")
+    w_pe = WatchCandidate("PE", "NFO:NIFTY_PE", 25000.0, "2026-12-24", 65, 0.05, 176.0, "09:25")
+    q_trig = {
+        "NFO:NIFTY_CE": {"last_price": 188.0, "depth": {"sell": [{"price": 188.0}]}},
+        "NFO:NIFTY_PE": {"last_price": 188.0, "depth": {"sell": [{"price": 188.0}]}},
+    }
+    w_hi, _, r_hi = evaluate_0930_trigger(w_ce, w_pe, lambda _s: (q_trig, {}), cfg, spot_ltp=25076.0, spot_open=25000.0)
+    assert w_hi is None and "ext" in r_hi
+    w_ok, px_ok, _ = evaluate_0930_trigger(w_ce, w_pe, lambda _s: (q_trig, {}), cfg, spot_ltp=25074.0, spot_open=25000.0)
+    assert w_ok is w_ce and px_ok == pytest.approx(188.0)
+    # Bearish extension check (-76 pts rejected, -74 pts accepted)
+    w_bear_hi, _, r_bhi = evaluate_0930_trigger(w_ce, w_pe, lambda _s: (q_trig, {}), cfg, spot_ltp=24924.0, spot_open=25000.0)
+    assert w_bear_hi is None and "ext" in r_bhi
+    w_bear_ok, _, _ = evaluate_0930_trigger(w_ce, w_pe, lambda _s: (q_trig, {}), cfg, spot_ltp=24926.0, spot_open=25000.0)
+    assert w_bear_ok is w_pe
+
+    # Stall exit: at 7m59s underwater -> holds; at 8m00s underwater (< entry_price) -> STALL_EXIT; >= entry_price -> holds
+    pos = Long180Position(
+        symbol="NFO:NIFTY_CE", opt_type="CE", strike=25000.0, expiry="2026-12-24",
+        lots=10, lot_size=65, tick_size=0.05, target_qty=650, filled_qty=650,
+        entry_price=185.0, sl_price=165.0, tp_price=225.0, watch_price=174.0, trigger_price=185.0,
+        entry_time="2026-12-24T09:30:05+05:30",
+    )
+    assert evaluate_open_exit_reason(pos, 180.0, datetime(2026, 12, 24, 9, 38, 4, tzinfo=ZoneInfo("Asia/Kolkata")), cfg) == ""
+    assert evaluate_open_exit_reason(pos, 180.0, datetime(2026, 12, 24, 9, 38, 5, tzinfo=ZoneInfo("Asia/Kolkata")), cfg) == "STALL_EXIT"
+    assert evaluate_open_exit_reason(pos, 185.0, datetime(2026, 12, 24, 9, 38, 5, tzinfo=ZoneInfo("Asia/Kolkata")), cfg) == ""
+    # SL_HIT takes priority over STALL_EXIT
+    assert evaluate_open_exit_reason(pos, 165.0, datetime(2026, 12, 24, 9, 38, 5, tzinfo=ZoneInfo("Asia/Kolkata")), cfg) == "SL_HIT"
+
+
+def test_u4m_spot_momentum_and_opp_decay_filters() -> None:
+    ist = ZoneInfo("Asia/Kolkata")
+    now = datetime(2026, 12, 24, 9, 30, 10, tzinfo=ist)
+
+    # resolve_spot_reference ignores wrong date, too-old (>4m30s), and future (>now-3m), picks latest in [target-90s, target]
+    hist = {
+        "2026-12-23T09:27:00+05:30": 24000.0,  # prior day
+        "2026-12-24T09:25:00+05:30": 24410.0,  # >90s before 09:27:10 target
+        "2026-12-24T09:26:50+05:30": 24470.0,  # within [09:25:40, 09:27:10]
+        "2026-12-24T09:27:05+05:30": 24482.0,  # closer to target 09:27:10
+        "2026-12-24T09:27:15+05:30": 24499.0,  # after 09:27:10 target (<3m old)
+    }
+    assert resolve_spot_reference(hist, now, lookback_minutes=3) == pytest.approx(24482.0)
+    assert resolve_spot_reference({"2026-12-24T09:25:00+05:30": 24410.0}, now, lookback_minutes=3) is None
+
+    cfg = Nifty180BuyerConfig()  # spot_momentum_minutes=3, opp_decay_max_ratio=0.97
+    w_ce = WatchCandidate("CE", "NFO:NIFTY_CE", 24450.0, "2026-12-24", 65, 0.05, 174.0, "09:25")
+    w_pe = WatchCandidate("PE", "NFO:NIFTY_PE", 24500.0, "2026-12-24", 65, 0.05, 176.0, "09:25")
+    # 176.0 * 0.97 = 170.72
+    q_opp_flat = {
+        "NFO:NIFTY_CE": {"last_price": 186.0, "depth": {"sell": [{"price": 186.0}]}},
+        "NFO:NIFTY_PE": {"last_price": 171.0, "depth": {"sell": [{"price": 171.0}]}},
+    }
+    q_opp_decayed = {
+        "NFO:NIFTY_CE": {"last_price": 186.0, "depth": {"sell": [{"price": 186.0}]}},
+        "NFO:NIFTY_PE": {"last_price": 170.5, "depth": {"sell": [{"price": 170.5}]}},
+    }
+
+    # Missing spot_ref fails closed
+    w0, _, r0 = evaluate_0930_trigger(w_ce, w_pe, lambda _s: (q_opp_decayed, {}), cfg, spot_ltp=24500.0, spot_open=24460.0, spot_ref=0.0)
+    assert w0 is None and "momentum ref unavailable" in r0
+
+    # Spot <= spot_ref blocks CE even when above open and PE decayed
+    w1, _, r1 = evaluate_0930_trigger(w_ce, w_pe, lambda _s: (q_opp_decayed, {}), cfg, spot_ltp=24495.0, spot_open=24460.0, spot_ref=24495.0)
+    assert w1 is None and "3m_ref" in r1
+
+    # PE not decayed (>= 0.97 * 176 = 170.72) blocks CE even when spot > spot_ref
+    w2, _, r2 = evaluate_0930_trigger(w_ce, w_pe, lambda _s: (q_opp_flat, {}), cfg, spot_ltp=24505.0, spot_open=24460.0, spot_ref=24495.0)
+    assert w2 is None and "opp PE" in r2
+
+    # Missing opposite quote fails closed when opp_cand is present
+    q_missing_opp = {"NFO:NIFTY_CE": {"last_price": 186.0, "depth": {"sell": [{"price": 186.0}]}}}
+    w_miss, _, r_miss = evaluate_0930_trigger(w_ce, w_pe, lambda _s: (q_missing_opp, {}), cfg, spot_ltp=24505.0, spot_open=24460.0, spot_ref=24495.0)
+    assert w_miss is None and "opp PE no quote" in r_miss
+
+    # Both pass -> triggers CE
+    w_ok, px_ok, r_ok = evaluate_0930_trigger(w_ce, w_pe, lambda _s: (q_opp_decayed, {}), cfg, spot_ltp=24505.0, spot_open=24460.0, spot_ref=24495.0)
+    assert w_ok is w_ce and px_ok == pytest.approx(186.0) and r_ok == "TRIGGER"
+
+    # Symmetric PE check: spot < open, spot < spot_ref, CE <= 174 * 0.97 (168.78)
+    q_pe_ok = {
+        "NFO:NIFTY_CE": {"last_price": 168.5, "depth": {"sell": [{"price": 168.5}]}},
+        "NFO:NIFTY_PE": {"last_price": 187.0, "depth": {"sell": [{"price": 187.0}]}},
+    }
+    w_pe_ok, px_pe, r_pe = evaluate_0930_trigger(w_ce, w_pe, lambda _s: (q_pe_ok, {}), cfg, spot_ltp=24410.0, spot_open=24460.0, spot_ref=24425.0)
+    assert w_pe_ok is w_pe and px_pe == pytest.approx(187.0) and r_pe == "TRIGGER"
+
+    # Only CE watched (watch_pe=None) passes opp check cleanly
+    w_single, px_s, _ = evaluate_0930_trigger(w_ce, None, lambda _s: (q_missing_opp, {}), cfg, spot_ltp=24505.0, spot_open=24460.0, spot_ref=24495.0)
+    assert w_single is w_ce and px_s == pytest.approx(186.0)

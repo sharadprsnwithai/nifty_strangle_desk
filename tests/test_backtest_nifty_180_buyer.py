@@ -119,7 +119,16 @@ def test_nifty_180_tiebreak_and_tp_exit() -> None:
         ("CALL", 24000, 18): (210.0, 232.0, 208.0, 225.0),
     }
     chain = _make_synthetic_chain([(date(2025, 1, 2), 24000.0, 24000.0, 24000.0, ov)])
-    cfg = BacktestConfig(lot_size=75, lots=1, slippage_per_share=0.0, require_open_dir=False, entry_end_min=15, be_trigger_pts=0.0)
+    cfg = BacktestConfig(
+        lot_size=75,
+        lots=1,
+        slippage_per_share=0.0,
+        require_open_dir=False,
+        entry_end_min=15,
+        be_trigger_pts=0.0,
+        spot_momentum_mins=0,
+        opp_decay_max_ratio=0.0,
+    )
     trades = run_nifty_180_1m(chain, cfg, skip_dte0=False)
 
     assert len(trades) == 1
@@ -142,7 +151,7 @@ def test_nifty_180_u3b_open_dir_continuous_window_and_causal_breakeven() -> None
         ("CALL", 24000, 19): (200.0, 201.0, 184.0, 185.0),
     }
     chain = _make_synthetic_chain([(date(2025, 1, 2), 24000.0, 24020.0, 24030.0, ov)])
-    cfg = BacktestConfig(lot_size=75, lots=1, slippage_per_share=0.0)
+    cfg = BacktestConfig(lot_size=75, lots=1, slippage_per_share=0.0, entry_end_min=19, spot_momentum_mins=0, opp_decay_max_ratio=0.0)
     trades = run_nifty_180_1m(chain, cfg, skip_dte0=False)
 
     assert len(trades) == 1
@@ -258,7 +267,7 @@ def test_ltp_schema_loader_auto_lot_size_and_cost_breakdown(tmp_path: Path) -> N
     assert list(chain.is_expiry_by_day) == [False, True]
     assert chain.lot_size_by_day == (75, 75)
 
-    cfg = BacktestConfig(lot_size=65, lots=2, slippage_per_share=0.25, skip_dte0=True)
+    cfg = BacktestConfig(lot_size=65, lots=2, slippage_per_share=0.25, skip_dte0=True, spot_momentum_mins=0, opp_decay_max_ratio=0.0)
     trades = run_nifty_180_1m(chain, cfg, auto_lot_size=True)
     assert len(trades) == 1
     tr = trades[0]
@@ -273,4 +282,109 @@ def test_ltp_schema_loader_auto_lot_size_and_cost_breakdown(tmp_path: Path) -> N
     detail = _format_monthly_detail_table(trades)
     assert "2025-01" in detail
     assert "TOTAL" in detail
+
+
+def test_backtest_u4_min_watch_open_ext_and_stall_exit() -> None:
+    # Day 1: watch=150 (<155) -> filtered when min_watch_price=155
+    # Day 2: spot overextended +80 pts (+0.333% > 0.30%) -> filtered when max_open_ext_pct=0.30
+    # Day 3: valid entry at m=15 (186.0), holds underwater at 181.0 through m=22 (8th bar) -> STALL_EXIT
+    ov1 = {("CALL", 24000, 10): (150.0, 151.0, 149.0, 150.0), ("CALL", 24000, 15): (186.0, 190.0, 185.0, 188.0)}
+    ov2 = {("CALL", 24000, 10): (175.0, 176.0, 174.0, 175.0), ("CALL", 24000, 15): (186.0, 190.0, 185.0, 188.0)}
+    ov3 = {("CALL", 24000, 10): (175.0, 176.0, 174.0, 175.0), ("CALL", 24000, 15): (186.0, 188.0, 185.0, 186.0)}
+    for m in range(16, 25):
+        ov3[("CALL", 24000, m)] = (182.0, 183.0, 180.0, 181.0)
+    chain = _make_synthetic_chain([
+        (date(2025, 1, 2), 24000.0, 24010.0, 24020.0, ov1),
+        (date(2025, 1, 3), 24000.0, 24080.0, 24080.0, ov2),
+        (date(2025, 1, 6), 24000.0, 24020.0, 24020.0, ov3),
+    ])
+    cfg_u4 = BacktestConfig(lot_size=75, lots=1, slippage_per_share=0.0, spot_momentum_mins=0, opp_decay_max_ratio=0.0)
+    trades_u4 = run_nifty_180_1m(chain, cfg_u4, skip_dte0=False)
+    assert len(trades_u4) == 1
+    assert trades_u4[0].trade_date == date(2025, 1, 6)
+    assert trades_u4[0].exit_reason == "STALL_EXIT"
+    assert trades_u4[0].exit_min == 22
+    assert trades_u4[0].exit_price == pytest.approx(181.0)
+
+    with pytest.raises(ValueError, match="min_watch_price"):
+        BacktestConfig(min_watch_price=-1.0)
+    with pytest.raises(ValueError, match="max_open_ext_pct"):
+        BacktestConfig(max_open_ext_pct=-0.1)
+    with pytest.raises(ValueError, match="stall_exit_mins"):
+        BacktestConfig(stall_exit_mins=-1)
+    with pytest.raises(ValueError, match="spot_momentum_mins"):
+        BacktestConfig(spot_momentum_mins=-1)
+    with pytest.raises(ValueError, match="opp_decay_max_ratio"):
+        BacktestConfig(opp_decay_max_ratio=-0.1)
+
+    vix_ctx = {
+        date(2025, 1, 2): (14.0, 15.0),
+        date(2025, 1, 3): (14.0, 15.0),
+        date(2025, 1, 6): (16.0, 15.0),  # VIX > MA blocks 2025-01-06
+    }
+    trades_vix = run_nifty_180_1m(
+        chain, cfg_u4, skip_dte0=False,
+        vix_context=vix_ctx, vix_min=10.5, vix_max=22.0, require_vix_le_ma=True,
+    )
+    assert trades_vix == []
+
+
+def test_backtest_u4m_spot_3m_momentum_and_opp_decay() -> None:
+    # Build 2 days with 1m spot progression from 09:27 (m=12) to 09:30 (m=15):
+    # Day 1: spot stalls/dips between m=12 (24020) and m=15 (24015), even though > open (24000) -> rejected.
+    # Day 2: spot rises from m=12 (24010) to m=15 (24025); first m=15 PE=175 (>0.97*176) rejected, m=16 PE=170 (<=170.72) enters!
+    rows: List[Dict[str, object]] = []
+    for d_idx, t_date in enumerate((date(2025, 1, 2), date(2025, 1, 3))):
+        for m in range(35):
+            ts = datetime(t_date.year, t_date.month, t_date.day, 9, 15) + timedelta(minutes=m)
+            if d_idx == 0:
+                sp = 24000.0 if m == 0 else (24020.0 if m <= 14 else 24015.0)
+            else:
+                if m == 0:
+                    sp = 24000.0
+                elif m <= 13:
+                    sp = 24010.0
+                elif m == 15:
+                    sp = 24025.0
+                else:
+                    sp = 24030.0
+            for off, strike in ((-1, 23950.0), (0, 24000.0), (1, 24050.0)):
+                for opt_type in ("CALL", "PUT"):
+                    px = 120.0
+                    if off == 0 and opt_type == "CALL":
+                        if m == 10:
+                            px = 175.0
+                        elif m >= 15:
+                            px = 186.0 if m == 15 else (187.0 if m == 16 else 228.0)
+                    elif off == 0 and opt_type == "PUT":
+                        if m == 10:
+                            px = 176.0
+                        elif d_idx == 0 and m >= 15:
+                            px = 165.0
+                        elif d_idx == 1 and m == 15:
+                            px = 175.0  # > 170.72
+                        elif d_idx == 1 and m >= 16:
+                            px = 170.0  # <= 170.72
+                    rows.append(
+                        {
+                            "ist": ts,
+                            "strike_offset": off,
+                            "option_type": opt_type,
+                            "strike": strike,
+                            "spot": sp,
+                            "open": px,
+                            "high": px,
+                            "low": px,
+                            "close": px,
+                        }
+                    )
+    chain = build_option_chain_1m(pd.DataFrame(rows), min_day_bars=30)
+    cfg = BacktestConfig(lot_size=75, lots=1, slippage_per_share=0.0)
+    assert cfg.spot_momentum_mins == 3 and cfg.opp_decay_max_ratio == pytest.approx(0.97)
+    trades = run_nifty_180_1m(chain, cfg, skip_dte0=False)
+    assert len(trades) == 1
+    assert trades[0].trade_date == date(2025, 1, 3)
+    assert trades[0].entry_min == 16
+    assert trades[0].entry_price == pytest.approx(187.0)
+    assert trades[0].exit_reason == "TP_HIT"
 

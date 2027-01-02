@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import time
+import math
 from typing import Any, Dict, List, Optional
 
 from strategy.nifty_180_buyer.specs import (
@@ -87,6 +88,7 @@ class Nifty180BuyerConfig:
     lots: int = DEFAULT_180_SPECS.lots
     entry_threshold: float = DEFAULT_180_SPECS.entry_threshold
     max_entry_price: float = DEFAULT_180_SPECS.max_entry_price
+    min_watch_price: float = DEFAULT_180_SPECS.min_watch_price
     sl_points: float = DEFAULT_180_SPECS.sl_points
     tp_points: float = DEFAULT_180_SPECS.tp_points
     watch_time: time = time(9, 25)
@@ -95,8 +97,13 @@ class Nifty180BuyerConfig:
     exit_time: time = time(9, 50)
     hold_minutes: int = DEFAULT_180_SPECS.hold_minutes
     require_open_dir: bool = DEFAULT_180_SPECS.require_open_dir
+    max_open_ext_pct: float = DEFAULT_180_SPECS.max_open_ext_pct
+    spot_momentum_minutes: int = DEFAULT_180_SPECS.spot_momentum_minutes
+    opp_decay_max_ratio: float = DEFAULT_180_SPECS.opp_decay_max_ratio
     be_trigger_points: float = DEFAULT_180_SPECS.be_trigger_points
     be_offset_points: float = DEFAULT_180_SPECS.be_offset_points
+    stall_exit_minutes: int = DEFAULT_180_SPECS.stall_exit_minutes
+    stall_min_gain: float = DEFAULT_180_SPECS.stall_min_gain
     poll_seconds: int = 5
     order_type: str = "LIMIT"
     limit_buffer_pct: float = 0.05
@@ -105,7 +112,9 @@ class Nifty180BuyerConfig:
     max_spread_pct: float = 0.05
     scan_strikes_each_side: int = 12
     skip_dte0: bool = False
+    vix_min_level: float = 0.0
     vix_max_level: float = 0.0
+    vix_ma_days: int = 0
     skip_event_days: bool = False
     ignore_holidays: bool = False
     telegram_enabled: bool = True
@@ -134,6 +143,10 @@ class Nifty180BuyerConfig:
             raise ValueError(
                 f"max_entry_price ({self.max_entry_price}) must be >= entry_threshold ({self.entry_threshold})"
             )
+        if self.min_watch_price < 0 or self.min_watch_price > self.entry_threshold:
+            raise ValueError(
+                f"min_watch_price ({self.min_watch_price}) must be in [0, entry_threshold ({self.entry_threshold})]"
+            )
         if self.sl_points <= 0:
             raise ValueError(f"sl_points must be > 0, got {self.sl_points}")
         if self.tp_points <= 0:
@@ -146,12 +159,22 @@ class Nifty180BuyerConfig:
             raise ValueError(f"entry_grace_seconds must be >= 5, got {self.entry_grace_seconds}")
         if self.hold_minutes < 0:
             raise ValueError(f"hold_minutes must be >= 0, got {self.hold_minutes}")
+        if self.max_open_ext_pct < 0:
+            raise ValueError(f"max_open_ext_pct must be >= 0, got {self.max_open_ext_pct}")
+        if self.spot_momentum_minutes < 0:
+            raise ValueError(f"spot_momentum_minutes must be >= 0, got {self.spot_momentum_minutes}")
+        if self.opp_decay_max_ratio < 0 or not math.isfinite(self.opp_decay_max_ratio):
+            raise ValueError(f"opp_decay_max_ratio must be finite and >= 0, got {self.opp_decay_max_ratio}")
         if self.be_trigger_points < 0:
             raise ValueError(f"be_trigger_points must be >= 0, got {self.be_trigger_points}")
         if self.be_trigger_points > 0 and self.be_offset_points > self.be_trigger_points:
             raise ValueError(
                 f"be_offset_points ({self.be_offset_points}) must be <= be_trigger_points ({self.be_trigger_points})"
             )
+        if self.stall_exit_minutes < 0:
+            raise ValueError(f"stall_exit_minutes must be >= 0, got {self.stall_exit_minutes}")
+        if not math.isfinite(self.stall_min_gain):
+            raise ValueError(f"stall_min_gain must be finite, got {self.stall_min_gain}")
         if self.poll_seconds < 1:
             raise ValueError(f"poll_seconds must be >= 1, got {self.poll_seconds}")
         if self.limit_buffer_pct < 0:
@@ -164,8 +187,16 @@ class Nifty180BuyerConfig:
             raise ValueError(f"max_spread_pct must be >= 0, got {self.max_spread_pct}")
         if self.scan_strikes_each_side < 1:
             raise ValueError(f"scan_strikes_each_side must be >= 1, got {self.scan_strikes_each_side}")
+        if self.vix_min_level < 0:
+            raise ValueError(f"vix_min_level must be >= 0, got {self.vix_min_level}")
         if self.vix_max_level < 0:
             raise ValueError(f"vix_max_level must be >= 0, got {self.vix_max_level}")
+        if self.vix_min_level > 0 and self.vix_max_level > 0 and self.vix_min_level > self.vix_max_level:
+            raise ValueError(
+                f"vix_min_level ({self.vix_min_level}) must be <= vix_max_level ({self.vix_max_level})"
+            )
+        if self.vix_ma_days < 0:
+            raise ValueError(f"vix_ma_days must be >= 0, got {self.vix_ma_days}")
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Nifty180BuyerConfig":
@@ -175,6 +206,7 @@ class Nifty180BuyerConfig:
             "lots",
             "entry_threshold",
             "max_entry_price",
+            "min_watch_price",
             "sl_points",
             "tp_points",
             "watch_time",
@@ -183,8 +215,13 @@ class Nifty180BuyerConfig:
             "exit_time",
             "hold_minutes",
             "require_open_dir",
+            "max_open_ext_pct",
+            "spot_momentum_minutes",
+            "opp_decay_max_ratio",
             "be_trigger_points",
             "be_offset_points",
+            "stall_exit_minutes",
+            "stall_min_gain",
             "poll_seconds",
             "order_type",
             "limit_buffer_pct",
@@ -193,7 +230,9 @@ class Nifty180BuyerConfig:
             "max_spread_pct",
             "scan_strikes_each_side",
             "skip_dte0",
+            "vix_min_level",
             "vix_max_level",
+            "vix_ma_days",
             "skip_event_days",
             "ignore_holidays",
             "telegram_enabled",
@@ -206,6 +245,7 @@ class Nifty180BuyerConfig:
             lots=_as_int(data, "lots", DEFAULT_180_SPECS.lots),
             entry_threshold=_as_float(data, "entry_threshold", DEFAULT_180_SPECS.entry_threshold),
             max_entry_price=_as_float(data, "max_entry_price", DEFAULT_180_SPECS.max_entry_price),
+            min_watch_price=_as_float(data, "min_watch_price", DEFAULT_180_SPECS.min_watch_price),
             sl_points=_as_float(data, "sl_points", DEFAULT_180_SPECS.sl_points),
             tp_points=_as_float(data, "tp_points", DEFAULT_180_SPECS.tp_points),
             watch_time=_parse_time_value(data.get("watch_time"), time(9, 25)),
@@ -214,8 +254,13 @@ class Nifty180BuyerConfig:
             exit_time=_parse_time_value(data.get("exit_time"), time(9, 50)),
             hold_minutes=_as_int(data, "hold_minutes", DEFAULT_180_SPECS.hold_minutes),
             require_open_dir=_as_bool(data, "require_open_dir", DEFAULT_180_SPECS.require_open_dir),
+            max_open_ext_pct=_as_float(data, "max_open_ext_pct", DEFAULT_180_SPECS.max_open_ext_pct),
+            spot_momentum_minutes=_as_int(data, "spot_momentum_minutes", DEFAULT_180_SPECS.spot_momentum_minutes),
+            opp_decay_max_ratio=_as_float(data, "opp_decay_max_ratio", DEFAULT_180_SPECS.opp_decay_max_ratio),
             be_trigger_points=_as_float(data, "be_trigger_points", DEFAULT_180_SPECS.be_trigger_points),
             be_offset_points=_as_float(data, "be_offset_points", DEFAULT_180_SPECS.be_offset_points),
+            stall_exit_minutes=_as_int(data, "stall_exit_minutes", DEFAULT_180_SPECS.stall_exit_minutes),
+            stall_min_gain=_as_float(data, "stall_min_gain", DEFAULT_180_SPECS.stall_min_gain),
             poll_seconds=_as_int(data, "poll_seconds", 5),
             order_type=_as_str(data, "order_type", "LIMIT"),
             limit_buffer_pct=_as_float(data, "limit_buffer_pct", 0.05),
@@ -224,7 +269,9 @@ class Nifty180BuyerConfig:
             max_spread_pct=_as_float(data, "max_spread_pct", 0.05),
             scan_strikes_each_side=_as_int(data, "scan_strikes_each_side", 12),
             skip_dte0=_as_bool(data, "skip_dte0", False),
+            vix_min_level=_as_float(data, "vix_min_level", 0.0),
             vix_max_level=_as_float(data, "vix_max_level", 0.0),
+            vix_ma_days=_as_int(data, "vix_ma_days", 0),
             skip_event_days=_as_bool(data, "skip_event_days", False),
             ignore_holidays=_as_bool(data, "ignore_holidays", False),
             telegram_enabled=_as_bool(data, "telegram_enabled", True),
@@ -443,6 +490,7 @@ class Nifty180BuyerState:
     watch_ce: Optional[WatchCandidate] = None
     watch_pe: Optional[WatchCandidate] = None
     open_spot: float = 0.0
+    spot_history: Dict[str, float] = field(default_factory=dict)
     triggered_date: str = ""
     position: Optional[Long180Position] = None
     closed_trades: List[Dict[str, Any]] = field(default_factory=list)
@@ -466,6 +514,7 @@ class Nifty180BuyerState:
             "watch_ce",
             "watch_pe",
             "open_spot",
+            "spot_history",
             "triggered_date",
             "position",
             "closed_trades",
@@ -477,6 +526,18 @@ class Nifty180BuyerState:
         raw_pos = data.get("position")
         raw_closed = data.get("closed_trades")
         closed_list = [dict(item) for item in raw_closed if isinstance(item, dict)] if isinstance(raw_closed, list) else []
+        raw_spot_hist = data.get("spot_history")
+        spot_hist: Dict[str, float] = {}
+        if isinstance(raw_spot_hist, dict):
+            for raw_ts, raw_px in raw_spot_hist.items():
+                if not isinstance(raw_ts, str) or not raw_ts.strip():
+                    continue
+                try:
+                    px = float(raw_px)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if math.isfinite(px) and px > 0.0:
+                    spot_hist[raw_ts.strip()] = px
 
         return cls(
             date=_as_str(data, "date", ""),
@@ -485,6 +546,7 @@ class Nifty180BuyerState:
             watch_ce=WatchCandidate.from_dict(raw_watch_ce) if isinstance(raw_watch_ce, dict) else None,
             watch_pe=WatchCandidate.from_dict(raw_watch_pe) if isinstance(raw_watch_pe, dict) else None,
             open_spot=_as_float(data, "open_spot", 0.0),
+            spot_history=spot_hist,
             triggered_date=_as_str(data, "triggered_date", ""),
             position=Long180Position.from_dict(raw_pos) if isinstance(raw_pos, dict) else None,
             closed_trades=closed_list,
@@ -500,6 +562,7 @@ class Nifty180BuyerState:
             "watch_ce": self.watch_ce.to_dict() if self.watch_ce is not None else None,
             "watch_pe": self.watch_pe.to_dict() if self.watch_pe is not None else None,
             "open_spot": self.open_spot,
+            "spot_history": dict(self.spot_history),
             "triggered_date": self.triggered_date,
             "position": self.position.to_dict() if self.position is not None else None,
             "closed_trades": [dict(item) for item in self.closed_trades],

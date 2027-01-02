@@ -307,7 +307,15 @@ def test_full_e2e_intraday_timeline_entry_exit_alerts_ledger_and_diagnostics(
 ) -> None:
     now_box = {"dt": datetime(2026, 12, 24, 9, 20, 0, tzinfo=_IST)}
     state_path = tmp_path / f"state_{exit_scenario}.json"
-    cfg = Nifty180BuyerConfig(mode="PAPER", product="MIS", lots=10, state_file=str(state_path))
+    cfg = Nifty180BuyerConfig(
+        mode="PAPER",
+        product="MIS",
+        lots=10,
+        entry_grace_seconds=300,
+        spot_momentum_minutes=0,
+        opp_decay_max_ratio=0.0,
+        state_file=str(state_path),
+    )
     kite = StubKite(expiry=date(2026, 12, 24), spot_ltp=24480.0)
     _seed_standard_0925_chain(kite)
     om = OrderManager(mode="PAPER", product="MIS")
@@ -729,7 +737,7 @@ def test_live_mis_reconciliation_partial_already_flat_peer_step_and_token_refres
     om_tok = StubOrderPort("LIVE", kite=stale_kite)
 
     desk_peer = Nifty180BuyerDesk(
-        config=Nifty180BuyerConfig(mode="PAPER", state_file=str(peer_dir / "nifty_180_buyer_paper_state.json")),
+        config=Nifty180BuyerConfig(mode="PAPER", min_watch_price=0.0, state_file=str(peer_dir / "nifty_180_buyer_paper_state.json")),
         kite=stale_kite,
         order_manager=om_tok,
         session_refresher=lambda _k: fresh_kite,
@@ -754,6 +762,8 @@ def test_optional_vix_max_and_skip_event_days_gates_and_holiday_guard(tmp_path: 
         config=Nifty180BuyerConfig(
             mode="PAPER",
             ignore_holidays=True,
+            spot_momentum_minutes=0,
+            opp_decay_max_ratio=0.0,
             state_file=str(tmp_path / "allow.json"),
         ),
         kite=kite_allow,
@@ -774,6 +784,8 @@ def test_optional_vix_max_and_skip_event_days_gates_and_holiday_guard(tmp_path: 
         config=Nifty180BuyerConfig(
             mode="PAPER",
             vix_max_level=16.0,
+            spot_momentum_minutes=0,
+            opp_decay_max_ratio=0.0,
             state_file=str(tmp_path / "vix_block.json"),
         ),
         kite=kite_vix,
@@ -787,6 +799,128 @@ def test_optional_vix_max_and_skip_event_days_gates_and_holiday_guard(tmp_path: 
     assert r_vix["action"] == "SKIPPED_VIX"
     assert desk_vix.state.status == "COMPLETED"
     assert len(om_vix.buy_calls) == 0
+
+    # 2b. vix_min_level=10.5 blocks entry when VIX=10.1 < 10.5
+    kite_vix_lo = StubKite(expiry=date(2026, 12, 24), spot_ltp=24480.0, vix_ltp=10.1)
+    _seed_standard_0925_chain(kite_vix_lo)
+    now_vix_lo = {"dt": datetime(2026, 12, 24, 9, 25, 2, tzinfo=_IST)}
+    om_vix_lo = StubOrderPort("PAPER")
+    desk_vix_lo = Nifty180BuyerDesk(
+        config=Nifty180BuyerConfig(
+            mode="PAPER",
+            vix_min_level=10.5,
+            vix_max_level=22.0,
+            spot_momentum_minutes=0,
+            opp_decay_max_ratio=0.0,
+            state_file=str(tmp_path / "vix_min_block.json"),
+        ),
+        kite=kite_vix_lo,
+        order_manager=om_vix_lo,
+        now_fn=lambda: now_vix_lo["dt"],
+    )
+    assert desk_vix_lo.step()["status"] == "WATCHING"
+    now_vix_lo["dt"] = datetime(2026, 12, 24, 9, 30, 5, tzinfo=_IST)
+    kite_vix_lo.set_option_price("NFO:NIFTY26DEC24450CE", bid=184.5, ask=185.0, ltp=184.8)
+    r_vix_lo = desk_vix_lo.step()
+    assert r_vix_lo["action"] == "SKIPPED_VIX"
+    assert desk_vix_lo.state.status == "COMPLETED"
+    assert len(om_vix_lo.buy_calls) == 0
+
+    # 2c. vix_ma_days=20 blocks when VIX > prior 20d closing MA (strictly < today), and allows when VIX <= MA (with caching)
+    from datetime import timedelta as _td
+
+    def _hist_rows(closes: List[float], ref_day: date) -> List[Dict[str, Any]]:
+        out = [
+            {"date": datetime.combine(ref_day - _td(days=len(closes) - idx), datetime.min.time()), "close": c_val}
+            for idx, c_val in enumerate(closes)
+        ]
+        # Include today's partial candle to verify zero-lookahead exclusion
+        out.append({"date": datetime.combine(ref_day, datetime.min.time()), "close": 99.0})
+        return out
+
+    class HistKite(StubKite):
+        def __init__(self, closes: List[float], **kw: Any) -> None:
+            super().__init__(**kw)
+            self._closes = closes
+            self.hist_calls = 0
+
+        def historical_data(self, *args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
+            self.hist_calls += 1
+            return _hist_rows(self._closes, date(2026, 12, 24))
+
+    kite_ma_blk = HistKite([13.0] * 20, expiry=date(2026, 12, 24), spot_ltp=24480.0, vix_ltp=13.5)
+    _seed_standard_0925_chain(kite_ma_blk)
+    now_ma = {"dt": datetime(2026, 12, 24, 9, 25, 2, tzinfo=_IST)}
+    om_ma_blk = StubOrderPort("PAPER")
+    desk_ma_blk = Nifty180BuyerDesk(
+        config=Nifty180BuyerConfig(
+            mode="PAPER",
+            vix_min_level=10.5,
+            vix_max_level=22.0,
+            vix_ma_days=20,
+            spot_momentum_minutes=0,
+            opp_decay_max_ratio=0.0,
+            state_file=str(tmp_path / "vix_ma_blk.json"),
+        ),
+        kite=kite_ma_blk,
+        order_manager=om_ma_blk,
+        now_fn=lambda: now_ma["dt"],
+    )
+    assert desk_ma_blk.step()["status"] == "WATCHING"
+    now_ma["dt"] = datetime(2026, 12, 24, 9, 30, 5, tzinfo=_IST)
+    kite_ma_blk.set_option_price("NFO:NIFTY26DEC24450CE", bid=184.5, ask=185.0, ltp=184.8)
+    r_ma_blk = desk_ma_blk.step()
+    assert r_ma_blk["action"] == "SKIPPED_VIX" and desk_ma_blk.state.status == "COMPLETED"
+    assert len(om_ma_blk.buy_calls) == 0
+
+    # VIX=13.5 <= 20d MA=15.0 (despite today's partial 99.0 row) -> enters cleanly
+    kite_ma_ok = HistKite([15.0] * 20, expiry=date(2026, 12, 24), spot_ltp=24480.0, vix_ltp=13.5)
+    _seed_standard_0925_chain(kite_ma_ok)
+    now_ma_ok = {"dt": datetime(2026, 12, 24, 9, 25, 2, tzinfo=_IST)}
+    om_ma_ok = StubOrderPort("PAPER")
+    desk_ma_ok = Nifty180BuyerDesk(
+        config=Nifty180BuyerConfig(
+            mode="PAPER",
+            vix_min_level=10.5,
+            vix_max_level=22.0,
+            vix_ma_days=20,
+            spot_momentum_minutes=0,
+            opp_decay_max_ratio=0.0,
+            state_file=str(tmp_path / "vix_ma_ok.json"),
+        ),
+        kite=kite_ma_ok,
+        order_manager=om_ma_ok,
+        now_fn=lambda: now_ma_ok["dt"],
+    )
+    assert desk_ma_ok.step()["status"] == "WATCHING"
+    now_ma_ok["dt"] = datetime(2026, 12, 24, 9, 30, 5, tzinfo=_IST)
+    kite_ma_ok.set_option_price("NFO:NIFTY26DEC24450CE", bid=184.5, ask=185.0, ltp=184.8)
+    assert desk_ma_ok.step()["action"] == "ENTERED"
+    assert kite_ma_ok.hist_calls == 1
+
+    # Insufficient VIX history (< 20 prior bars) fails closed (defers entry without buying)
+    kite_ma_short = HistKite([15.0] * 10, expiry=date(2026, 12, 24), spot_ltp=24480.0, vix_ltp=13.5)
+    _seed_standard_0925_chain(kite_ma_short)
+    now_ma_sh = {"dt": datetime(2026, 12, 24, 9, 25, 2, tzinfo=_IST)}
+    om_ma_sh = StubOrderPort("PAPER")
+    desk_ma_sh = Nifty180BuyerDesk(
+        config=Nifty180BuyerConfig(
+            mode="PAPER",
+            vix_ma_days=20,
+            spot_momentum_minutes=0,
+            opp_decay_max_ratio=0.0,
+            state_file=str(tmp_path / "vix_ma_short.json"),
+        ),
+        kite=kite_ma_short,
+        order_manager=om_ma_sh,
+        now_fn=lambda: now_ma_sh["dt"],
+    )
+    assert desk_ma_sh.step()["status"] == "WATCHING"
+    now_ma_sh["dt"] = datetime(2026, 12, 24, 9, 30, 5, tzinfo=_IST)
+    kite_ma_short.set_option_price("NFO:NIFTY26DEC24450CE", bid=184.5, ask=185.0, ltp=184.8)
+    r_sh = desk_ma_sh.step()
+    assert r_sh["action"] == "NO_TRIGGER" and r_sh["reason"] == "VIX_MA_UNAVAILABLE"
+    assert len(om_ma_sh.buy_calls) == 0
 
     # 3. skip_event_days=True blocks on event day without orders or Telegram spam
     kite_ev = StubKite(expiry=date(2026, 2, 5), spot_ltp=24480.0)
@@ -919,7 +1053,15 @@ def test_run_forever_telegram_disabled_and_entering_crash_recovery(tmp_path: Pat
 def test_partial_entry_partial_tp_exit_blended_pnl_and_enter_token_recovery(tmp_path: Path) -> None:
     # 1. Partial entry (325/650) -> PARTIAL + ENTRY alerts; partial TP exit (130/325) -> PARTIAL alert -> final 195 TP exit
     now_box = {"dt": datetime(2026, 12, 24, 9, 25, 2, tzinfo=_IST)}
-    cfg = Nifty180BuyerConfig(mode="LIVE", product="MIS", lots=10, order_timeout_seconds=1, state_file=str(tmp_path / "partial_flow.json"))
+    cfg = Nifty180BuyerConfig(
+        mode="LIVE",
+        product="MIS",
+        lots=10,
+        order_timeout_seconds=1,
+        spot_momentum_minutes=0,
+        opp_decay_max_ratio=0.0,
+        state_file=str(tmp_path / "partial_flow.json"),
+    )
     kite = StubKite()
     _seed_standard_0925_chain(kite)
     om = StubOrderPort("LIVE", kite=kite)
@@ -1009,7 +1151,13 @@ def test_partial_entry_partial_tp_exit_blended_pnl_and_enter_token_recovery(tmp_
     om_tok = StubOrderPort("LIVE", kite=kite_stale)
     om_tok.next_buy_error = TokenException("expired during place_order")
     desk_tok = Nifty180BuyerDesk(
-        config=Nifty180BuyerConfig(mode="LIVE", product="MIS", state_file=str(tmp_path / "tok_ent.json")),
+        config=Nifty180BuyerConfig(
+            mode="LIVE",
+            product="MIS",
+            spot_momentum_minutes=0,
+            opp_decay_max_ratio=0.0,
+            state_file=str(tmp_path / "tok_ent.json"),
+        ),
         kite=kite_stale,
         order_manager=om_tok,
         notifier=StubNotifier(),
@@ -1377,7 +1525,15 @@ def test_u3b_window_retry_open_dir_rolling_exit_and_breakeven_persistence(tmp_pa
     #    Simulate restart: reloads sl_price=186.0, drops to 185.5 -> exits SL_HIT cleanly.
     now_box = {"dt": datetime(2026, 12, 24, 9, 25, 2, tzinfo=_IST)}
     state_path = tmp_path / "u3b_state.json"
-    cfg = Nifty180BuyerConfig(mode="PAPER", product="MIS", lots=10, state_file=str(state_path))
+    cfg = Nifty180BuyerConfig(
+        mode="PAPER",
+        product="MIS",
+        lots=10,
+        entry_grace_seconds=300,
+        spot_momentum_minutes=0,
+        opp_decay_max_ratio=0.0,
+        state_file=str(state_path),
+    )
     kite = StubKite(expiry=date(2026, 12, 24), spot_ltp=24490.0, spot_open=24500.0)
     _seed_standard_0925_chain(kite)
     om = OrderManager(mode="PAPER", product="MIS")
@@ -1436,6 +1592,7 @@ def test_nifty_180_trigger_fetches_quote_once_and_logs_spread(tmp_path: Path) ->
         date="2025-01-06",
         mode="PAPER",
         status="WATCHING",
+        spot_history={"2025-01-06T09:27:05+05:30": 24010.0},
         watch_ce=WatchCandidate(
             "CE", "NFO:NIFTY2510924000CE", 24000.0, "2025-01-09", 65, 0.05, 175.0, "2025-01-06T09:25:00+05:30"
         ),
@@ -1491,6 +1648,7 @@ def test_nifty_180_spoofed_entry_ask_and_spot_ltp_fallback_sanitized(tmp_path: P
         mode="PAPER",
         status="WATCHING",
         open_spot=24000.0,
+        spot_history={"2025-01-06T09:27:05+05:30": 24010.0},
         watch_ce=WatchCandidate(
             "CE", "NFO:NIFTY2510924000CE", 24000.0, "2025-01-09", 65, 0.05, 175.0, "2025-01-06T09:25:00+05:30"
         ),
@@ -1550,3 +1708,151 @@ def test_nifty_180_spoofed_entry_ask_and_spot_ltp_fallback_sanitized(tmp_path: P
     assert len(diag_rows) == 1
     assert diag_rows[0]["entry_ask"] == 0.0
     assert diag_rows[0]["entry_slippage"] == pytest.approx(1.0)
+
+
+def test_u4_e2e_open_extension_block_and_stall_exit(tmp_path: Path) -> None:
+    now_box = {"dt": datetime(2026, 12, 24, 9, 25, 2, tzinfo=_IST)}
+    state_path = tmp_path / "u4_state.json"
+    cfg = Nifty180BuyerConfig(
+        mode="PAPER",
+        product="MIS",
+        lots=10,
+        spot_momentum_minutes=0,
+        opp_decay_max_ratio=0.0,
+        state_file=str(state_path),
+    )
+    assert cfg.entry_grace_seconds == 300
+    kite = StubKite(expiry=date(2026, 12, 24), spot_ltp=24480.0, spot_open=24450.0)
+    _seed_standard_0925_chain(kite)
+    om = OrderManager(mode="PAPER", product="MIS")
+    notif = StubNotifier()
+
+    desk = Nifty180BuyerDesk(
+        config=cfg,
+        kite=kite,
+        order_manager=om,
+        notifier=notif,
+        now_fn=lambda: now_box["dt"],
+        ledger_path=tmp_path / "trade_ledger.csv",
+    )
+    assert desk.step()["status"] == "WATCHING"
+
+    # 09:30:05 -> spot overextended >0.30% (+90 pts on 24450 = 0.368%) -> blocked cleanly
+    now_box["dt"] = datetime(2026, 12, 24, 9, 30, 5, tzinfo=_IST)
+    kite.spot_ltp = 24540.0
+    kite.set_option_price("NFO:NIFTY26DEC24450CE", bid=184.5, ask=185.0, ltp=184.8)
+    r_ext = desk.step()
+    assert r_ext["action"] == "NO_TRIGGER" and desk.state.status == "WATCHING"
+
+    # 09:33:05 -> spot pulls back within 0.30% (+50 pts = 0.204%) inside 5m (300s) grace -> enters CE
+    now_box["dt"] = datetime(2026, 12, 24, 9, 33, 5, tzinfo=_IST)
+    kite.spot_ltp = 24500.0
+    r_ent = desk.step()
+    assert r_ent["action"] == "ENTERED" and desk.state.status == "OPEN"
+
+    # 09:41:05 (8m elapsed) -> option bid 178 < entry 185 -> STALL_EXIT fires & records ledger
+    now_box["dt"] = datetime(2026, 12, 24, 9, 41, 5, tzinfo=_IST)
+    kite.set_option_price("NFO:NIFTY26DEC24450CE", bid=178.0, ask=178.5, ltp=178.2)
+    r_st = desk.step()
+    assert r_st["action"] == "EXITED" and r_st["reason"] == "STALL_EXIT"
+    assert desk.state.status == "COMPLETED"
+    assert any("STALL_EXIT" in m for m in notif.messages)
+    with (tmp_path / "trade_ledger.csv").open("r", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 1 and rows[0]["exit_reason"] == "STALL_EXIT"
+
+
+def test_u4m_spot_3m_sampling_historical_backfill_and_opp_decay_e2e(tmp_path: Path) -> None:
+    # 1. Warm daemon: 09:25 watch + 09:27/09:28/09:29 polls populate spot_history (throttled per 15s).
+    #    09:30:05 blocks when spot <= 09:27 spot; 09:31:05 blocks when PE > 0.97*watch; 09:32:05 enters cleanly.
+    now_box = {"dt": datetime(2026, 12, 24, 9, 25, 2, tzinfo=_IST)}
+    cfg = Nifty180BuyerConfig(mode="PAPER", product="MIS", lots=2, state_file=str(tmp_path / "u4m_warm.json"))
+    kite = StubKite(expiry=date(2026, 12, 24), spot_ltp=24480.0, spot_open=24450.0)
+    _seed_standard_0925_chain(kite)
+    om = OrderManager(mode="PAPER", product="MIS")
+    notif = StubNotifier()
+    desk = Nifty180BuyerDesk(
+        config=cfg, kite=kite, order_manager=om, notifier=notif, now_fn=lambda: now_box["dt"]
+    )
+
+    assert desk.step()["status"] == "WATCHING"
+    assert "2026-12-24T09:25:02+05:30" in desk.state.spot_history
+
+    # 09:27:05 & 09:27:10: sample recorded at 09:27:05, throttled at 09:27:10
+    now_box["dt"] = datetime(2026, 12, 24, 9, 27, 5, tzinfo=_IST)
+    kite.spot_ltp = 24505.0
+    assert desk.step()["action"] == "WAIT_ENTRY_TIME"
+    now_box["dt"] = datetime(2026, 12, 24, 9, 27, 10, tzinfo=_IST)
+    ltp_before = kite.ltp_calls
+    assert desk.step()["action"] == "WAIT_ENTRY_TIME"
+    assert kite.ltp_calls == ltp_before
+
+    now_box["dt"] = datetime(2026, 12, 24, 9, 28, 5, tzinfo=_IST)
+    kite.spot_ltp = 24502.0
+    assert desk.step()["action"] == "WAIT_ENTRY_TIME"
+
+    now_box["dt"] = datetime(2026, 12, 24, 9, 29, 5, tzinfo=_IST)
+    kite.spot_ltp = 24495.0
+    assert desk.step()["action"] == "WAIT_ENTRY_TIME"
+
+    # 09:30:05 -> CE breaks 185 & PE dropped to 170 (<= 176*0.97=170.72), spot=24500 > open=24450, BUT spot <= 09:27:05 (24505)! Blocked!
+    now_box["dt"] = datetime(2026, 12, 24, 9, 30, 5, tzinfo=_IST)
+    kite.spot_ltp = 24500.0
+    kite.set_option_price("NFO:NIFTY26DEC24450CE", bid=184.5, ask=185.0, ltp=184.8)
+    kite.set_option_price("NFO:NIFTY26DEC24500PE", bid=169.5, ask=170.0, ltp=169.8)
+    r_mom_blk = desk.step()
+    assert r_mom_blk["action"] == "NO_TRIGGER" and "3m_ref" in r_mom_blk["reason"]
+
+    # 09:31:05 -> spot 24508 > 09:28:05 (24502), BUT PE spiked back to 174 (> 170.72)! Blocked!
+    now_box["dt"] = datetime(2026, 12, 24, 9, 31, 5, tzinfo=_IST)
+    kite.spot_ltp = 24508.0
+    kite.set_option_price("NFO:NIFTY26DEC24500PE", bid=173.5, ask=174.0, ltp=173.8)
+    r_opp_blk = desk.step()
+    assert r_opp_blk["action"] == "NO_TRIGGER" and "opp PE" in r_opp_blk["reason"]
+
+    # 09:32:05 -> spot 24510 > 09:29:05 (24495) AND PE decayed to 170.0 <= 170.72 -> ENTERS!
+    now_box["dt"] = datetime(2026, 12, 24, 9, 32, 5, tzinfo=_IST)
+    kite.spot_ltp = 24510.0
+    kite.set_option_price("NFO:NIFTY26DEC24500PE", bid=169.5, ask=170.0, ltp=169.8)
+    r_ent = desk.step()
+    assert r_ent["action"] == "ENTERED"
+    assert desk.state.position is not None
+    assert desk.state.position.extra["spot_3m_ref"] == pytest.approx(24495.0)
+    assert desk.state.position.extra["opp_watch_price"] == pytest.approx(176.0)
+    assert desk.state.position.extra["opp_trigger_price"] == pytest.approx(170.0)
+
+    # 2. Cold restart at 09:30:10 with empty spot_history -> backfills completed 1m bars, skips in-progress 09:30 bar
+    cold_path = tmp_path / "u4m_cold.json"
+    store_cold = JsonStateStore(cold_path, enable_fallback=False)
+    store_cold.save(
+        Nifty180BuyerState(
+            date="2026-12-24",
+            mode="PAPER",
+            status="WATCHING",
+            open_spot=24450.0,
+            watch_ce=WatchCandidate("CE", "NFO:NIFTY26DEC24450CE", 24450.0, "2026-12-24", 65, 0.05, 175.0, "2026-12-24T09:25:01"),
+            watch_pe=WatchCandidate("PE", "NFO:NIFTY26DEC24500PE", 24500.0, "2026-12-24", 65, 0.05, 176.0, "2026-12-24T09:25:01"),
+        ).to_dict()
+    )
+
+    class ColdHistKite(StubKite):
+        def historical_data(self, *args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
+            return [
+                {"date": datetime(2026, 12, 24, 9, 27, 0, tzinfo=_IST), "open": 24475.0, "close": 24480.0},
+                {"date": datetime(2026, 12, 24, 9, 30, 0, tzinfo=_IST), "open": 24999.0, "close": 24999.0},  # incomplete -> ignored!
+            ]
+
+    kite_cold = ColdHistKite(spot_ltp=24505.0, spot_open=24450.0)
+    kite_cold.set_option_price("NFO:NIFTY26DEC24450CE", bid=184.5, ask=185.0, ltp=184.8)
+    kite_cold.set_option_price("NFO:NIFTY26DEC24500PE", bid=169.5, ask=170.0, ltp=169.8)
+    desk_cold = Nifty180BuyerDesk(
+        config=Nifty180BuyerConfig(mode="PAPER", lots=2, state_file=str(cold_path)),
+        kite=kite_cold,
+        order_manager=OrderManager(mode="PAPER", product="MIS"),
+        state_store=store_cold,
+        now_fn=lambda: datetime(2026, 12, 24, 9, 30, 10, tzinfo=_IST),
+    )
+    r_cold = desk_cold.step()
+    assert r_cold["action"] == "ENTERED"
+    assert desk_cold.state.position is not None
+    assert desk_cold.state.position.extra["spot_3m_ref"] == pytest.approx(24475.0)

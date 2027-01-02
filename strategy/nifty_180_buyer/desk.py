@@ -35,13 +35,16 @@ from strategy.nifty_180_buyer.models import (
     Nifty180BuyerState,
 )
 from strategy.nifty_180_buyer.signals import (
+    _parse_ist_naive,
     _safe_float,
     compute_effective_exit_time,
     evaluate_0930_trigger,
     evaluate_breakeven_sl,
     evaluate_open_exit_reason,
     extract_leg_quote,
+    resolve_spot_reference,
     select_0925_watch_candidates,
+    select_buy_ref_price,
     select_exit_bid_price,
 )
 from strategy.nifty_180_buyer.specs import (
@@ -60,6 +63,8 @@ from strategy.state_store import JsonStateStore
 logger = logging.getLogger("strategy.nifty_180_buyer.desk")
 _IST = ZoneInfo("Asia/Kolkata")
 _T = TypeVar("_T")
+_SPOT_SAMPLE_INTERVAL_SEC = 15.0
+_SPOT_HISTORY_KEEP_MINUTES = 15
 
 
 def _call_optional_kite_method(kite: Any, method_name: str, *args: Any) -> Any:
@@ -152,11 +157,15 @@ class Nifty180BuyerDesk:
 
         self._instruments_cache_date: Optional[date] = None
         self._instruments_cache: List[Dict[str, Any]] = []
+        self._vix_ma_cache_date: Optional[date] = None
+        self._vix_ma_cache_window: int = 0
+        self._vix_ma_cache_value: Optional[float] = None
         self._reconcile_empty_polls: Dict[str, int] = {}
         self._last_skip_log_key: Optional[Tuple[date, str, str]] = None
         self._last_unresolved_alert: Optional[Tuple[str, str]] = None
         self._last_upward_reconcile_alert: Optional[Tuple[str, int, int]] = None
         self._last_urgent_exit_alert: Optional[Tuple[str, str, str]] = None
+        self._spot_backfill_last_attempt: Optional[datetime] = None
 
         self.state = self._load_initial_state()
 
@@ -337,6 +346,197 @@ class Nifty180BuyerDesk:
             spot_ltp = self._fetch_symbol_ltp(sym, "spot ltp")
         return spot_ltp, spot_open
 
+    def _record_spot_sample(
+        self,
+        now_ist: datetime,
+        spot_ltp: float,
+        *,
+        min_interval_sec: float = _SPOT_SAMPLE_INTERVAL_SEC,
+        force: bool = False,
+    ) -> bool:
+        """Append today's NIFTY 50 spot sample to ``state.spot_history`` when fresh."""
+        if spot_ltp <= 0.0:
+            return False
+        now_naive = now_ist.astimezone(_IST).replace(tzinfo=None) if now_ist.tzinfo is not None else now_ist
+        today = now_naive.date()
+        keep_mins = max(_SPOT_HISTORY_KEEP_MINUTES, self.config.spot_momentum_minutes + 5)
+        cutoff = now_naive - timedelta(minutes=keep_mins)
+
+        cleaned: Dict[str, float] = {}
+        latest_dt: Optional[datetime] = None
+        for ts_str, raw_px in self.state.spot_history.items():
+            dt = _parse_ist_naive(ts_str)
+            px = _safe_float(raw_px, 0.0)
+            if dt is None or dt.date() != today or dt < cutoff or px <= 0.0:
+                continue
+            cleaned[ts_str] = px
+            if latest_dt is None or dt > latest_dt:
+                latest_dt = dt
+
+        if not force and latest_dt is not None and (now_naive - latest_dt).total_seconds() < min_interval_sec:
+            if len(cleaned) != len(self.state.spot_history):
+                self.state.spot_history = cleaned
+            return False
+
+        cleaned[now_ist.isoformat()] = round(float(spot_ltp), 2)
+        self.state.spot_history = cleaned
+        return True
+
+    def _has_recent_spot_sample(self, now_ist: datetime, max_age_seconds: float = _SPOT_SAMPLE_INTERVAL_SEC) -> bool:
+        now_naive = now_ist.astimezone(_IST).replace(tzinfo=None) if now_ist.tzinfo is not None else now_ist
+        today = now_naive.date()
+        for ts_str in self.state.spot_history:
+            dt = _parse_ist_naive(ts_str)
+            if dt is not None and dt.date() == today and 0.0 <= (now_naive - dt).total_seconds() < max_age_seconds:
+                return True
+        return False
+
+    def _backfill_spot_history(self, now_ist: datetime) -> None:
+        """Backfill completed 1-minute NIFTY 50 spot bars on cold start/restart within trigger window."""
+        now_naive = now_ist.astimezone(_IST).replace(tzinfo=None) if now_ist.tzinfo is not None else now_ist
+        last_att = getattr(self, "_spot_backfill_last_attempt", None)
+        if last_att is not None and (now_naive - last_att).total_seconds() < 30.0:
+            return
+        self._spot_backfill_last_attempt = now_naive
+
+        if self.kite is None:
+            return
+        hist_fn = getattr(self.kite, "historical_data", None)
+        if not callable(hist_fn):
+            return
+
+        lookback = max(10, self.config.spot_momentum_minutes + 5)
+        start_dt = (now_naive - timedelta(minutes=lookback)).replace(second=0, microsecond=0)
+        today = now_naive.date()
+
+        def _fetch_spot_hist() -> Any:
+            return _call_optional_kite_method(
+                self._require_kite(),
+                "historical_data",
+                DEFAULT_180_SPECS.spot_token,
+                start_dt,
+                now_naive,
+                "minute",
+            )
+
+        try:
+            raw_bars = self._call_kite("spot minute historical_data", _fetch_spot_hist)
+        except Exception as exc:
+            if is_token_error(exc):
+                raise
+            logger.warning("%s Failed to backfill NIFTY 50 1m bars for momentum check: %s", self._log_prefix(), exc)
+            return
+
+        if not isinstance(raw_bars, list) or not raw_bars:
+            return
+
+        changed = False
+        for row in raw_bars:
+            if not isinstance(row, dict):
+                continue
+            raw_dt = row.get("date")
+            bar_dt: Optional[datetime] = None
+            if isinstance(raw_dt, datetime):
+                bar_dt = raw_dt.astimezone(_IST).replace(tzinfo=None) if raw_dt.tzinfo is not None else raw_dt
+            elif isinstance(raw_dt, str):
+                bar_dt = _parse_ist_naive(raw_dt)
+            if bar_dt is None or bar_dt.date() != today:
+                continue
+            # Strictly ingest completed 1-minute candles (bar_dt + 1m <= now) to prevent intrabar lookahead.
+            if bar_dt + timedelta(minutes=1) > now_naive:
+                continue
+            open_px = _safe_float(row.get("open"), 0.0)
+            close_px = _safe_float(row.get("close"), 0.0)
+            if open_px > 0.0:
+                self.state.spot_history.setdefault(bar_dt.replace(tzinfo=_IST).isoformat(), round(open_px, 2))
+                changed = True
+            if close_px > 0.0:
+                end_dt = (bar_dt + timedelta(seconds=55)).replace(tzinfo=_IST)
+                self.state.spot_history.setdefault(end_dt.isoformat(), round(close_px, 2))
+                changed = True
+        if changed:
+            self._save_state()
+
+    def _resolve_spot_momentum_ref(self, now_ist: datetime) -> float:
+        """Resolve spot price from ``spot_momentum_minutes`` ago, backfilling via historical bars if needed."""
+        if self.config.spot_momentum_minutes <= 0:
+            return 0.0
+        ref = resolve_spot_reference(self.state.spot_history, now_ist, self.config.spot_momentum_minutes)
+        if ref is not None:
+            return ref
+        self._backfill_spot_history(now_ist)
+        ref = resolve_spot_reference(self.state.spot_history, now_ist, self.config.spot_momentum_minutes)
+        return ref if ref is not None else 0.0
+
+    def _fetch_vix_prior_ma(self, today: date, window_days: int) -> Optional[float]:
+        """Compute the prior ``window_days`` completed daily India VIX closing simple moving average."""
+        if window_days <= 0:
+            return None
+        if (
+            self._vix_ma_cache_date == today
+            and self._vix_ma_cache_window == window_days
+            and self._vix_ma_cache_value is not None
+        ):
+            return self._vix_ma_cache_value
+
+        kite = self._require_kite()
+        hist_fn = getattr(kite, "historical_data", None)
+        if not callable(hist_fn):
+            return None
+
+        start_dt = today - timedelta(days=max(45, window_days * 2 + 15))
+        end_dt = today - timedelta(days=1)
+
+        def _fetch_hist() -> Any:
+            return _call_optional_kite_method(
+                self._require_kite(),
+                "historical_data",
+                DEFAULT_180_SPECS.vix_token,
+                start_dt,
+                end_dt,
+                "day",
+            )
+
+        try:
+            raw_bars = self._call_kite("vix historical_data", _fetch_hist)
+        except Exception as exc:
+            if is_token_error(exc):
+                raise
+            logger.warning("%s Failed to fetch India VIX historical daily bars: %s", self._log_prefix(), exc)
+            return None
+
+        if not isinstance(raw_bars, list) or not raw_bars:
+            return None
+
+        by_day: Dict[date, float] = {}
+        for row in raw_bars:
+            if not isinstance(row, dict):
+                continue
+            raw_dt = row.get("date")
+            bar_date: Optional[date] = None
+            if isinstance(raw_dt, datetime):
+                dt_ist = raw_dt.astimezone(_IST) if raw_dt.tzinfo is not None else raw_dt
+                bar_date = dt_ist.date()
+            elif isinstance(raw_dt, date):
+                bar_date = raw_dt
+            elif isinstance(raw_dt, str) and len(raw_dt.strip()) >= 10:
+                with contextlib.suppress(ValueError):
+                    bar_date = date.fromisoformat(raw_dt.strip()[:10])
+            if bar_date is None or bar_date >= today:
+                continue
+            close_px = _safe_float(row.get("close"), 0.0)
+            if close_px > 0.0:
+                by_day[bar_date] = close_px
+
+        if len(by_day) < window_days:
+            return None
+        sorted_closes = [by_day[d] for d in sorted(by_day)[-window_days:]]
+        ma_val = sum(sorted_closes) / float(window_days)
+        self._vix_ma_cache_date = today
+        self._vix_ma_cache_window = window_days
+        self._vix_ma_cache_value = ma_val
+        return ma_val
+
     def _has_active_or_unresolved_position(self) -> bool:
         pos = self.state.position
         if pos is not None and pos.unresolved_order_id:
@@ -362,11 +562,15 @@ class Nifty180BuyerDesk:
         self.state = Nifty180BuyerState(date=today_iso, mode=self.config.mode, status="IDLE")
         self._instruments_cache_date = None
         self._instruments_cache = []
+        self._vix_ma_cache_date = None
+        self._vix_ma_cache_window = 0
+        self._vix_ma_cache_value = None
         self._reconcile_empty_polls.clear()
         self._last_skip_log_key = None
         self._last_unresolved_alert = None
         self._last_upward_reconcile_alert = None
         self._last_urgent_exit_alert = None
+        self._spot_backfill_last_attempt = None
         self._save_state()
 
     def _check_event_day_block(self, today: date) -> Optional[Dict[str, Any]]:
@@ -757,6 +961,7 @@ class Nifty180BuyerDesk:
             return {"action": "SCAN_NO_CANDIDATES", "reason": "INVALID_SPOT", "status": self.state.status}
         if spot_open > 0.0:
             self.state.open_spot = spot_open
+        self._record_spot_sample(now_ist, spot_ltp, force=True)
 
         state_dir = self.state_store.state_file.parent
         today_iso = today.isoformat()
@@ -815,25 +1020,48 @@ class Nifty180BuyerDesk:
         if ev_res is not None:
             return ev_res
 
-        if self.config.vix_max_level > 0.0:
+        if self.config.vix_min_level > 0.0 or self.config.vix_max_level > 0.0 or self.config.vix_ma_days > 0:
             vix_val = self._fetch_symbol_ltp(DEFAULT_180_SPECS.vix_symbol, "vix ltp")
             if vix_val <= 0.0:
                 self._log_skip_gate(today, "VIX_UNAVAILABLE", "India VIX LTP unavailable; deferring entry")
                 return {"action": "NO_TRIGGER", "reason": "VIX_UNAVAILABLE", "status": "WATCHING"}
-            if vix_val > self.config.vix_max_level:
+            vix_reason = ""
+            if self.config.vix_min_level > 0.0 and vix_val < self.config.vix_min_level:
+                vix_reason = f"VIX_BLOCKED ({vix_val:.2f} < {self.config.vix_min_level:.2f})"
+            elif self.config.vix_max_level > 0.0 and vix_val > self.config.vix_max_level:
+                vix_reason = f"VIX_BLOCKED ({vix_val:.2f} > {self.config.vix_max_level:.2f})"
+            elif self.config.vix_ma_days > 0:
+                vix_ma = self._fetch_vix_prior_ma(today, self.config.vix_ma_days)
+                if vix_ma is None or vix_ma <= 0.0:
+                    self._log_skip_gate(
+                        today,
+                        "VIX_MA_UNAVAILABLE",
+                        f"India VIX {self.config.vix_ma_days}d MA unavailable; deferring entry",
+                    )
+                    return {"action": "NO_TRIGGER", "reason": "VIX_MA_UNAVAILABLE", "status": "WATCHING"}
+                if vix_val > vix_ma:
+                    vix_reason = f"VIX_BLOCKED ({vix_val:.2f} > {self.config.vix_ma_days}d MA {vix_ma:.2f})"
+            if vix_reason:
                 self.state.status = "COMPLETED"
-                self.state.extra["skip_reason"] = f"VIX_BLOCKED ({vix_val:.2f} > {self.config.vix_max_level:.2f})"
+                self.state.extra["skip_reason"] = vix_reason
                 self._save_state()
-                self._log_skip_gate(today, "SKIPPED_VIX", self.state.extra["skip_reason"])
+                self._log_skip_gate(today, "SKIPPED_VIX", vix_reason)
                 return {"action": "SKIPPED_VIX", "vix": vix_val, "status": "COMPLETED"}
 
         captured_quotes: Dict[str, Any] = {}
         captured_ltps: Dict[str, Any] = {}
 
+        spot_ref = self._resolve_spot_momentum_ref(now_ist)
+        need_spot = (
+            self.config.require_open_dir
+            or self.config.max_open_ext_pct > 0.0
+            or self.config.spot_momentum_minutes > 0
+        )
+
         def _capture_quotes(syms: Sequence[str]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
             query_syms = (
                 list(dict.fromkeys([*syms, DEFAULT_180_SPECS.spot_symbol]))
-                if self.config.require_open_dir
+                if need_spot
                 else list(syms)
             )
             q_map, l_map = self._fetch_quotes_and_ltps(query_syms)
@@ -850,12 +1078,13 @@ class Nifty180BuyerDesk:
             self.config,
             spot_ltp=0.0,
             spot_open=spot_open,
+            spot_ref=spot_ref,
         )
         spot_ltp = (
             _extract_last_price(captured_quotes, DEFAULT_180_SPECS.spot_symbol)
             or _extract_last_price(captured_ltps, DEFAULT_180_SPECS.spot_symbol)
         )
-        if self.config.require_open_dir:
+        if need_spot:
             spot_payload = _lookup_symbol_payload(captured_quotes, DEFAULT_180_SPECS.spot_symbol)
             resolved_open = 0.0
             if isinstance(spot_payload, dict):
@@ -877,9 +1106,13 @@ class Nifty180BuyerDesk:
                     self.config,
                     spot_ltp=spot_ltp,
                     spot_open=spot_open,
+                    spot_ref=spot_ref,
                 )
-            if spot_open > 0.0 and self.state.open_spot <= 0.0:
+            open_updated = spot_open > 0.0 and self.state.open_spot <= 0.0
+            if open_updated:
                 self.state.open_spot = spot_open
+            sample_updated = self._record_spot_sample(now_ist, spot_ltp)
+            if open_updated or sample_updated:
                 self._save_state()
         if winner is None:
             self._log_skip_gate(today, "NO_TRIGGER", trig_reason)
@@ -892,6 +1125,15 @@ class Nifty180BuyerDesk:
         valid_ask = _sanitize_ask(t_ask, t_ltp)
         t_mid = 0.5 * (t_bid + valid_ask) if (t_bid > 0.0 and valid_ask >= t_bid) else 0.0
         t_spread = ((valid_ask - t_bid) / t_mid) if t_mid > 0.0 else 0.0
+
+        opp_cand = self.state.watch_pe if winner.side == "CE" else self.state.watch_ce
+        opp_trig_px = 0.0
+        if opp_cand is not None:
+            o_bid, o_ask, o_ltp, _ = extract_leg_quote(
+                _lookup_symbol_payload(captured_quotes, opp_cand.symbol),
+                _lookup_symbol_payload(captured_ltps, opp_cand.symbol),
+            )
+            opp_trig_px = select_buy_ref_price(o_bid, o_ask, o_ltp)
 
         pos = Long180Position(
             symbol=winner.symbol,
@@ -918,6 +1160,9 @@ class Nifty180BuyerDesk:
                 "entry_spread_pct": round(t_spread, 6),
                 "entry_spot": spot_ltp,
                 "open_spot": spot_open,
+                "spot_3m_ref": spot_ref,
+                "opp_watch_price": opp_cand.watch_price if opp_cand is not None else 0.0,
+                "opp_trigger_price": opp_trig_px,
             },
         )
         self.state.triggered_date = today_iso
@@ -1181,6 +1426,20 @@ class Nifty180BuyerDesk:
                 ev_res = self._check_event_day_block(today)
                 if ev_res is not None:
                     return ev_res
+                if (
+                    self.config.spot_momentum_minutes > 0
+                    and now_naive >= entry_dt - timedelta(minutes=self.config.spot_momentum_minutes + 1)
+                    and not self._has_recent_spot_sample(now_ist)
+                ):
+                    try:
+                        cur_spot = self._fetch_symbol_ltp(DEFAULT_180_SPECS.spot_symbol, "spot momentum sample")
+                    except Exception as exc:
+                        if is_token_error(exc):
+                            raise
+                        logger.debug("%s Pre-entry spot momentum sample failed (%s)", self._log_prefix(), exc)
+                    else:
+                        if self._record_spot_sample(now_ist, cur_spot):
+                            self._save_state()
                 return {"action": "WAIT_ENTRY_TIME", "status": "WATCHING"}
             if now_naive >= entry_deadline:
                 self.state.status = "COMPLETED"

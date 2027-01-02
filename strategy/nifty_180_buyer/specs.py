@@ -33,9 +33,12 @@ class Strategy180Defaults:
 
     underlying: str = "NIFTY"
     spot_symbol: str = "NSE:NIFTY 50"
+    spot_token: int = 256265
     vix_symbol: str = "NSE:INDIA VIX"
+    vix_token: int = 264969
     entry_threshold: float = 180.0
     max_entry_price: float = 205.0
+    min_watch_price: float = 155.0
     sl_points: float = 20.0
     tp_points: float = 40.0
     lots: int = 10
@@ -47,8 +50,13 @@ class Strategy180Defaults:
     entry_grace_seconds: int = 300
     hold_minutes: int = 15
     require_open_dir: bool = True
+    max_open_ext_pct: float = 0.30
+    spot_momentum_minutes: int = 3
+    opp_decay_max_ratio: float = 0.97
     be_trigger_points: float = 15.0
     be_offset_points: float = 1.0
+    stall_exit_minutes: int = 8
+    stall_min_gain: float = 0.0
 
 
 DEFAULT_180_SPECS: Strategy180Defaults = Strategy180Defaults()

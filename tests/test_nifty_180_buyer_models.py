@@ -18,6 +18,7 @@ def test_config_and_state_lossless_roundtrip_and_validation() -> None:
     assert DESK_NAME == "DESK5_NIFTY_180_BUYER"
     assert DEFAULT_180_SPECS.entry_threshold == 180.0
     assert DEFAULT_180_SPECS.max_entry_price == 205.0
+    assert DEFAULT_180_SPECS.min_watch_price == 155.0
     assert DEFAULT_180_SPECS.sl_points == 20.0
     assert DEFAULT_180_SPECS.tp_points == 40.0
     assert DEFAULT_180_SPECS.lots == 10
@@ -28,9 +29,15 @@ def test_config_and_state_lossless_roundtrip_and_validation() -> None:
     assert DEFAULT_180_SPECS.exit_hhmm == "09:50"
     assert DEFAULT_180_SPECS.entry_grace_seconds == 300
     assert DEFAULT_180_SPECS.hold_minutes == 15
+    assert DEFAULT_180_SPECS.spot_token == 256265
     assert DEFAULT_180_SPECS.require_open_dir is True
+    assert DEFAULT_180_SPECS.max_open_ext_pct == 0.30
+    assert DEFAULT_180_SPECS.spot_momentum_minutes == 3
+    assert DEFAULT_180_SPECS.opp_decay_max_ratio == 0.97
     assert DEFAULT_180_SPECS.be_trigger_points == 15.0
     assert DEFAULT_180_SPECS.be_offset_points == 1.0
+    assert DEFAULT_180_SPECS.stall_exit_minutes == 8
+    assert DEFAULT_180_SPECS.stall_min_gain == 0.0
 
     cfg = Nifty180BuyerConfig.from_dict(
         {
@@ -46,8 +53,14 @@ def test_config_and_state_lossless_roundtrip_and_validation() -> None:
     assert cfg.entry_grace_seconds == 300
     assert cfg.hold_minutes == 15
     assert cfg.require_open_dir is True
+    assert cfg.min_watch_price == 155.0
+    assert cfg.max_open_ext_pct == 0.30
+    assert cfg.spot_momentum_minutes == 3
+    assert cfg.opp_decay_max_ratio == 0.97
     assert cfg.be_trigger_points == 15.0
     assert cfg.be_offset_points == 1.0
+    assert cfg.stall_exit_minutes == 8
+    assert cfg.stall_min_gain == 0.0
     assert cfg.skip_dte0 is False
     assert cfg.vix_max_level == 0.0
     assert cfg.skip_event_days is False
@@ -89,6 +102,7 @@ def test_config_and_state_lossless_roundtrip_and_validation() -> None:
         status="OPEN",
         watch_ce=watch_ce,
         open_spot=24450.5,
+        spot_history={"2026-12-25T09:27:00+05:30": 24460.0},
         position=pos,
         extra={"v": 99},
     )
@@ -96,6 +110,7 @@ def test_config_and_state_lossless_roundtrip_and_validation() -> None:
     restored = Nifty180BuyerState.from_dict(json.loads(raw_json))
     assert restored.watch_ce is not None and restored.watch_ce.extra["oi"] == 1000
     assert restored.open_spot == pytest.approx(24450.5)
+    assert restored.spot_history == {"2026-12-25T09:27:00+05:30": 24460.0}
     assert restored.position is not None and restored.position.extra["tag"] == "x"
     assert restored.extra["v"] == 99
 
@@ -136,7 +151,18 @@ def test_config_json_roundtrip_and_additional_bounds() -> None:
         {"be_trigger_points": -1.0},
         {"be_trigger_points": 10.0, "be_offset_points": 12.0},
         {"poll_seconds": 0},
+        {"vix_min_level": -0.5},
+        {"vix_min_level": 18.0, "vix_max_level": 16.0},
         {"vix_max_level": -0.5},
+        {"vix_ma_days": -1},
+        {"min_watch_price": -1.0},
+        {"min_watch_price": 185.0, "entry_threshold": 180.0},
+        {"max_open_ext_pct": -0.1},
+        {"spot_momentum_minutes": -1},
+        {"opp_decay_max_ratio": -0.1},
+        {"opp_decay_max_ratio": float("nan")},
+        {"stall_exit_minutes": -1},
+        {"stall_min_gain": float("nan")},
         {"mode": "SANDBOX"},
         {"product": "CNC"},
         {"order_type": "SL"},
@@ -185,6 +211,12 @@ def test_state_and_position_lossless_and_validation() -> None:
                 "captured_at": "2026-12-24T09:25:00",
                 "extra_pe": True,
             },
+            "spot_history": {
+                "2026-12-24T09:27:00+05:30": "24495.5",
+                "": 24000.0,
+                "bad": "nan",
+                "neg": -5.0,
+            },
             "closed_trades": [{"symbol": "NFO:NIFTY_CE", "net_pnl": 1200.0}],
             "realized_pnl": 1200.0,
             "unknown_top": "abc",
@@ -194,6 +226,7 @@ def test_state_and_position_lossless_and_validation() -> None:
     assert state.watch_pe is not None
     assert state.watch_pe.side == "PE"
     assert state.watch_pe.extra["extra_pe"] is True
+    assert state.spot_history == {"2026-12-24T09:27:00+05:30": pytest.approx(24495.5)}
     assert state.closed_trades == [{"symbol": "NFO:NIFTY_CE", "net_pnl": 1200.0}]
     assert state.extra["unknown_top"] == "abc"
 

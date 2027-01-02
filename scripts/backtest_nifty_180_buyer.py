@@ -8,7 +8,7 @@ from datetime import date
 import math
 from pathlib import Path
 import sys
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -50,6 +50,15 @@ class BacktestConfig:
     require_open_dir: bool = DEFAULT_180_SPECS.require_open_dir
     be_trigger_pts: float = DEFAULT_180_SPECS.be_trigger_points
     be_offset_pts: float = DEFAULT_180_SPECS.be_offset_points
+    min_watch_price: float = DEFAULT_180_SPECS.min_watch_price
+    max_open_ext_pct: float = DEFAULT_180_SPECS.max_open_ext_pct
+    spot_momentum_mins: int = DEFAULT_180_SPECS.spot_momentum_minutes
+    opp_decay_max_ratio: float = DEFAULT_180_SPECS.opp_decay_max_ratio
+    stall_exit_mins: int = DEFAULT_180_SPECS.stall_exit_minutes
+    stall_min_gain: float = DEFAULT_180_SPECS.stall_min_gain
+    vix_min: float = 0.0
+    vix_max: float = 0.0
+    vix_ma_days: int = 0
 
     def __post_init__(self) -> None:
         if self.lot_size <= 0 or self.lots <= 0:
@@ -64,6 +73,18 @@ class BacktestConfig:
             raise ValueError("be_trigger_pts must be non-negative")
         if self.be_trigger_pts > 0 and self.be_offset_pts > self.be_trigger_pts:
             raise ValueError("be_offset_pts must be <= be_trigger_pts")
+        if self.min_watch_price < 0:
+            raise ValueError("min_watch_price must be non-negative")
+        if self.max_open_ext_pct < 0:
+            raise ValueError("max_open_ext_pct must be non-negative")
+        if self.spot_momentum_mins < 0:
+            raise ValueError("spot_momentum_mins must be non-negative")
+        if self.opp_decay_max_ratio < 0 or not math.isfinite(self.opp_decay_max_ratio):
+            raise ValueError("opp_decay_max_ratio must be finite and non-negative")
+        if self.stall_exit_mins < 0:
+            raise ValueError("stall_exit_mins must be non-negative")
+        if self.vix_min < 0 or self.vix_max < 0 or self.vix_ma_days < 0:
+            raise ValueError("vix bounds and vix_ma_days must be non-negative")
 
     @property
     def quantity(self) -> int:
@@ -394,6 +415,8 @@ def simulate_long_option_trade(
     tp_points: float = DEFAULT_180_SPECS.tp_points,
     be_trigger_points: float = 0.0,
     be_offset_points: float = 0.0,
+    stall_exit_mins: int = 0,
+    stall_min_gain: float = 0.0,
     max_exit_min: Optional[int] = None,
     slippage_per_share: float = 0.25,
     min_entry_price: float = MIN_OPTION_ENTRY_PRICE,
@@ -439,6 +462,16 @@ def simulate_long_option_trade(
             exit_px = tp_px
             exit_min = m
             exit_reason = "TP_HIT"
+            break
+
+        if (
+            stall_exit_mins > 0
+            and (m - entry_min + 1) >= stall_exit_mins
+            and bar_c < (entry_px + stall_min_gain)
+        ):
+            exit_px = bar_c
+            exit_min = m
+            exit_reason = "STALL_EXIT"
             break
 
         # Causal breakeven upgrade evaluated at bar close for subsequent bars only.
@@ -491,6 +524,31 @@ def _spot_array(day_df: pd.DataFrame) -> np.ndarray:
     return arr
 
 
+def load_vix_daily_context(vix_parquet: Path, ma_days: int = 20) -> Dict[date, Tuple[float, Optional[float]]]:
+    """Load daily ``(vix_0930, prior_N_day_closing_ma)`` lookup from 5m India VIX parquet."""
+    if not vix_parquet.exists():
+        return {}
+    df = pd.read_parquet(vix_parquet)
+    if df.empty or "vix" not in df.columns:
+        return {}
+    ts_col = "date" if "date" in df.columns else df.columns[0]
+    dt = pd.to_datetime(df[ts_col])
+    if dt.dt.tz is not None:
+        dt = dt.dt.tz_convert("Asia/Kolkata").dt.tz_localize(None)
+    df = df.assign(_dt=dt, _d=dt.dt.date, _hhmm=dt.dt.hour * 100 + dt.dt.minute).sort_values("_dt")
+    daily = df.groupby("_d").agg(vix_open=("vix", "first"), vix_close=("vix", "last"))
+    v30 = df[df["_hhmm"] == 930].groupby("_d")["vix"].first()
+    v25 = df[df["_hhmm"] == 925].groupby("_d")["vix"].first()
+    daily["vix_0930"] = v30.fillna(v25).fillna(daily["vix_open"])
+    daily["vix_ma"] = daily["vix_close"].shift(1).rolling(ma_days).mean() if ma_days > 0 else np.nan
+    out: Dict[date, Tuple[float, Optional[float]]] = {}
+    for d, row in daily.iterrows():
+        v0 = float(row["vix_0930"])
+        ma = float(row["vix_ma"]) if pd.notna(row["vix_ma"]) else None
+        out[d] = (v0, ma)
+    return out
+
+
 def run_nifty_180_1m(
     chain: OptionChain1m,
     cfg: BacktestConfig,
@@ -502,9 +560,19 @@ def run_nifty_180_1m(
     be_offset_points: Optional[float] = None,
     hold_mins: Optional[int] = None,
     max_exit_min: Optional[int] = None,
+    min_watch_price: Optional[float] = None,
+    max_open_ext_pct: Optional[float] = None,
+    spot_momentum_mins: Optional[int] = None,
+    opp_decay_max_ratio: Optional[float] = None,
+    stall_exit_mins: Optional[int] = None,
+    stall_min_gain: Optional[float] = None,
+    vix_context: Optional[Mapping[date, Tuple[float, Optional[float]]]] = None,
+    vix_min: Optional[float] = None,
+    vix_max: Optional[float] = None,
+    require_vix_le_ma: Optional[bool] = None,
     auto_lot_size: bool = False,
 ) -> List[TradeRecord]:
-    """Mirror ``DESK5_NIFTY_180_BUYER`` U3b (09:25 watch, 09:30-09:35 open-aligned breakout, BE+15, 15m hold)."""
+    """Mirror ``DESK5_NIFTY_180_BUYER`` U4M (09:25 [155,180], 09:30-09:35, Spot 3m + Opp <= -3%, ext<=0.30%, BE+15, 8m stall)."""
     eff_skip = cfg.skip_dte0 if skip_dte0 is None else skip_dte0
     eff_end_min = cfg.entry_end_min if entry_end_min is None else max(15, entry_end_min)
     eff_open_dir = cfg.require_open_dir if require_open_dir is None else require_open_dir
@@ -512,6 +580,15 @@ def run_nifty_180_1m(
     eff_be_off = cfg.be_offset_pts if be_offset_points is None else be_offset_points
     eff_hold = cfg.hold_mins if hold_mins is None else hold_mins
     eff_max_exit = cfg.exit_max_min if max_exit_min is None else max_exit_min
+    eff_min_watch = cfg.min_watch_price if min_watch_price is None else min_watch_price
+    eff_max_ext = cfg.max_open_ext_pct if max_open_ext_pct is None else max_open_ext_pct
+    eff_spot_mom = cfg.spot_momentum_mins if spot_momentum_mins is None else spot_momentum_mins
+    eff_opp_decay = cfg.opp_decay_max_ratio if opp_decay_max_ratio is None else opp_decay_max_ratio
+    eff_stall_mins = cfg.stall_exit_mins if stall_exit_mins is None else stall_exit_mins
+    eff_stall_gain = cfg.stall_min_gain if stall_min_gain is None else stall_min_gain
+    eff_vix_min = cfg.vix_min if vix_min is None else vix_min
+    eff_vix_max = cfg.vix_max if vix_max is None else vix_max
+    eff_vix_ma = (cfg.vix_ma_days > 0) if require_vix_le_ma is None else require_vix_le_ma
     step = int(round(DEFAULT_180_SPECS.strike_step))
     trades: List[TradeRecord] = []
 
@@ -521,6 +598,16 @@ def run_nifty_180_1m(
         is_exp = bool(ddf["is_expiry"].iloc[0])
         if eff_skip and is_exp:
             continue
+        if vix_context is not None and (eff_vix_min > 0.0 or eff_vix_max > 0.0 or eff_vix_ma):
+            v_info = vix_context.get(t_date)
+            if v_info is not None:
+                v0, v_ma = v_info
+                if eff_vix_min > 0.0 and v0 < eff_vix_min:
+                    continue
+                if eff_vix_max > 0.0 and v0 > eff_vix_max:
+                    continue
+                if eff_vix_ma and v_ma is not None and v0 > v_ma:
+                    continue
         row_open = ddf[ddf["min_of_day"] == 0]
         row_25 = ddf[ddf["min_of_day"] == 10]
         if row_open.empty or row_25.empty:
@@ -530,21 +617,21 @@ def run_nifty_180_1m(
         spot_25 = float(row_25["spot"].iloc[0])
         spot_arr = _spot_array(ddf)
 
-        watch: Dict[str, int] = {}
+        watch: Dict[str, Tuple[int, float]] = {}
         for opt_type, is_put in (("CE", 0), ("PE", 1)):
-            best: Optional[Tuple[float, float, int]] = None
+            best: Optional[Tuple[float, float, int, float]] = None
             for off in range(-10, 11):
                 st = atm_25 + step * off
                 idx = lookup_option_index(chain.keys_sorted, make_option_key(is_put, st, day_idx, 10))
                 if idx < 0:
                     continue
                 px = float(chain.opt_open[idx])
-                if 0.0 < px <= DEFAULT_180_SPECS.entry_threshold:
+                if px > 0.0 and eff_min_watch <= px <= DEFAULT_180_SPECS.entry_threshold:
                     sort_key = (px, -abs(st - spot_25), -st)
-                    if best is None or sort_key > best:
-                        best = (sort_key[0], sort_key[1], st)
+                    if best is None or sort_key > best[:3]:
+                        best = (sort_key[0], sort_key[1], st, px)
             if best is not None:
-                watch[opt_type] = best[2]
+                watch[opt_type] = (best[2], best[3])
         if not watch:
             continue
 
@@ -554,10 +641,26 @@ def run_nifty_180_1m(
             if not np.isfinite(sp_e):
                 continue
             qualified: List[Tuple[float, int, str, int, float, int]] = []
-            for opt_type, st in watch.items():
+            for opt_type, (st, _w_px) in watch.items():
                 if eff_open_dir and ((opt_type == "CE" and sp_e <= open_0915) or (opt_type == "PE" and sp_e >= open_0915)):
                     continue
+                if eff_max_ext > 0.0 and open_0915 > 0.0:
+                    signed_move = (sp_e - open_0915) if opt_type == "CE" else (open_0915 - sp_e)
+                    if (signed_move / open_0915) * 100.0 > eff_max_ext:
+                        continue
+                if eff_spot_mom > 0:
+                    ref_m = em - eff_spot_mom
+                    sp_ref = float(spot_arr[ref_m]) if 0 <= ref_m < len(spot_arr) and np.isfinite(spot_arr[ref_m]) else np.nan
+                    if not np.isfinite(sp_ref) or (opt_type == "CE" and sp_e <= sp_ref) or (opt_type == "PE" and sp_e >= sp_ref):
+                        continue
                 is_put = 1 if opt_type == "PE" else 0
+                if eff_opp_decay > 0.0:
+                    opp_type = "PE" if opt_type == "CE" else "CE"
+                    if opp_type in watch:
+                        opp_st, opp_w_px = watch[opp_type]
+                        opp_idx = lookup_option_index(chain.keys_sorted, make_option_key(1 - is_put, opp_st, day_idx, em))
+                        if opp_idx < 0 or float(chain.opt_open[opp_idx]) > opp_w_px * eff_opp_decay:
+                            continue
                 idx = lookup_option_index(chain.keys_sorted, make_option_key(is_put, st, day_idx, em))
                 if idx < 0:
                     continue
@@ -594,6 +697,8 @@ def run_nifty_180_1m(
             tp_points=DEFAULT_180_SPECS.tp_points,
             be_trigger_points=eff_be_trig,
             be_offset_points=eff_be_off,
+            stall_exit_mins=eff_stall_mins,
+            stall_min_gain=eff_stall_gain,
             max_exit_min=eff_max_exit,
             slippage_per_share=cfg.slippage_per_share,
         )
@@ -776,6 +881,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--slippage", type=float, default=0.25, help="Slippage Rs/share per leg")
     parser.add_argument("--skip-dte0", action="store_true", help="Filter default run to non-expiry days")
     parser.add_argument("--legacy-180", action="store_true", help="Use legacy 180 Buyer (09:30 snap, no open-dir, no BE)")
+    parser.add_argument("--vix-parquet", type=Path, default=ROOT_DIR / "data" / "nifty_vix_5m.parquet", help="5m India VIX parquet for VIX band/MA gating")
     parser.add_argument("--out-csv", type=Path, default=None, help="Optional path to export trade CSV")
     return parser
 
@@ -803,7 +909,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"Loaded {len(all_dates)} full sessions ({all_dates[0]} -> {all_dates[-1]}), expiry days={int(chain.is_expiry_by_day.sum())}")
     print(f"Config: lots={cfg.lots} x {lot_desc}, slip=₹{cfg.slippage_per_share:.2f}/sh/side")
 
-    u3b_end = cfg.entry_end_min if not args.legacy_180 else 19
+    u4_end = 19
+    u3b_end = 19
     u3b_max = cfg.exit_max_min if not args.legacy_180 else 34
     u3b_open_dir = cfg.require_open_dir if not args.legacy_180 else DEFAULT_180_SPECS.require_open_dir
     u3b_be_trig = cfg.be_trigger_pts if not args.legacy_180 else DEFAULT_180_SPECS.be_trigger_points
@@ -812,10 +919,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for mode_label, skip_exp in (("ALL DAYS", False), ("SKIP 0-DTE", True)):
         if cfg.skip_dte0 and not skip_exp:
             continue
+        u4m = run_nifty_180_1m(
+            chain, cfg, label="NIFTY_180_U4M", skip_dte0=skip_exp,
+            entry_end_min=u4_end, max_exit_min=u3b_max, require_open_dir=u3b_open_dir,
+            be_trigger_points=u3b_be_trig, be_offset_points=u3b_be_off,
+            min_watch_price=DEFAULT_180_SPECS.min_watch_price if args.legacy_180 else cfg.min_watch_price,
+            max_open_ext_pct=DEFAULT_180_SPECS.max_open_ext_pct if args.legacy_180 else cfg.max_open_ext_pct,
+            spot_momentum_mins=DEFAULT_180_SPECS.spot_momentum_minutes if args.legacy_180 else cfg.spot_momentum_mins,
+            opp_decay_max_ratio=DEFAULT_180_SPECS.opp_decay_max_ratio if args.legacy_180 else cfg.opp_decay_max_ratio,
+            stall_exit_mins=DEFAULT_180_SPECS.stall_exit_minutes if args.legacy_180 else cfg.stall_exit_mins,
+            stall_min_gain=DEFAULT_180_SPECS.stall_min_gain if args.legacy_180 else cfg.stall_min_gain,
+            vix_min=0.0, vix_max=0.0, require_vix_le_ma=False,
+            auto_lot_size=args.auto_lot_size,
+        )
+        u4 = run_nifty_180_1m(
+            chain, cfg, label="NIFTY_180_U4", skip_dte0=skip_exp,
+            entry_end_min=u4_end, max_exit_min=u3b_max, require_open_dir=u3b_open_dir,
+            be_trigger_points=u3b_be_trig, be_offset_points=u3b_be_off,
+            min_watch_price=DEFAULT_180_SPECS.min_watch_price if args.legacy_180 else cfg.min_watch_price,
+            max_open_ext_pct=DEFAULT_180_SPECS.max_open_ext_pct if args.legacy_180 else cfg.max_open_ext_pct,
+            spot_momentum_mins=0, opp_decay_max_ratio=0.0,
+            stall_exit_mins=DEFAULT_180_SPECS.stall_exit_minutes if args.legacy_180 else cfg.stall_exit_mins,
+            stall_min_gain=DEFAULT_180_SPECS.stall_min_gain if args.legacy_180 else cfg.stall_min_gain,
+            vix_min=0.0, vix_max=0.0, require_vix_le_ma=False,
+            auto_lot_size=args.auto_lot_size,
+        )
         u3b = run_nifty_180_1m(
             chain, cfg, label="NIFTY_180_U3b", skip_dte0=skip_exp,
             entry_end_min=u3b_end, max_exit_min=u3b_max, require_open_dir=u3b_open_dir,
             be_trigger_points=u3b_be_trig, be_offset_points=u3b_be_off,
+            min_watch_price=0.0, max_open_ext_pct=0.0, spot_momentum_mins=0, opp_decay_max_ratio=0.0,
+            stall_exit_mins=0, stall_min_gain=0.0,
+            vix_min=0.0, vix_max=0.0, require_vix_le_ma=False,
             auto_lot_size=args.auto_lot_size,
         )
         legacy = run_nifty_180_1m(
@@ -825,14 +960,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             require_open_dir=cfg.require_open_dir if args.legacy_180 else False,
             be_trigger_points=cfg.be_trigger_pts if args.legacy_180 else 0.0,
             be_offset_points=cfg.be_offset_pts if args.legacy_180 else 0.0,
+            min_watch_price=0.0, max_open_ext_pct=0.0, spot_momentum_mins=0, opp_decay_max_ratio=0.0,
+            stall_exit_mins=0, stall_min_gain=0.0,
+            vix_min=0.0, vix_max=0.0, require_vix_le_ma=False,
             auto_lot_size=args.auto_lot_size,
         )
         print(f"\n## Real 1-Min NIFTY Options ({args.parquet.name}) — {mode_label}")
-        print(_format_summary_table([summarize_trades("DESK5_NIFTY_180_U3b", u3b, all_dates), summarize_trades("DESK5_NIFTY_180_Legacy", legacy, all_dates)]))
+        print(_format_summary_table([
+            summarize_trades("DESK5_NIFTY_180_U4M", u4m, all_dates),
+            summarize_trades("DESK5_NIFTY_180_U4", u4, all_dates),
+            summarize_trades("DESK5_NIFTY_180_U3b", u3b, all_dates),
+            summarize_trades("DESK5_NIFTY_180_Legacy", legacy, all_dates),
+        ]))
         print(f"\n### Monthly Net P&L ({mode_label})")
-        print(_format_monthly_table({"U3b": u3b, "Legacy": legacy}))
-        selected = legacy if args.legacy_180 else u3b
-        print(f"\n### Monthly Cost & P&L Breakdown ({selected[0].strategy if selected else 'DESK5_NIFTY_180_U3b'} — {mode_label})")
+        print(_format_monthly_table({"U4M": u4m, "U4": u4, "U3b": u3b, "Legacy": legacy}))
+        selected = legacy if args.legacy_180 else u4m
+        print(f"\n### Monthly Cost & P&L Breakdown ({selected[0].strategy if selected else 'DESK5_NIFTY_180_U4M'} — {mode_label})")
         print(_format_monthly_detail_table(selected))
         if args.out_csv is not None and skip_exp == cfg.skip_dte0:
             args.out_csv.parent.mkdir(parents=True, exist_ok=True)
